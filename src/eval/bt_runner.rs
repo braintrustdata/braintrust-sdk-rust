@@ -54,12 +54,10 @@ impl SseWriter {
 struct SseReporter {
     sse: Arc<SseWriter>,
 }
-impl<I: Serialize, O: Serialize> EvalReporter<I, O> for SseReporter {
+// The runner emits the closing event after it knows the complete run outcome.
+impl<I, O> EvalReporter<I, O> for SseReporter {
     fn started(&mut self, name: &str) -> std::result::Result<(), ReportError> {
         self.sse.send("start", &json!({"name": name}))
-    }
-    fn finished(&mut self, summary: &EvalSummary<I, O>) -> std::result::Result<(), ReportError> {
-        self.sse.send("summary", &summary_to_value(summary)?)
     }
 }
 
@@ -301,6 +299,24 @@ impl BtEvalRunner {
                 EvalSummary<I, O>,
                 BtEvalError<I, O>,
             >| {
+                let outcome = outcome.and_then(|summary| {
+                    if let Some(sse) = &sse {
+                        let output = summary_to_value(&summary)
+                            .map_err(ReportError::from)
+                            .and_then(|value| sse.send("summary", &value));
+                        if let Err(source) = output {
+                            return Err(BtEvalError::Run(super::EvalRunError {
+                                failures: vec![super::EvalRunFailure::Reporting {
+                                    stage: super::ReportStage::Finished,
+                                    case_index: None,
+                                    source,
+                                }],
+                                partial: Some(Box::new(summary)),
+                            }));
+                        }
+                    }
+                    Ok(summary)
+                });
                 let failed = !matches!(&outcome, Ok(summary) if summary.failed_cases == 0);
                 let result = match outcome {
                     Ok(summary) if summary.failed_cases > 0 && terminate => {

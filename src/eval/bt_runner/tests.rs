@@ -133,46 +133,67 @@ async fn terminate_on_failure_returns_an_error_and_retains_failed_session_status
 }
 #[tokio::test]
 async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
-    crate::runtime::handle().unwrap();
+    use crate::eval::{EvalRunFailure, ReportStage};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Broken(Arc<AtomicUsize>);
+    struct Broken {
+        allow_start: bool,
+        started: bool,
+        attempts: Arc<AtomicUsize>,
+    }
     impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.allow_start && !self.started {
+                return Ok(bytes.len());
+            }
+            self.attempts.fetch_add(1, Ordering::SeqCst);
             Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "closed socket",
             ))
         }
         fn flush(&mut self) -> std::io::Result<()> {
+            self.started = true;
             Ok(())
         }
     }
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let sse = Arc::new(SseWriter {
-        writer: Mutex::new(Box::new(Broken(attempts.clone()))),
-    });
-    let result =
-        super::super::run(local_options(false).with_reporter(SseReporter { sse: sse.clone() }))
-            .await;
-    let error = result.unwrap_err();
-    assert!(matches!(
-        error.failures.as_slice(),
-        [super::super::EvalRunFailure::Reporting {
-            stage: super::super::ReportStage::Started,
+    for allow_start in [false, true] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sse = Arc::new(SseWriter {
+            writer: Mutex::new(Box::new(Broken {
+                allow_start,
+                started: false,
+                attempts: attempts.clone(),
+            })),
+        });
+        let mut runner = local_reported_runner(local_config(true), sse);
+        let Err(BtEvalError::Run(error)) = runner.eval("project", local_options(false)).await
+        else {
+            panic!("expected reporting failure");
+        };
+        let [EvalRunFailure::Reporting {
+            stage,
             source: ReportError::Io(_),
             ..
-        }]
-    ));
-    assert_eq!(error.partial.unwrap().successful_cases, 1);
-    let mut runner = local_reported_runner(local_config(true), sse);
-    assert!(runner.eval("project", local_options(false)).await.is_err());
-    assert!(!runner.finish().await.unwrap());
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "one write attempt per run"
-    );
+        }] = error.failures()
+        else {
+            panic!("expected output I/O failure");
+        };
+        assert_eq!(
+            *stage,
+            if allow_start {
+                ReportStage::Finished
+            } else {
+                ReportStage::Started
+            }
+        );
+        assert_eq!(error.partial().unwrap().successful_cases(), 1);
+        assert!(!runner.finish().await.unwrap());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "do not retry a broken socket"
+        );
+    }
 }
 #[tokio::test]
 async fn serialization_failure_closes_sse_for_inputs_and_outputs() {
@@ -221,6 +242,132 @@ async fn serialization_failure_closes_sse_for_inputs_and_outputs() {
             assert!(events[1].contains("unserializable case"));
         }
     }
+}
+
+#[tokio::test]
+async fn source_failure_has_one_ending_before_the_next_run() {
+    use crate::eval::{Case, EvalRunFailure, IterCaseSource};
+    for terminate in [false, true] {
+        let output = Buffer::default();
+        let sse = Arc::new(SseWriter {
+            writer: Mutex::new(Box::new(output.clone())),
+        });
+        let mut runner = local_reported_runner(local_config(terminate), sse);
+        let mut opts = local_options(false);
+        opts.max_concurrency = 1;
+        opts.source = Box::new(IterCaseSource::new(
+            [
+                Ok(Case::builder().input(1).build()),
+                Err(anyhow::anyhow!("source failed")),
+            ]
+            .into_iter(),
+        ));
+        let first = runner.eval("project", opts);
+        let mut next = local_options(false);
+        next.name = "next".into();
+        let second = runner.eval("project", next);
+        let result = first.await;
+        assert_eq!(result.is_err(), terminate);
+        if let Err(BtEvalError::Run(error)) = result {
+            assert!(matches!(error.failures(), [EvalRunFailure::Source { .. }]));
+            let partial = error.partial().unwrap();
+            assert_eq!(partial.successful_cases(), 1);
+            assert_eq!(partial.failed_cases(), 0);
+            assert_eq!(partial.results()[0].output(), Some(&1));
+        }
+        assert_eq!(second.await.is_err(), terminate);
+        assert!(!runner.finish().await.unwrap());
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<_> = text
+            .split("\n\n")
+            .filter(|event| !event.is_empty())
+            .collect();
+        let names: Vec<_> = events
+            .iter()
+            .map(|event| event.lines().next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            if terminate {
+                vec!["event: start", "event: error"]
+            } else {
+                vec![
+                    "event: start",
+                    "event: error",
+                    "event: start",
+                    "event: summary",
+                ]
+            }
+        );
+        assert!(events[1].contains("source failed"));
+        if !terminate {
+            assert!(events[3].contains("next"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn recording_failure_has_one_error_ending_and_preserves_computed_results() {
+    use crate::eval::EvalRunFailure;
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experiment/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "project": {"id": "project", "name": "project"},
+            "experiment": {"id": "experiment", "name": "experiment"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("recording rejected"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/apikey/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "org_info": [{"id": "org", "name": "org"}]
+        })))
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .api_url(server.uri())
+        .app_url(server.uri())
+        .api_key("token")
+        .blocking_login(true)
+        .build()
+        .await
+        .unwrap();
+    let output = Buffer::default();
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(output.clone())),
+    });
+    let mut config = local_config(true);
+    config.no_send_logs = false;
+    let mut runner = BtEvalRunner::assemble(config, Some(sse), Some(Arc::new(client)));
+    let Err(BtEvalError::Run(error)) = runner.eval("project", local_options(false)).await else {
+        panic!("expected recording failure");
+    };
+    assert!(error
+        .failures()
+        .iter()
+        .any(|failure| matches!(failure, EvalRunFailure::Recording { .. })));
+    let partial = error.partial().unwrap();
+    assert_eq!(partial.successful_cases(), 1);
+    assert_eq!(partial.failed_cases(), 0);
+    assert_eq!(partial.results()[0].output(), Some(&1));
+    assert!(!runner.finish().await.unwrap());
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let names: Vec<_> = text
+        .split("\n\n")
+        .filter(|event| !event.is_empty())
+        .map(|event| event.lines().next().unwrap())
+        .collect();
+    assert_eq!(names, ["event: start", "event: error"]);
 }
 
 fn quiet_options(input: usize) -> EvalOpts<usize, usize> {
