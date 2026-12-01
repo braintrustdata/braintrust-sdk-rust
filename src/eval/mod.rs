@@ -30,13 +30,11 @@
 //!     }))),
 //!     vec![Box::new(ExactMatch::new())],
 //! )?;
-//! let completion = client.eval(
-//!         EvalOpts::builder()
+//! let completion = client.eval(EvalOpts::builder()
 //!             .name("uppercase-eval".to_string())
 //!             .source(cases.into())
 //!             .definition(definition.clone())
-//!             .build(),
-//! );
+//!             .build());
 //! let result = completion.await?;
 //!
 //! println!("Results: {:?}", result);
@@ -47,29 +45,38 @@
 mod blocking;
 mod bt_runner;
 mod case_runner;
+mod cli_session;
 mod definition;
 mod error;
 mod executor;
+mod options;
 mod recorder;
 mod reporter;
 mod run;
-mod runner;
 mod scorer;
 mod source;
+mod submission;
 mod task;
 mod types;
 
+pub use cli_session::{BtEvalError, BtFinishError, BtInitError};
 pub use definition::EvalDefinition;
 pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure};
 
 // Re-export public API
 pub use bt_runner::{summary_to_value, BtEvalRunner};
+pub use options::{EvalOpts, EvalOptsBuilder};
+pub use reporter::{
+    EvalReporter, JsonlReporter, ReportError, ReportStage, SilentReporter, TerminalReporter,
+};
 pub use run::run;
-pub use runner::{EvalOpts, EvalOptsBuilder};
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
-pub use source::{CaseSource, SourceError};
+pub use source::{
+    CaseSource, DatasetCaseSource, DatasetVersionRef, DatasetVersionRefBuilder, IterCaseSource,
+    SourceError, StreamCaseSource, VecCaseSource,
+};
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
-    Case, CaseBuilder, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs, ScorerArgsBuilder,
-    Scores, TaskHooks,
+    Case, CaseBuilder, EvalRecording, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs,
+    ScorerArgsBuilder, Scores, TaskHooks,
 };

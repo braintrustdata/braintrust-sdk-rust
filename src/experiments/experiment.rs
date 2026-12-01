@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
-use uuid::Uuid;
 
 use crate::experiments::api::{
     BaseExperimentFetcher, ExperimentComparisonFetcher, ExperimentRegisterRequest,
@@ -43,12 +42,15 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) project_name: String,
     pub(crate) experiment_name: Option<String>,
     pub(crate) description: Option<String>,
+    pub(crate) dataset_id: Option<String>,
+    pub(crate) dataset_version: Option<String>,
     pub(crate) base_experiment: Option<String>,
     pub(crate) metadata: Option<Map<String, Value>>,
     pub(crate) public: Option<bool>,
     pub(crate) update: Option<bool>,
     pub(crate) repo_info: Option<RepoInfo>,
-    pub(crate) lazy_metadata: Arc<OnceCell<ExperimentMetadata>>,
+    pub(crate) lazy_metadata:
+        Arc<OnceCell<Result<ExperimentMetadata, Arc<crate::BraintrustError>>>>,
     /// Last start time for sequential log() calls (stored as bits).
     pub(crate) last_start_time: Arc<AtomicU64>,
     /// Whether start_span() has been called (prevents mixing with log()).
@@ -115,6 +117,8 @@ impl<S: SpanSubmitter> Clone for Experiment<S> {
             project_name: self.project_name.clone(),
             experiment_name: self.experiment_name.clone(),
             description: self.description.clone(),
+            dataset_id: self.dataset_id.clone(),
+            dataset_version: self.dataset_version.clone(),
             base_experiment: self.base_experiment.clone(),
             update: self.update,
             repo_info: self.repo_info.clone(),
@@ -211,7 +215,7 @@ impl<
     ) -> Result<ExperimentMetadata, crate::BraintrustError> {
         let prepare = async {
             write.0.wait(write.1).await;
-            Ok(self.ensure_registered().await)
+            self.ensure_registered().await
         };
         match reservation {
             Some(reservation) => reservation.wait(prepare).await,
@@ -232,13 +236,13 @@ impl<
     pub fn start_span(&self) -> crate::Completion<SpanBuilder<S>, crate::BraintrustError> {
         self.called_start_span.store(true, Ordering::Release);
         let experiment = self.clone();
-        crate::operation::submit(async move { Ok(experiment.registered_span_builder().await) })
+        crate::operation::submit(async move { experiment.registered_span_builder().await })
     }
 
     /// Register the experiment and switch it to explicit spans.
-    async fn registered_span_builder(&self) -> SpanBuilder<S> {
+    async fn registered_span_builder(&self) -> crate::Result<SpanBuilder<S>> {
         self.called_start_span.store(true, Ordering::Release);
-        let metadata = self.ensure_registered().await;
+        let metadata = self.ensure_registered().await?;
         {
             let mut builder = SpanBuilder::new(
                 self.submitter.clone(),
@@ -252,7 +256,7 @@ impl<
             if let Some(org) = &self.org_name {
                 builder = builder.org_name(org.clone());
             }
-            builder
+            Ok(builder)
         }
     }
 
@@ -358,7 +362,7 @@ impl<
             // Flush all pending data first
             experiment.flush().await?;
 
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
 
             // Try to get base experiment for comparison
             let base_exp_id = experiment
@@ -458,13 +462,17 @@ impl<
 
     /// Get the experiment ID (after registration).
     pub fn experiment_id(&self) -> Option<String> {
-        self.lazy_metadata.get().map(|m| m.experiment_id.clone())
+        self.lazy_metadata
+            .get()
+            .and_then(|m| m.as_ref().ok())
+            .map(|m| m.experiment_id.clone())
     }
 
     /// Get the experiment name (after registration).
     pub fn experiment_name(&self) -> String {
         self.lazy_metadata
             .get()
+            .and_then(|m| m.as_ref().ok())
             .map(|m| m.experiment_name.clone())
             .unwrap_or_else(|| {
                 self.experiment_name
@@ -478,7 +486,7 @@ impl<
     pub fn project(&self) -> crate::Completion<ProjectMetadata, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             Ok(ProjectMetadata {
                 id: metadata.project_id.clone(),
                 name: experiment.project_name.clone(),
@@ -486,35 +494,37 @@ impl<
         })
     }
 
-    /// Execute a callback within a traced root span.
-    ///
-    /// The callback runs in the caller's task, so dropping the returned future
-    /// cancels it. When the callback returns, the span is ended and its data is
-    /// flushed. Flush errors are ignored, and a callback that panics leaves the
-    /// span open.
-    ///
-    /// # Example
+    /// Start a traced callback immediately. Awaiting observes its result and final delivery.
     ///
     /// ```no_run
     /// use braintrust_sdk_rust::{Experiment, SpanLog};
     /// use serde_json::json;
-    /// # async fn example(experiment: &Experiment) {
-    /// let _result = experiment.traced(|span| async move {
+    /// # async fn example(experiment: &Experiment) -> anyhow::Result<()> {
+    /// let result = experiment.traced(|span| async move {
     ///     span.log(SpanLog::builder().input(json!({"x": 1})).build());
     ///     1
-    /// }).await;
+    /// }).await?;
+    /// assert_eq!(result, 1);
+    /// # Ok(())
     /// # }
     /// ```
-    pub async fn traced<F, Fut, R>(&self, callback: F) -> R
+    pub fn traced<F, Fut, R>(&self, callback: F) -> crate::Completion<R, crate::BraintrustError>
     where
-        F: FnOnce(SpanHandle<S>) -> Fut,
-        Fut: std::future::Future<Output = R>,
+        F: FnOnce(SpanHandle<S>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = R> + Send,
+        R: Send + 'static,
     {
-        let span = self.registered_span_builder().await.name("root").build();
-        let result = callback(span.clone()).await;
-        span.end();
-        let _ = span.flush().await;
-        result
+        let experiment = self.clone();
+        crate::operation::submit(async move {
+            let span = experiment
+                .registered_span_builder()
+                .await?
+                .name("root")
+                .build();
+            let result = callback(span.clone()).await;
+            span.end().await?;
+            Ok(result)
+        })
     }
 
     /// Update an existing span by ID, merging new data with existing data.
@@ -602,7 +612,7 @@ impl<
     ) -> crate::Completion<Option<BaseExperimentInfo>, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             experiment
                 .submitter
                 .fetch_base_experiment(&experiment.token, &metadata.experiment_id)
@@ -618,7 +628,7 @@ impl<
     pub fn export(&self) -> crate::Completion<ExportedExperiment, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             Ok(ExportedExperiment {
                 object_type: "experiment".to_string(),
                 object_id: metadata.experiment_id.clone(),
@@ -627,15 +637,16 @@ impl<
     }
 
     /// Ensure the experiment is registered, returning cached metadata.
-    pub(crate) async fn ensure_registered(&self) -> ExperimentMetadata {
-        // A failure is cached as a placeholder too, as on main: registering
-        // again after an ambiguous failure could create a second experiment.
+    pub(crate) async fn ensure_registered(&self) -> crate::Result<ExperimentMetadata> {
+        // Cache failures too: retrying an ambiguous registration could create duplicates.
         self.lazy_metadata
             .get_or_init(|| async {
                 let mut request =
                     ExperimentRegisterRequest::new(self.project_name.clone(), self.org_id.clone());
                 request.experiment_name = self.experiment_name.clone();
                 request.description = self.description.clone();
+                request.dataset_id = self.dataset_id.clone();
+                request.dataset_version = self.dataset_version.clone();
                 request.base_experiment = self.base_experiment.clone();
                 request.metadata = self.metadata.clone();
                 request.public = self.public;
@@ -653,31 +664,19 @@ impl<
                     value
                 });
 
-                match self
-                    .submitter
+                self.submitter
                     .register_experiment(&self.token, request)
                     .await
-                {
-                    Ok(response) => ExperimentMetadata {
+                    .map(|response| ExperimentMetadata {
                         project_id: response.project.id,
                         experiment_id: response.experiment.id,
                         experiment_name: response.experiment.name,
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "experiment registration failed");
-                        ExperimentMetadata {
-                            project_id: String::new(),
-                            experiment_id: Uuid::new_v4().to_string(),
-                            experiment_name: self
-                                .experiment_name
-                                .clone()
-                                .unwrap_or_else(|| "unnamed".into()),
-                        }
-                    }
-                }
+                    })
+                    .map_err(Arc::new)
             })
             .await
             .clone()
+            .map_err(crate::BraintrustError::Resource)
     }
 
     /// Create an internal span for log() calls.

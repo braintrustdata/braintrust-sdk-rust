@@ -1,0 +1,386 @@
+use std::sync::Mutex;
+
+use super::config::{env_flag, parse_filters, EvalFilter};
+use super::*;
+
+#[test]
+fn test_env_flag() {
+    assert!(!env_flag("BT_TEST_NONEXISTENT_FLAG_XYZ"));
+}
+#[test]
+fn test_parse_filters_empty() {
+    assert!(parse_filters(None).unwrap().is_empty());
+    assert!(parse_filters(Some("")).unwrap().is_empty());
+}
+#[test]
+fn test_parse_filters_valid() {
+    let filters = parse_filters(Some(r#"[{"path":["name"],"pattern":"foo.*"}]"#)).unwrap();
+    assert_eq!(filters.len(), 1);
+    assert!(filters[0].matches("foobar"));
+    assert!(!filters[0].matches("bar"));
+}
+#[test]
+fn test_parse_filters_invalid_json() {
+    assert!(matches!(
+        parse_filters(Some("not-json")),
+        Err(BtInitError::Filters(_))
+    ));
+}
+
+#[test]
+fn test_eval_filter_matches_by_name() {
+    let filter = EvalFilter {
+        path: vec!["name".to_string()],
+        pattern: regex::Regex::new("^my-.*").unwrap(),
+    };
+    assert!(filter.matches("my-eval"));
+    assert!(!filter.matches("your-eval"));
+}
+
+#[test]
+fn test_eval_filter_empty_path_matches_name() {
+    let filter = EvalFilter {
+        path: vec![],
+        pattern: regex::Regex::new("foo").unwrap(),
+    };
+    assert!(filter.matches("foo-eval"));
+    assert!(!filter.matches("bar-eval"));
+}
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn local_config(terminate_on_failure: bool) -> RunnerConfig {
+    RunnerConfig {
+        jsonl: true,
+        list: false,
+        terminate_on_failure,
+        filters: vec![],
+        no_send_logs: true,
+        endpoint: None,
+    }
+}
+fn local_reported_runner(config: RunnerConfig, sse: Arc<SseWriter>) -> BtEvalRunner {
+    BtEvalRunner::assemble(config, Some(sse), None)
+}
+fn local_options(fail: bool) -> EvalOpts<usize, usize> {
+    super::super::EvalOpts::builder()
+        .name("cli".into())
+        .quiet(false)
+        .source(
+            vec![super::super::Case {
+                input: 1,
+                ..Default::default()
+            }]
+            .into(),
+        )
+        .definition(
+            super::super::EvalDefinition::new(
+                Box::new(super::super::SimpleFnTask::new(move |input: &usize| {
+                    if fail {
+                        anyhow::bail!("case failed")
+                    } else {
+                        Ok(*input)
+                    }
+                })),
+                vec![],
+            )
+            .unwrap(),
+        )
+        .build()
+}
+#[tokio::test]
+async fn sse_protocol_is_the_only_reporter_and_case_failures_update_cli_status() {
+    crate::runtime::handle().unwrap();
+    let output = Buffer::default();
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(output.clone())),
+    });
+    let mut runner = local_reported_runner(local_config(false), sse);
+    assert!(runner.client.is_none());
+    runner.eval("project", local_options(false)).await.unwrap();
+    runner.eval("project", local_options(true)).await.unwrap();
+    assert!(!runner.all_passed());
+    assert!(!runner.finish().await.unwrap());
+    let bytes = output.0.lock().unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let events: Vec<_> = text.split("\n\n").filter(|s| !s.is_empty()).collect();
+    assert_eq!(events.len(), 4);
+    assert!(events[0].starts_with("event: start\ndata: "));
+    assert!(events[1].starts_with("event: summary\ndata: "));
+    assert!(events[2].starts_with("event: start\ndata: "));
+    let summary: Value =
+        serde_json::from_str(events[3].strip_prefix("event: summary\ndata: ").unwrap()).unwrap();
+    assert_eq!(summary["failed_cases"], 1);
+}
+#[tokio::test]
+async fn terminate_on_failure_returns_an_error_and_retains_failed_session_status() {
+    crate::runtime::handle().unwrap();
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(Buffer::default())),
+    });
+    let mut runner = local_reported_runner(local_config(true), sse);
+    assert!(runner.eval("project", local_options(true)).await.is_err());
+    assert!(!runner.all_passed());
+    assert!(!runner.finish().await.unwrap());
+}
+#[tokio::test]
+async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
+    crate::runtime::handle().unwrap();
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed socket",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(Broken)),
+    });
+    let result =
+        super::super::run(local_options(false).with_reporter(SseReporter { sse: sse.clone() }))
+            .await;
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error.failures.as_slice(),
+        [super::super::EvalRunFailure::Reporting {
+            stage: super::super::ReportStage::Started,
+            source: ReportError::Io(_),
+            ..
+        }]
+    ));
+    assert_eq!(error.partial.unwrap().successful_cases, 1);
+}
+fn quiet_options(input: usize) -> EvalOpts<usize, usize> {
+    let mut opts = local_options(false);
+    opts.quiet = true;
+    opts.source = vec![super::super::Case {
+        input,
+        ..Default::default()
+    }]
+    .into();
+    opts
+}
+fn runner_on(terminate: bool) -> BtEvalRunner {
+    let mut config = local_config(terminate);
+    config.jsonl = false;
+    BtEvalRunner {
+        config,
+        sse: None,
+        client: None,
+        session: Session::new(terminate),
+        registered_names: Vec::new(),
+    }
+}
+#[tokio::test]
+async fn eager_runs_keep_call_order_and_finish_joins_discarded_observers() {
+    crate::runtime::handle().unwrap();
+    use crate::eval::{task, EvalDefinition};
+    let mut runner = runner_on(false);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, wait) = futures::channel::oneshot::channel();
+    let wait = Mutex::new(Some(wait));
+    let mut first = quiet_options(1);
+    first.definition = EvalDefinition::new(
+        Box::new(task({
+            let entered = entered.clone();
+            let order = order.clone();
+            move |input: &usize, _| {
+                let wait = wait.lock().unwrap().take().unwrap();
+                let entered = entered.clone();
+                let order = order.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    wait.await?;
+                    order.lock().unwrap().push(*input);
+                    Ok(*input)
+                })
+            }
+        })),
+        vec![],
+    )
+    .unwrap();
+    let mut second = quiet_options(2);
+    second.definition = EvalDefinition::new(
+        Box::new(super::super::SimpleFnTask::new({
+            let order = order.clone();
+            move |input: &usize| {
+                order.lock().unwrap().push(*input);
+                Ok(*input)
+            }
+        })),
+        vec![],
+    )
+    .unwrap();
+    let first = runner.eval("project", first);
+    let second = runner.eval("project", second);
+    assert!(first.is_ok());
+    assert!(second.is_ok());
+    drop(first);
+    drop(second);
+    let finished = runner.finish();
+    assert!(finished.is_ok());
+    entered.notified().await;
+    assert!(order.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    assert!(finished.await.unwrap());
+    assert_eq!(*order.lock().unwrap(), [1, 2]);
+}
+#[tokio::test]
+async fn terminate_on_failure_skips_already_admitted_successors_without_reading_sources() {
+    crate::runtime::handle().unwrap();
+    use crate::eval::{task, EvalDefinition, IterCaseSource};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut runner = runner_on(true);
+    let (release, wait) = futures::channel::oneshot::channel();
+    let wait = Mutex::new(Some(wait));
+    let mut first = quiet_options(1);
+    first.definition = EvalDefinition::new(
+        Box::new(task(move |_: &usize, _| {
+            let wait = wait.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                wait.await?;
+                anyhow::bail!("case failed")
+            })
+        })),
+        vec![],
+    )
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut second = quiet_options(2);
+    second.source = Box::new(IterCaseSource::new({
+        let reads = reads.clone();
+        (0..1).map(move |input| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(super::super::Case {
+                input,
+                ..Default::default()
+            })
+        })
+    }));
+    let first = runner.eval("project", first);
+    let second = runner.eval("project", second);
+    assert!(first.is_ok());
+    assert!(second.is_ok());
+    release.send(()).unwrap();
+    let BtEvalError::CaseFailures { summary } = first.await.unwrap_err() else {
+        panic!("case failure must retain summary")
+    };
+    assert_eq!(summary.failed_cases, 1);
+    assert!(matches!(second.await, Err(BtEvalError::Stopped)));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let later = runner.eval("project", quiet_options(3));
+    assert!(later.is_err());
+    assert!(matches!(later.await, Err(BtEvalError::Stopped)));
+    assert!(!runner.finish().await.unwrap());
+}
+#[tokio::test]
+async fn source_failure_keeps_its_typed_partial_summary_at_cli_boundary() {
+    crate::runtime::handle().unwrap();
+    use crate::eval::{Case, EvalRunFailure, IterCaseSource};
+    let mut runner = runner_on(true);
+    let mut opts = quiet_options(1);
+    opts.max_concurrency = 1;
+    opts.source = Box::new(IterCaseSource::new(
+        vec![
+            Ok(Case {
+                input: 1,
+                ..Default::default()
+            }),
+            Err(anyhow::anyhow!("source failed")),
+        ]
+        .into_iter(),
+    ));
+    let token = runner.eval("project", opts);
+    assert!(token.is_ok());
+    let BtEvalError::Run(error) = token.await.unwrap_err() else {
+        panic!("expected typed run failure")
+    };
+    assert!(matches!(
+        error.failures.as_slice(),
+        [EvalRunFailure::Source { case_index: 1, .. }]
+    ));
+    assert_eq!(error.partial.unwrap().successful_cases, 1);
+    assert!(!runner.finish().await.unwrap());
+}
+#[tokio::test]
+async fn finish_closes_sse_before_publication_even_when_its_observer_is_dropped() {
+    crate::runtime::handle().unwrap();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Close {
+        output: Buffer,
+        closed: Arc<AtomicBool>,
+        notice: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Write for Close {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.output.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.output.flush()
+        }
+    }
+    impl Drop for Close {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+            let _ = self.notice.take().unwrap().send(());
+        }
+    }
+    for discard in [true, false] {
+        let closed = Arc::new(AtomicBool::new(false));
+        let (notice, closing) = tokio::sync::oneshot::channel();
+        let sse = Arc::new(SseWriter {
+            writer: Mutex::new(Box::new(Close {
+                output: Buffer::default(),
+                closed: closed.clone(),
+                notice: Some(notice),
+            })),
+        });
+        let mut runner = local_reported_runner(local_config(false), sse);
+        drop(runner.eval("project", quiet_options(1)));
+        let finish = runner.finish();
+        assert!(finish.is_ok());
+        if discard {
+            drop(finish);
+            closing.await.unwrap();
+        } else {
+            assert!(finish.await.unwrap());
+        }
+        assert!(closed.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn panic_retires_cli_order_and_finish_still_joins() {
+    use futures::FutureExt;
+    let mut runner = runner_on(true);
+    let mut options = quiet_options(1);
+    options.definition = crate::eval::EvalDefinition::new(
+        Box::new(crate::eval::task(|_: &usize, _| {
+            Box::pin(async { panic!("callback panic") })
+        })),
+        vec![],
+    )
+    .unwrap();
+    let first = runner.eval("project", options);
+    let second = runner.eval("project", quiet_options(2));
+    assert!(std::panic::AssertUnwindSafe(first)
+        .catch_unwind()
+        .await
+        .is_err());
+    assert!(matches!(second.await, Err(BtEvalError::Stopped)));
+    assert!(!runner.finish().await.unwrap());
+}

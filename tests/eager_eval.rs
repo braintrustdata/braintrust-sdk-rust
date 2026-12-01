@@ -1,11 +1,9 @@
+#[path = "support/eval_server.rs"]
+mod eval_server;
 mod support;
 use braintrust_sdk_rust::{eval::*, BraintrustClient, SpanLog};
 use std::{future::IntoFuture, sync::Arc, time::Duration};
 use support::MockServer;
-use wiremock::{
-    matchers::{method, path},
-    Mock, ResponseTemplate,
-};
 
 fn options<I: Send + Sync + 'static, O: Send + Sync + 'static>(
     definition: EvalDefinition<I, O>,
@@ -21,28 +19,7 @@ fn options<I: Send + Sync + 'static, O: Send + Sync + 'static>(
 }
 
 async fn client(server: &MockServer) -> BraintrustClient {
-    for (endpoint, body) in [
-        (
-            "/api/apikey/login",
-            serde_json::json!({"org_info":[{"id":"org","name":"org"}]}),
-        ),
-        (
-            "/api/project/register",
-            serde_json::json!({"project":{"id":"project"}}),
-        ),
-        ("/logs3", serde_json::json!({})),
-    ] {
-        Mock::given(method("POST"))
-            .and(path(endpoint))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(server)
-            .await;
-    }
-    Mock::given(method("GET"))
-        .and(path("/version"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-        .mount(server)
-        .await;
+    eval_server::mount(server, true).await;
     BraintrustClient::builder()
         .app_url(server.uri())
         .api_url(server.uri())
@@ -167,4 +144,47 @@ async fn synchronous_callbacks_can_wait_for_recording_without_blocking_delivery(
         .iter()
         .all(|result| result.output() == Some(&9)));
     client.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[test]
+fn options_reporter_overrides_quiet_and_observes_local_results() {
+    struct Reporter(Arc<Mutex<Vec<String>>>);
+    // Deliberately no Serialize or Clone on local output.
+    struct Output(usize);
+    impl EvalReporter<usize, Output> for Reporter {
+        fn started(&mut self, name: &str) -> Result<(), ReportError> {
+            self.0.lock().unwrap().push(name.into());
+            Ok(())
+        }
+        fn case_finished(
+            &mut self,
+            index: usize,
+            result: &EvalResult<usize, Output>,
+        ) -> Result<(), ReportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{index}:{}", result.output().unwrap().0));
+            Ok(())
+        }
+        fn finished(&mut self, summary: &EvalSummary<usize, Output>) -> Result<(), ReportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("done:{}", summary.total_cases()));
+            Ok(())
+        }
+    }
+    let events = Arc::new(Mutex::new(vec![]));
+    let opts = options(
+        EvalDefinition::new(
+            Box::new(SimpleFnTask::new(|input: &usize| Ok(Output(input * 2)))),
+            vec![],
+        )
+        .unwrap(),
+        vec![Case::builder().input(3).build()],
+    )
+    .with_reporter(Reporter(events.clone()));
+    futures::executor::block_on(run(opts).into_future()).unwrap();
+    assert_eq!(*events.lock().unwrap(), ["eager", "0:6", "done:1"]);
 }

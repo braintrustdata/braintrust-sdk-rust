@@ -844,6 +844,26 @@ fn insert_metric(metrics: &mut HashMap<String, f64>, key: &str, value: Option<u3
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DatasetRecordOrigin {
+    pub object_id: String,
+    pub id: String,
+    pub xact_id: String,
+    pub created: Option<String>,
+}
+impl DatasetRecordOrigin {
+    pub fn into_value(self) -> Value {
+        let mut value = serde_json::json!({
+            "object_type": "dataset", "object_id": self.object_id,
+            "id": self.id, "_xact_id": self.xact_id,
+        });
+        if let Some(created) = self.created {
+            value["created"] = Value::String(created);
+        }
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

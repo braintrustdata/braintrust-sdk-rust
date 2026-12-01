@@ -1,9 +1,5 @@
 //! Immediate submission of local and recorded evaluations.
-use super::{
-    executor::{EvalExecutor, EvalPlan},
-    recorder::BraintrustRecorder,
-    EvalOpts, EvalRunError, EvalSummary,
-};
+use super::{executor::EvalPlan, submission, EvalOpts, EvalRunError, EvalSummary};
 use crate::{BraintrustClient, Completion};
 use serde::Serialize;
 
@@ -29,14 +25,14 @@ use serde::Serialize;
 pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
     options: EvalOpts<I, O>,
 ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
-    let mut reporter = super::reporter::TerminalReporter {
-        quiet: options.quiet,
-    };
+    let reporter = options.take_reporter();
     let plan = match EvalPlan::new(options) {
         Ok(plan) => plan,
         Err(error) => return Completion::rejected(error.into()),
     };
-    crate::operation::submit(async move { EvalExecutor::run(plan, None, &mut reporter).await })
+    submission::local(plan, reporter, || {
+        Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
+    })
 }
 
 impl BraintrustClient {
@@ -45,20 +41,9 @@ impl BraintrustClient {
         &self,
         options: EvalOpts<I, O>,
     ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
-        let mut reporter = super::reporter::TerminalReporter {
-            quiet: options.quiet,
-        };
-        let name = options.name.clone();
-        let metadata = options.metadata.clone();
-        let tags = options.tags.clone();
-        let plan = match EvalPlan::new(options) {
-            Ok(plan) => plan,
-            Err(error) => return Completion::rejected(error.into()),
-        };
-        let client = self.clone();
-        crate::operation::submit(async move {
-            let recorder = BraintrustRecorder::new(client, name, metadata, tags).await?;
-            EvalExecutor::run(plan, Some(&recorder), &mut reporter).await
+        let reporter = options.take_reporter();
+        submission::recorded(self.clone(), options, reporter, || {
+            Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
         })
     }
 }

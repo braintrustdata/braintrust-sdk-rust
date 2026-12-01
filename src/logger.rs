@@ -1037,8 +1037,7 @@ impl ExperimentRegistrar for BraintrustClient {
         token: &str,
         request: ExperimentRegisterRequest,
     ) -> Result<ExperimentRegisterResponse> {
-        // Experiment::traced runs its callback on the caller's task, but its
-        // registration request still uses the shared SDK runtime.
+        // Registration shares the selected SDK runtime and request scheduler.
         let handle = self.clone();
         let token = token.to_owned();
         crate::operation::submit(async move {

@@ -198,6 +198,7 @@ pub(crate) trait SpanSubmitter: Send + Sync {
 #[allow(private_bounds)]
 pub struct SpanBuilder<S: SpanSubmitter> {
     name: Option<String>,
+    dataset_record_origin: Option<crate::types::DatasetRecordOrigin>,
     submitter: Arc<S>,
     credential: Credential,
     org_id: String,
@@ -218,6 +219,7 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
+            dataset_record_origin: self.dataset_record_origin.clone(),
             submitter: Arc::clone(&self.submitter),
             credential: self.credential.clone(),
             org_id: self.org_id.clone(),
@@ -332,6 +334,14 @@ impl SpanOrigin {
 
 #[allow(private_bounds)]
 impl<S: SpanSubmitter> SpanBuilder<S> {
+    pub(crate) fn dataset_record_origin(
+        mut self,
+        origin: crate::types::DatasetRecordOrigin,
+    ) -> Self {
+        self.dataset_record_origin = Some(origin);
+        self
+    }
+
     /// Set the span name.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
@@ -352,6 +362,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
     ) -> Self {
         Self {
             name: None,
+            dataset_record_origin: None,
             submitter,
             credential,
             org_id: org_id.into(),
@@ -508,6 +519,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
                 span_type: self.span_type,
                 purpose: self.purpose,
                 name: self.name,
+                dataset_record_origin: self.dataset_record_origin,
                 environment: self.environment,
                 span_origin: self.span_origin,
                 span_attributes_extra: self.span_attributes_extra,
@@ -833,6 +845,7 @@ struct SpanData {
     start_time: Option<f64>,
     end_time: Option<f64>,
     propagated_event: Option<Map<String, Value>>,
+    dataset_record_origin: Option<crate::types::DatasetRecordOrigin>,
 }
 
 impl From<SpanData> for SpanPayload {
@@ -871,6 +884,12 @@ impl From<SpanData> for SpanPayload {
 
         if let Some(propagated_event) = data.propagated_event {
             event_data.apply_propagated_event(&propagated_event);
+        }
+
+        if let Some(origin) = data.dataset_record_origin {
+            event_data
+                .extra
+                .insert("origin".into(), origin.into_value());
         }
 
         Self {

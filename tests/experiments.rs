@@ -364,7 +364,7 @@ async fn a_failed_registration_is_not_retried_by_every_write() {
         experiment
             .log(SpanLog::builder().input(json!("row")).build())
             .await
-            .unwrap();
+            .unwrap_err();
     }
     let registrations = server
         .received_requests()
