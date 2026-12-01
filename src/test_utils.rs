@@ -63,6 +63,7 @@ impl SpanSubmitter for MockBraintrustClient {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         let Credential::Token(token) = credential else {
             panic!("expected a static test credential");
@@ -73,7 +74,8 @@ impl SpanSubmitter for MockBraintrustClient {
             parent: parent_info,
         });
         let (sender, completion) = crate::Completion::pair();
-        let _ = sender.send(Ok(crate::DeliveryReceipt::new()));
+        let _ = crate::internal::write_outcome::WriteResponder::new(sender, outcome)
+            .send(Ok(crate::DeliveryReceipt::new()));
         completion
     }
 

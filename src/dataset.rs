@@ -843,6 +843,7 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
                     Credential::token_value(dataset.token.clone()),
                     payload,
                     Some(parent_info),
+                    None,
                 ));
             }
 
