@@ -7,7 +7,6 @@ use crate::log_queue::{
 use crate::{DeliveryReceipt, WriteError};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::oneshot;
 
 pub(super) struct Entry {
     pub(super) core: Arc<LogQueueCore>,
@@ -38,7 +37,7 @@ impl Entry {
     }
 }
 
-pub(super) type WriteSender = oneshot::Sender<Result<DeliveryReceipt, WriteError>>;
+pub(super) type WriteSender = crate::internal::write_outcome::WriteResponder;
 pub(super) struct Record {
     pub(super) observer: Arc<Observation>,
     pub(super) sender: Option<WriteSender>,

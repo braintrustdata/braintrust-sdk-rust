@@ -75,6 +75,7 @@ impl LogQueue {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
         capacity: &mut super::engine::PendingCapacity,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         crate::service::global()
@@ -90,6 +91,7 @@ impl LogQueue {
                     },
                 },
                 capacity,
+                outcome,
             )
     }
 
@@ -98,14 +100,22 @@ impl LogQueue {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
-        self.core.push(SubmitCommand {
-            credential,
-            item: QueuedItem::Span {
-                payload,
-                parent_info,
-            },
-        })
+        crate::service::global()
+            .expect("initialized service")
+            .engine
+            .submit_observed(
+                self.core.clone(),
+                SubmitCommand {
+                    credential,
+                    item: QueuedItem::Span {
+                        payload,
+                        parent_info,
+                    },
+                },
+                outcome,
+            )
     }
 
     pub(crate) fn submit_rows(
@@ -147,6 +157,7 @@ impl LogQueue {
                             },
                         },
                         capacity,
+                        None,
                     )
             })
             .collect()

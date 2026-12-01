@@ -747,6 +747,7 @@ fn pending_reservations_share_capacity_with_queued_rows_and_release_on_drop() {
         a.core.clone(),
         SubmitCommand::test_row("pending"),
         &mut pending,
+        None,
     );
     assert!(submitted.submission().is_ok());
     assert_eq!(engine.intake.lock().unwrap().retained, 2);

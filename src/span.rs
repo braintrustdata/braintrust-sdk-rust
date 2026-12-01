@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
 use crate::span_components::SpanComponents;
 use crate::types::{
@@ -162,6 +163,7 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError>;
 
     fn reserve_pending(&self) -> Result<Option<crate::logger::pending_auth::Reservation>> {
@@ -173,9 +175,10 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<WriteOutcome>,
         _capacity: &mut crate::log_queue::engine::PendingCapacity,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
-        self.submit(credential, payload, parent_info)
+        self.submit(credential, payload, parent_info, outcome)
     }
 
     fn tracks_pending(&self) -> bool {
@@ -556,11 +559,18 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
+        if inner.end_time.is_some() {
+            tracing::warn!(row_id = %self.row_id, "ignoring mutation of a finished span");
+            return crate::Completion::finished(Ok(crate::DeliveryReceipt::new()));
+        }
         apply_span_log_to_data(&mut inner, event);
         let payload = current_span_payload(&mut inner);
-        let completion =
-            self.submitter
-                .submit(self.credential.clone(), payload, self.parent_info.clone());
+        let completion = self.submitter.submit(
+            self.credential.clone(),
+            payload,
+            self.parent_info.clone(),
+            None,
+        );
         if completion.is_ok() {
             inner.has_flushed = true;
         }
@@ -578,6 +588,10 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
+        if let Some(outcome) = &inner.end_outcome {
+            return outcome.observe();
+        }
+        let outcome = WriteOutcome::default();
         apply_span_log_to_data(&mut inner, event);
         inner.end_time = Some(end_time);
         let payload = current_span_payload(&mut inner);
@@ -586,15 +600,20 @@ impl<S: SpanSubmitter> SpanHandle<S> {
                 self.credential.clone(),
                 payload,
                 self.parent_info.clone(),
+                Some(outcome.clone()),
                 capacity,
             )
         } else {
-            self.submitter
-                .submit(self.credential.clone(), payload, self.parent_info.clone())
+            self.submitter.submit(
+                self.credential.clone(),
+                payload,
+                self.parent_info.clone(),
+                Some(outcome.clone()),
+            )
         };
         if completion.is_ok() {
             inner.has_flushed = true;
-            inner.end_submitted = true;
+            inner.end_outcome = Some(outcome);
         }
         completion
     }
@@ -609,36 +628,45 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         self.submitter.flush()
     }
 
-    /// Mark the span as ended with the current timestamp.
-    ///
-    /// Calling `end()` multiple times is idempotent: once an end time is set,
-    /// subsequent calls return the same value without overwriting it.
-    pub fn end(&self) -> f64 {
+    /// Finish the span and observe delivery of its final snapshot.
+    /// Repeated calls observe the same admitted write, without replaying failures.
+    pub fn end(&self) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         self.end_with_time(epoch_secs())
     }
-
-    /// Mark the span as ended with an explicit timestamp (seconds since Unix epoch).
-    ///
-    /// Calling this multiple times is idempotent: once an end time is set,
-    /// subsequent calls return the previously-set value.
-    pub fn end_with_time(&self, end_time: f64) -> f64 {
+    /// Finish with a timestamp chosen once. Rejected admission can be retried;
+    /// accepted delivery outcomes are retained only by this finished span.
+    pub fn end_with_time(
+        &self,
+        end_time: f64,
+    ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         let mut inner = self
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
-        let chosen_time = *inner.end_time.get_or_insert(end_time);
-        if inner.end_submitted {
-            return chosen_time;
+        inner.end_time.get_or_insert(end_time);
+        if let Some(outcome) = &inner.end_outcome {
+            return outcome.observe();
         }
+        let outcome = WriteOutcome::default();
         let payload = current_span_payload(&mut inner);
-        let completion =
-            self.submitter
-                .submit(self.credential.clone(), payload, self.parent_info.clone());
+        let completion = self.submitter.submit(
+            self.credential.clone(),
+            payload,
+            self.parent_info.clone(),
+            Some(outcome.clone()),
+        );
         if completion.is_ok() {
             inner.has_flushed = true;
-            inner.end_submitted = true;
+            inner.end_outcome = Some(outcome);
         }
-        chosen_time
+        completion
+    }
+    /// The chosen end time, including while final admission needs retrying.
+    pub fn end_time(&self) -> Option<f64> {
+        self.inner
+            .lock()
+            .expect("span mutex should not be poisoned")
+            .end_time
     }
 
     /// Kept for compatibility: delivery is continuous, so logged span data is
@@ -782,7 +810,7 @@ struct SpanData {
     row_id: String,
     span_id: String,
     has_flushed: bool,
-    end_submitted: bool,
+    end_outcome: Option<WriteOutcome>,
     org_id: String,
     org_name: Option<String>,
     project_name: Option<String>,
@@ -1089,8 +1117,10 @@ mod tests {
                 _: Credential,
                 payload: SpanPayload,
                 _: Option<ParentSpanInfo>,
+                outcome: Option<WriteOutcome>,
             ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
                 let (sender, mut completion) = crate::Completion::pair();
+                let sender = crate::internal::write_outcome::WriteResponder::new(sender, outcome);
                 if self.reject.load(Ordering::Relaxed) {
                     completion.record_issuance(Err(crate::EnqueueError::Full.into()));
                 } else {
@@ -1118,11 +1148,12 @@ mod tests {
             "rejected writes do not count as a first admission"
         );
         submitter.reject.store(true, Ordering::Relaxed);
-        assert_eq!(span.end_with_time(10.0), 10.0);
+        assert!(span.end_with_time(10.0).is_err());
+        assert_eq!(span.end_time(), Some(10.0));
         assert_eq!(submitter.accepted.lock().unwrap().len(), 1);
         submitter.reject.store(false, Ordering::Relaxed);
-        assert_eq!(span.end_with_time(20.0), 10.0);
-        assert_eq!(span.end_with_time(30.0), 10.0);
+        assert!(span.end_with_time(20.0).is_ok());
+        assert!(span.end_with_time(30.0).is_ok());
         let accepted = submitter.accepted.lock().unwrap();
         assert_eq!(accepted.len(), 2);
         assert_eq!(accepted[1].metrics.as_ref().unwrap()["end"], 10.0);
@@ -1331,8 +1362,9 @@ mod tests {
         let (span, _collector) = build_test_span();
         let first = span.end_with_time(123.0);
         let second = span.end_with_time(456.0);
-        assert_eq!(first, 123.0);
-        assert_eq!(second, 123.0);
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(span.end_time(), Some(123.0));
     }
 
     #[tokio::test]

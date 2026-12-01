@@ -202,12 +202,22 @@ impl Engine {
         Some(entries)
     }
 
+    #[cfg(test)]
     pub fn submit(
         self: &Arc<Self>,
         core: Arc<LogQueueCore>,
         command: SubmitCommand,
     ) -> Completion<DeliveryReceipt, WriteError> {
+        self.submit_observed(core, command, None)
+    }
+    pub(crate) fn submit_observed(
+        self: &Arc<Self>,
+        core: Arc<LogQueueCore>,
+        command: SubmitCommand,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
+    ) -> Completion<DeliveryReceipt, WriteError> {
         let (sender, mut completion) = Completion::pair();
+        let sender = crate::internal::write_outcome::WriteResponder::new(sender, outcome);
         let result = self
             .enqueue(core, [(command, Some(sender))], None)
             .pop()
@@ -220,8 +230,10 @@ impl Engine {
         core: Arc<LogQueueCore>,
         command: SubmitCommand,
         permit: &mut PendingCapacity,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
     ) -> Completion<DeliveryReceipt, WriteError> {
         let (sender, mut completion) = Completion::pair();
+        let sender = crate::internal::write_outcome::WriteResponder::new(sender, outcome);
         let result = self
             .enqueue(core, [(command, Some(sender))], Some(permit))
             .pop()

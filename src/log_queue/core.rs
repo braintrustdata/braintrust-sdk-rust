@@ -57,16 +57,6 @@ impl LogQueueCore {
         (endpoint, name)
     }
 
-    pub(super) fn push(
-        self: &Arc<Self>,
-        cmd: SubmitCommand,
-    ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
-        crate::service::global()
-            .expect("initialized service")
-            .engine
-            .submit(self.clone(), cmd)
-    }
-
     pub(crate) fn rejected(&self, cmd: SubmitCommand) {
         self.record_full(1);
         self.dump_dropped_row_if_configured(cmd);
