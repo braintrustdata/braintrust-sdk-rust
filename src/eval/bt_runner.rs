@@ -311,8 +311,14 @@ impl BtEvalRunner {
                     Ok(_) => Ok(()),
                     Err(BtEvalError::Stopped) => Err(BtEvalError::Stopped),
                     Err(error) => {
-                        let output_failed = matches!(&error, BtEvalError::Run(run) if run.failures.iter().any(|failure| matches!(failure, super::EvalRunFailure::Reporting { .. })));
-                        if let Some(sse) = sse.as_ref().filter(|_| !output_failed) {
+                        let socket_failed = matches!(
+                            &error,
+                            BtEvalError::Run(run) if run.failures.iter().any(|failure| matches!(
+                                failure,
+                                super::EvalRunFailure::Reporting { source: ReportError::Io(_), .. }
+                            ))
+                        );
+                        if let Some(sse) = sse.as_ref().filter(|_| !socket_failed) {
                             if let Err(output) =
                                 sse.send("error", &json!({"message":error.to_string()}))
                             {

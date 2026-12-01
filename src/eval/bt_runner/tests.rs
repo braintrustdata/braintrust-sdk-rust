@@ -134,9 +134,11 @@ async fn terminate_on_failure_returns_an_error_and_retains_failed_session_status
 #[tokio::test]
 async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
     crate::runtime::handle().unwrap();
-    struct Broken;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Broken(Arc<AtomicUsize>);
     impl Write for Broken {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
             Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "closed socket",
@@ -146,8 +148,9 @@ async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
             Ok(())
         }
     }
+    let attempts = Arc::new(AtomicUsize::new(0));
     let sse = Arc::new(SseWriter {
-        writer: Mutex::new(Box::new(Broken)),
+        writer: Mutex::new(Box::new(Broken(attempts.clone()))),
     });
     let result =
         super::super::run(local_options(false).with_reporter(SseReporter { sse: sse.clone() }))
@@ -162,7 +165,64 @@ async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
         }]
     ));
     assert_eq!(error.partial.unwrap().successful_cases, 1);
+    let mut runner = local_reported_runner(local_config(true), sse);
+    assert!(runner.eval("project", local_options(false)).await.is_err());
+    assert!(!runner.finish().await.unwrap());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "one write attempt per run"
+    );
 }
+#[tokio::test]
+async fn serialization_failure_closes_sse_for_inputs_and_outputs() {
+    use crate::eval::{Case, EvalDefinition, SimpleFnTask};
+    struct InvalidValue(bool);
+    impl Serialize for InvalidValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if self.0 {
+                Err(serde::ser::Error::custom("unserializable case"))
+            } else {
+                serializer.serialize_u8(1)
+            }
+        }
+    }
+    for fail_input in [false, true] {
+        for terminate in [false, true] {
+            let output = Buffer::default();
+            let sse = Arc::new(SseWriter {
+                writer: Mutex::new(Box::new(output.clone())),
+            });
+            let mut runner = local_reported_runner(local_config(terminate), sse);
+            let options = EvalOpts::builder()
+                .name("serialization".into())
+                .source(vec![Case::builder().input(InvalidValue(fail_input)).build()].into())
+                .definition(
+                    EvalDefinition::new(
+                        Box::new(SimpleFnTask::new(|input: &InvalidValue| {
+                            Ok(InvalidValue(!input.0))
+                        })),
+                        vec![],
+                    )
+                    .unwrap(),
+                )
+                .build();
+            assert_eq!(runner.eval("project", options).await.is_err(), terminate);
+            assert!(!runner.finish().await.unwrap());
+            let bytes = output.0.lock().unwrap();
+            let events: Vec<_> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .split("\n\n")
+                .filter(|event| !event.is_empty())
+                .collect();
+            assert_eq!(events.len(), 2, "each start needs one closing event");
+            assert!(events[0].starts_with("event: start\ndata: "));
+            assert!(events[1].starts_with("event: error\ndata: "));
+            assert!(events[1].contains("unserializable case"));
+        }
+    }
+}
+
 fn quiet_options(input: usize) -> EvalOpts<usize, usize> {
     let mut opts = local_options(false);
     opts.quiet = true;
