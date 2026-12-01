@@ -476,16 +476,16 @@ async fn invalid_public_login_state_does_not_stop_other_clients() {
         "invalid URL".into(),
         server.uri(),
     );
-    bad.log_rows_with_credentials("token", "org", None, [row("bad", "p")]);
-    // A row can fail before flush captures its cutoff. Once retired, its
-    // failure must not be replayed by a later flush.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while bad.dropped_rows().upload_failed == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let failed = bad
+        .span_builder_with_credentials("token", "org")
+        .project_name("p")
+        .build()
+        .log(Default::default())
+        .await;
+    assert!(matches!(
+        failed,
+        Err(braintrust_sdk_rust::WriteError::Delivery(_))
+    ));
     bad.flush().await.unwrap();
     assert_eq!(bad.dropped_rows().upload_failed, 1);
     let good = client(&server);
