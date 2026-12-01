@@ -178,7 +178,7 @@ async fn dataset_insert_flushes_to_logs_endpoint() {
     )
     .unwrap();
     assert!(update["rows"][0].get("input").is_none());
-    assert_eq!(update["rows"][0]["expected"], json!(null));
+    assert_eq!(update["rows"][0].get("expected"), Some(&json!(null)));
     assert_eq!(update["rows"][0]["tags"], json!([]));
 }
 

@@ -7,7 +7,10 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```no_run
+//! use braintrust_sdk_rust::{BraintrustClient, DatasetInsert};
+//! use serde_json::json;
+//! # async fn example(client: &BraintrustClient) -> anyhow::Result<()> {
 //! let dataset = client
 //!     .dataset_builder()
 //!     .await?
@@ -19,10 +22,12 @@
 //!     DatasetInsert::builder()
 //!         .input(json!({"question": "What is 2+2?"}))
 //!         .expected(json!({"answer": "4"}))
-//!         .build()?
-//! ).await;
+//!         .build()
+//! ).await?;
 //!
 //! dataset.flush().await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use futures::FutureExt;
@@ -64,6 +69,7 @@ use crate::types::{ParentSpanInfo, SpanPayload};
 /// fields.input = Some(serde_json::json!(1));
 /// ```
 #[derive(bon::Builder, Debug, Clone, Default, Serialize)]
+#[builder(state_mod(vis = "pub"))]
 pub struct DatasetFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(into)]
@@ -118,6 +124,7 @@ impl DatasetFields {
 /// let record = DatasetInsert::default();
 /// ```
 #[derive(bon::Builder, Debug, Clone)]
+#[builder(state_mod(vis = "pub"))]
 pub struct DatasetInsert {
     #[builder(field)]
     pub(crate) metadata: Option<Map<String, Value>>,

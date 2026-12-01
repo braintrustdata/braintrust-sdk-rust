@@ -20,7 +20,7 @@ use crate::types::{
 ///
 /// Use `SpanLog::builder()` to construct instances.
 #[derive(bon::Builder, Clone, Default)]
-#[builder(derive(Clone))]
+#[builder(derive(Clone), state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct SpanLog {
     /// Score values (0-1 range recommended) for evaluation.
@@ -269,6 +269,7 @@ impl SpanOriginEnvironment {
 /// origin.name = Some("other".into());
 /// ```
 #[derive(bon::Builder, Clone, Debug, Default, PartialEq, Eq)]
+#[builder(state_mod(vis = "pub"))]
 pub struct SpanOrigin {
     /// Overrides `span_origin.name` (e.g. `"braintrust.plugin.codex"`).
     #[builder(into)]

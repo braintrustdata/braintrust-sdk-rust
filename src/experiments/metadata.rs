@@ -59,6 +59,7 @@ pub struct ExportedExperiment {
 
 /// Repository information for experiment tracking.
 #[derive(bon::Builder, Debug, Clone, Default, Serialize)]
+#[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct RepoInfo {
     /// Git commit SHA.

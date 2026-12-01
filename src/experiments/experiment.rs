@@ -221,6 +221,9 @@ impl<
 
     /// Start a new root span for this experiment.
     ///
+    /// The builder starts with this experiment as its parent. Explicitly replacing
+    /// `parent_info` selects another destination under the same credentials.
+    ///
     /// Use this for more control over span lifecycle. Once called,
     /// you cannot use `log()` on this experiment.
     #[must_use = "await or call blocking_wait to obtain the result"]
@@ -489,11 +492,15 @@ impl<
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let result = experiment.traced(|span| async move {
-    ///     span.log(SpanLog::builder().input(json!({"x": 1})).build().unwrap());
-    ///     compute_result()
+    /// ```no_run
+    /// use braintrust_sdk_rust::{Experiment, SpanLog};
+    /// use serde_json::json;
+    /// # async fn example(experiment: &Experiment) {
+    /// let _result = experiment.traced(|span| async move {
+    ///     span.log(SpanLog::builder().input(json!({"x": 1})).build());
+    ///     1
     /// }).await;
+    /// # }
     /// ```
     pub async fn traced<F, Fut, R>(&self, callback: F) -> R
     where

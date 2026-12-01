@@ -29,8 +29,8 @@ pub use braintrust_api_client as api;
 
 pub use completion::{BlockingWaitError, Completion};
 pub use dataset::{
-    DatasetBuilderError, DatasetFields, DatasetInsert, DatasetInsertBuilder, DatasetRecord,
-    DatasetSummary,
+    dataset_fields_builder, dataset_insert_builder, DatasetBuilderError, DatasetFields,
+    DatasetFieldsBuilder, DatasetInsert, DatasetInsertBuilder, DatasetRecord, DatasetSummary,
 };
 pub use delivery::{
     DeliveryError, DeliveryReceipt, EnqueueError, ExecutionError, FlushError, FlushFailure,
@@ -38,9 +38,10 @@ pub use delivery::{
 };
 pub use error::{BraintrustError, Result};
 pub use experiments::{
-    BaseExperimentInfo, ExperimentBuilderError, ExperimentSummary, ExportedExperiment, Feedback,
-    FeedbackBuilder, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
-    ProjectMetadata, RepoInfo, ScoreSummary,
+    feedback_builder, repo_info_builder, BaseExperimentInfo, ExperimentBuilderError,
+    ExperimentSummary, ExportedExperiment, Feedback, FeedbackBuilder, GitMetadataCollect,
+    GitMetadataField, GitMetadataSettings, MetricSummary, ProjectMetadata, RepoInfo,
+    RepoInfoBuilder, ScoreSummary,
 };
 pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
@@ -49,7 +50,10 @@ pub use logger::{
     DEFAULT_APP_URL,
 };
 pub use logs3::{Logs3BatchUploader, Logs3UploadResult};
-pub use span::{SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginEnvironment};
+pub use span::{
+    span_log_builder, span_origin_builder, SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginBuilder,
+    SpanOriginEnvironment,
+};
 pub use span_components::{project_logs_identifier, ProjectLogsIdentifier, SpanComponents};
 pub use stream::{
     wrap_stream_with_span, BraintrustStream, ChatMessage, ChatMessageBuilder,
