@@ -4,7 +4,7 @@ mod support;
 
 use support::MockServer;
 
-use braintrust_sdk_rust::{BraintrustClient, DatasetInsert};
+use braintrust_sdk_rust::{BraintrustClient, DatasetFields, DatasetInsert};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -117,7 +117,7 @@ async fn dataset_insert_flushes_to_logs_endpoint() {
     Mock::given(method("POST"))
         .and(path("/logs3"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -145,8 +145,7 @@ async fn dataset_insert_flushes_to_logs_endpoint() {
             DatasetInsert::builder()
                 .input(json!({"question": "What is 2+2?"}))
                 .expected(json!({"answer": "4"}))
-                .build()
-                .expect("record"),
+                .build(),
         )
         .await
         .unwrap();
@@ -157,8 +156,30 @@ async fn dataset_insert_flushes_to_logs_endpoint() {
     dataset.flush().await.expect("flush");
     client.flush().await.expect("client flush");
 
-    // Give the background worker time to process
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    dataset
+        .update(
+            &record_id,
+            DatasetFields::builder()
+                .expected(json!(null))
+                .tags(vec![])
+                .build(),
+        )
+        .await
+        .unwrap();
+    dataset.flush().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let update: serde_json::Value = serde_json::from_slice(
+        &requests
+            .iter()
+            .rev()
+            .find(|request| request.url.path() == "/logs3")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert!(update["rows"][0].get("input").is_none());
+    assert_eq!(update["rows"][0]["expected"], json!(null));
+    assert_eq!(update["rows"][0]["tags"], json!([]));
 }
 
 #[tokio::test]
@@ -225,9 +246,9 @@ async fn dataset_fetch_returns_records() {
     let rest = iter.collect();
     let records = rest.await.unwrap();
 
-    assert_eq!(first.await.unwrap().unwrap().id, "rec-1");
+    assert_eq!(first.await.unwrap().unwrap().id(), "rec-1");
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].id, "rec-2");
+    assert_eq!(records[0].id(), "rec-2");
 }
 
 #[tokio::test]
@@ -275,7 +296,7 @@ async fn overlapping_dataset_flushes_share_the_covered_failure() {
         .build()
         .unwrap();
     dataset
-        .insert(DatasetInsert::builder().input(json!(1)).build().unwrap())
+        .insert(DatasetInsert::builder().input(json!(1)).build())
         .await
         .unwrap();
     let first = dataset.flush();
@@ -404,14 +425,7 @@ async fn dataset_flush_covers_its_unawaited_writes_and_only_its_own() {
             .clone()],
     );
     // Queued when called, though never awaited.
-    drop(
-        dataset.insert(
-            DatasetInsert::builder()
-                .input(json!("row"))
-                .build()
-                .unwrap(),
-        ),
-    );
+    drop(dataset.insert(DatasetInsert::builder().input(json!("row")).build()));
     dataset
         .flush()
         .await
@@ -488,7 +502,7 @@ async fn datasets_built_from_clones_flush_independently() {
     let second = builder.dataset_name("second").build().unwrap();
 
     first
-        .insert(DatasetInsert::builder().input(json!(1)).build().unwrap())
+        .insert(DatasetInsert::builder().input(json!(1)).build())
         .await
         .unwrap();
     let failed = first.flush();
@@ -496,7 +510,7 @@ async fn datasets_built_from_clones_flush_independently() {
         .await
         .unwrap();
     second
-        .insert(DatasetInsert::builder().input(json!(2)).build().unwrap())
+        .insert(DatasetInsert::builder().input(json!(2)).build())
         .await
         .unwrap();
     let successful = second.flush();

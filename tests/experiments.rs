@@ -2,7 +2,7 @@ mod support;
 
 use support::MockServer;
 
-use braintrust_sdk_rust::{BraintrustClient, ExperimentLog, Feedback};
+use braintrust_sdk_rust::{BraintrustClient, Feedback, SpanLog};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -44,7 +44,7 @@ async fn experiment_log_flushes_to_logs_endpoint() {
 
     let _id = experiment
         .log(
-            ExperimentLog::builder()
+            SpanLog::builder()
                 .input(json!({"question": "What is 2+2?"}))
                 .output(json!({"answer": "4"}))
                 .expected(json!({"answer": "4"}))
@@ -129,7 +129,7 @@ async fn experiment_log_feedback_sends_merge_event() {
 
     // Log an event
     let id = experiment
-        .log(ExperimentLog::builder().input(json!("test input")).build())
+        .log(SpanLog::builder().input(json!("test input")).build())
         .await
         .unwrap();
 
@@ -140,8 +140,7 @@ async fn experiment_log_feedback_sends_merge_event() {
             Feedback::builder()
                 .score("human_rating", 0.9)
                 .comment("Good response")
-                .build()
-                .expect("build feedback"),
+                .build(),
         )
         .await
         .unwrap();
@@ -222,7 +221,7 @@ async fn experiment_summarize_returns_summary() {
 
     // Log an event first
     experiment
-        .log(ExperimentLog::builder().input(json!("test")).build())
+        .log(SpanLog::builder().input(json!("test")).build())
         .await
         .unwrap();
 
@@ -291,14 +290,11 @@ async fn feedback_is_not_overwritten_by_a_later_flush() {
         .build()
         .unwrap();
     let id = experiment
-        .log(ExperimentLog::builder().score("accuracy", 0.2).build())
+        .log(SpanLog::builder().score("accuracy", 0.2).build())
         .await
         .unwrap();
     experiment
-        .log_feedback(
-            &id,
-            Feedback::builder().score("accuracy", 0.9).build().unwrap(),
-        )
+        .log_feedback(&id, Feedback::builder().score("accuracy", 0.9).build())
         .await
         .unwrap();
     experiment.flush().await.unwrap();
@@ -324,7 +320,7 @@ async fn flush_covers_writes_started_before_it_even_if_not_awaited() {
         .build()
         .unwrap();
     // Started, never awaited; the write first waits for registration.
-    drop(experiment.log(ExperimentLog::builder().input(json!("not awaited")).build()));
+    drop(experiment.log(SpanLog::builder().input(json!("not awaited")).build()));
     experiment.flush().await.unwrap();
     let rows = uploaded_rows(&server).await;
     assert!(
@@ -348,7 +344,7 @@ async fn a_failed_registration_is_not_retried_by_every_write() {
         .unwrap();
     for _ in 0..3 {
         experiment
-            .log(ExperimentLog::builder().input(json!("row")).build())
+            .log(SpanLog::builder().input(json!("row")).build())
             .await
             .unwrap();
     }
@@ -392,7 +388,7 @@ async fn client_flush_covers_experiment_log_during_registration() {
         .project_name("test-project")
         .build()
         .unwrap();
-    let write = experiment.log(ExperimentLog::builder().input(json!("pending")).build());
+    let write = experiment.log(SpanLog::builder().input(json!("pending")).build());
     let report = client.flush().await.unwrap();
     write.await.unwrap();
     assert_eq!(report.delivered(), 1);
@@ -428,7 +424,7 @@ async fn client_shutdown_drains_experiment_log_during_registration() {
         .project_name("test-project")
         .build()
         .unwrap();
-    let write = experiment.log(ExperimentLog::builder().input(json!("pending")).build());
+    let write = experiment.log(SpanLog::builder().input(json!("pending")).build());
     let report = client
         .shutdown(std::time::Duration::from_secs(5))
         .await
@@ -467,7 +463,7 @@ async fn experiment_flush_reports_failure_of_write_waiting_for_registration() {
         .project_name("test-project")
         .build()
         .unwrap();
-    let write = experiment.log(ExperimentLog::builder().input(json!("pending")).build());
+    let write = experiment.log(SpanLog::builder().input(json!("pending")).build());
     let flush = experiment.flush();
     write.await.unwrap();
     assert!(flush.await.is_err());

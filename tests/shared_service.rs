@@ -416,8 +416,7 @@ async fn dataset_flush_retains_pending_rows_when_registration_fails() {
         .insert(
             braintrust_sdk_rust::DatasetInsert::builder()
                 .input(json!("pending row"))
-                .build()
-                .unwrap(),
+                .build(),
         )
         .await
         .unwrap();
@@ -566,8 +565,7 @@ async fn dataset_flush_reports_rejected_rows_when_client_capacity_is_full() {
         .insert(
             braintrust_sdk_rust::DatasetInsert::builder()
                 .input(json!("rejected"))
-                .build()
-                .unwrap(),
+                .build(),
         )
         .await
         .unwrap();

@@ -34,7 +34,7 @@ pub enum BlockingWaitError<E> {
 /// not cancel accepted work.
 ///
 /// For best-effort logging, you can ignore the completion from
-/// [`crate::SpanHandle::log`]. Await it or call [`Self::blocking_wait`] if you
+/// `SpanHandle::log`. Await it or call [`Self::blocking_wait`] if you
 /// need to confirm delivery. Methods such as [`crate::BraintrustClientBuilder::build`]
 /// and [`crate::BraintrustClient::flush`] warn when you discard their completion.
 /// Use `let _ = …` to discard one deliberately.
@@ -49,7 +49,7 @@ pub enum BlockingWaitError<E> {
 /// use braintrust_sdk_rust::{BraintrustClient, SpanHandle, SpanLog};
 /// use std::time::Duration;
 ///
-/// # async fn example(client: &BraintrustClient, span: &SpanHandle<BraintrustClient>)
+/// # async fn example(client: &BraintrustClient, span: &SpanHandle)
 /// # -> Result<(), Box<dyn std::error::Error>> {
 /// let completion = span.log(SpanLog::default()); // admission happens now
 /// if let Err(error) = completion.submission() {

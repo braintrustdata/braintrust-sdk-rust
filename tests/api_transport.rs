@@ -73,13 +73,10 @@ async fn dataset_queries_and_summaries_use_the_discovered_api() {
         .await
         .unwrap();
     assert_eq!(
-        records
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>(),
+        records.iter().map(|row| row.id()).collect::<Vec<_>>(),
         ["first", "second"]
     );
-    assert_eq!(records[0].xact_id.as_deref(), Some("version"));
+    assert_eq!(records[0].xact_id(), Some("version"));
     assert_eq!(dataset.summarize().await.unwrap().total_records(), Some(2));
 }
 
@@ -240,12 +237,7 @@ async fn queued_overflow_retries_the_reference_without_reuploading_or_leaking_cr
         .unwrap()
         .project_name("project")
         .build();
-    span.log(
-        SpanLog::builder()
-            .input(json!("x".repeat(8000)))
-            .build()
-            .unwrap(),
-    );
+    span.log(SpanLog::builder().input(json!("x".repeat(8000))).build());
     span.flush().await.unwrap();
     let requests = api.received_requests().await.unwrap();
     let overflow = requests

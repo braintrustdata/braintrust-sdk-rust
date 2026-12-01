@@ -58,7 +58,7 @@ fn test_eval_types_compile() {
         ..Default::default()
     }];
 
-    let _dataset: Box<dyn Dataset<String, String>> = cases.into();
+    let _dataset: Box<dyn braintrust_sdk_rust::eval::Dataset<String, String>> = cases.into();
     let _task: Box<dyn Task<String, String>> =
         Box::new(SimpleFnTask::new(|input: &String| Ok(input.to_uppercase())));
     let _scorers: Vec<Box<dyn Scorer<String, String>>> = vec![Box::new(ExactMatch::new())];
@@ -131,7 +131,7 @@ fn test_eval_opts_builder() {
         ..Default::default()
     }];
 
-    let dataset: Box<dyn Dataset<String, String>> = cases.into();
+    let dataset: Box<dyn braintrust_sdk_rust::eval::Dataset<String, String>> = cases.into();
     let task: Box<dyn Task<String, String>> =
         Box::new(SimpleFnTask::new(|input: &String| Ok(input.to_uppercase())));
     let scorers: Vec<Box<dyn Scorer<String, String>>> = vec![Box::new(ExactMatch::new())];

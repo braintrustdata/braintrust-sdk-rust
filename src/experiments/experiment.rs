@@ -13,12 +13,11 @@ use crate::experiments::api::{
     BaseExperimentFetcher, ExperimentComparisonFetcher, ExperimentRegisterRequest,
     ExperimentRegistrar,
 };
-use crate::experiments::event_log::ExperimentLog;
 use crate::experiments::feedback::Feedback;
 use crate::experiments::metadata::{
     BaseExperimentInfo, ExportedExperiment, ProjectMetadata, RepoInfo,
 };
-use crate::experiments::span_builder::ExperimentSpanBuilder;
+
 use crate::experiments::summary::{ExperimentSummary, MetricSummary, ScoreSummary};
 use crate::log_queue::Credential;
 use crate::span::{SpanBuilder, SpanHandle, SpanLog, SpanSubmitter};
@@ -146,7 +145,7 @@ impl<
     ///
     /// Panics if `start_span()` has already been called on this experiment,
     /// as mixing `log()` and `start_span()` is not supported.
-    pub fn log(&self, event: ExperimentLog) -> crate::Completion<String, crate::BraintrustError> {
+    pub fn log(&self, event: SpanLog) -> crate::Completion<String, crate::BraintrustError> {
         if self.called_start_span.load(Ordering::Acquire) {
             panic!(
                 "Cannot use log() after start_span() has been called. \
@@ -192,14 +191,10 @@ impl<
                     let capacity = capacity.ok_or_else(|| {
                         crate::BraintrustError::Background("missing pending capacity".into())
                     })?;
-                    Ok(vec![span.log_and_end(
-                        event.into_span_log(),
-                        end_time,
-                        Some(capacity),
-                    )])
+                    Ok(vec![span.log_and_end(event, end_time, Some(capacity))])
                 })?;
             } else {
-                drop(span.log_and_end(event.into_span_log(), end_time, None));
+                drop(span.log_and_end(event, end_time, None));
             }
             // The next log() call starts where this one ended.
             experiment
@@ -229,19 +224,31 @@ impl<
     /// Use this for more control over span lifecycle. Once called,
     /// you cannot use `log()` on this experiment.
     #[must_use = "await or call blocking_wait to obtain the result"]
-    pub fn start_span(
-        &self,
-    ) -> crate::Completion<ExperimentSpanBuilder<'static, S>, crate::BraintrustError> {
+    pub fn start_span(&self) -> crate::Completion<SpanBuilder<S>, crate::BraintrustError> {
         self.called_start_span.store(true, Ordering::Release);
         let experiment = self.clone();
         crate::operation::submit(async move { Ok(experiment.registered_span_builder().await) })
     }
 
     /// Register the experiment and switch it to explicit spans.
-    async fn registered_span_builder(&self) -> ExperimentSpanBuilder<'static, S> {
+    async fn registered_span_builder(&self) -> SpanBuilder<S> {
         self.called_start_span.store(true, Ordering::Release);
         let metadata = self.ensure_registered().await;
-        ExperimentSpanBuilder::new(self.clone(), metadata)
+        {
+            let mut builder = SpanBuilder::new(
+                self.submitter.clone(),
+                self.token.clone(),
+                self.org_id.clone(),
+            )
+            .parent_info(ParentSpanInfo::Experiment {
+                object_id: metadata.experiment_id.clone(),
+            })
+            .span_type(SpanType::Eval);
+            if let Some(org) = &self.org_name {
+                builder = builder.org_name(org.clone());
+            }
+            builder
+        }
     }
 
     /// Log feedback on an existing span/record.

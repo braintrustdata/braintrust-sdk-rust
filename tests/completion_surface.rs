@@ -72,18 +72,13 @@ async fn high_level_operations_work_from_a_plain_sync_thread() {
                 .build()
                 .unwrap();
             dataset
-                .insert(
-                    DatasetInsert::builder()
-                        .input(json!("hello"))
-                        .build()
-                        .unwrap(),
-                )
+                .insert(DatasetInsert::builder().input(json!("hello")).build())
                 .blocking_wait()
                 .unwrap();
             dataset.flush().blocking_wait().unwrap();
             let mut records = dataset.fetch(Some(1)).blocking_wait().unwrap();
             assert_eq!(
-                records.next().blocking_wait().unwrap().unwrap().id,
+                records.next().blocking_wait().unwrap().unwrap().id(),
                 "record"
             );
             assert!(records.next().blocking_wait().unwrap().is_none());
