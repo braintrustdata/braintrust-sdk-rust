@@ -102,7 +102,12 @@ mod tests {
         impl futures::task::ArcWake for Reenter {
             fn wake_by_ref(this: &Arc<Self>) {
                 assert!(this.outcome.0.try_lock().is_ok());
-                assert!(this.outcome.observe().is_ok());
+                let mut completion = Box::pin(this.outcome.observe());
+                let mut context = Context::from_waker(futures::task::noop_waker_ref());
+                assert!(matches!(
+                    completion.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Ok(_))
+                ));
                 this.wakes.fetch_add(1, Ordering::SeqCst);
             }
         }
