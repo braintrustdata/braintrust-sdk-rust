@@ -7,6 +7,7 @@ use crate::SpanHandle;
 
 /// A single test case for evaluation
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 pub struct Case<I, O> {
     /// The input to the task
     pub(crate) input: I,
@@ -85,6 +86,7 @@ pub type Scores = Vec<Score>;
 
 /// Arguments passed to a scorer
 #[derive(Debug, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 pub struct ScorerArgs<'a, I, O> {
     /// The input that was provided
     pub(crate) input: &'a I,
@@ -324,6 +326,10 @@ impl<I, O> EvalResult<I, O> {
     pub fn input(&self) -> &I {
         &self.input
     }
+    /// Take ownership of the computed output, if the task succeeded.
+    pub fn into_output(self) -> Option<O> {
+        self.output
+    }
     pub fn output(&self) -> Option<&O> {
         self.output.as_ref()
     }
@@ -375,6 +381,10 @@ impl ScoreStats {
 impl<I, O> EvalSummary<I, O> {
     pub fn name(&self) -> &str {
         &self.name
+    }
+    /// Take ownership of the case results without cloning them.
+    pub fn into_results(self) -> Vec<EvalResult<I, O>> {
+        self.results
     }
     pub fn results(&self) -> &[EvalResult<I, O>] {
         &self.results

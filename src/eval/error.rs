@@ -56,8 +56,6 @@ pub enum EvalConfigError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EvalRunFailure {
-    #[error("failed to initialize evaluation runtime: {0}")]
-    Runtime(#[source] crate::BraintrustError),
     #[error(transparent)]
     Config(#[from] EvalConfigError),
     #[error("case source failed at index {case_index}: {source}")]
@@ -149,6 +147,10 @@ impl<I, O> From<crate::EnqueueError> for EvalRunError<I, O> {
 impl<I, O> EvalRunError<I, O> {
     pub fn failures(&self) -> &[EvalRunFailure] {
         &self.failures
+    }
+    /// Recover completed cases without cloning inputs or outputs.
+    pub fn into_partial(self) -> Option<super::EvalSummary<I, O>> {
+        self.partial.map(|summary| *summary)
     }
     pub fn partial(&self) -> Option<&super::EvalSummary<I, O>> {
         self.partial.as_deref()

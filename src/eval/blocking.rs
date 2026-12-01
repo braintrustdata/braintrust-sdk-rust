@@ -1,24 +1,19 @@
-//! Managed blocking invocation on the run's fixed execution binding.
-use tokio::runtime::Handle;
-
+//! Isolate user callbacks from delivery encoding, DNS, and other runtime work.
 pub(crate) async fn invoke<T: Send + 'static>(
-    binding: Option<&Handle>,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    let binding = binding.ok_or_else(|| {
-        anyhow::anyhow!("blocking callbacks require a managed evaluation executor")
-    })?;
-    let task = binding.spawn_blocking(work);
-    // Abort queued work on run cancellation. Tokio cannot interrupt a closure
-    // already running; its owned data remains valid until that closure returns.
-    struct AbortOnDrop(tokio::task::AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _abort = AbortOnDrop(task.abort_handle());
-    task.await?
+    // Dropping the task cancels queued work. Running closures retain their owned
+    // data until they return; synchronous application code cannot be interrupted.
+    ::blocking::unblock(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)))
+        .await
+        .map_err(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            anyhow::anyhow!("evaluation callback panicked: {message}")
+        })?
 }
 
 #[cfg(test)]
@@ -31,28 +26,38 @@ mod tests {
 
     #[test]
     fn dropping_an_invocation_cancels_queued_work_before_it_can_start() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let binding = runtime.handle().clone();
+        // Limit the ecosystem pool in an isolated process, without changing
+        // capacity for other unit tests executing callbacks concurrently.
+        if std::env::var_os("BT_EVAL_BLOCKING_QUEUE_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "eval::blocking::tests::dropping_an_invocation_cancels_queued_work_before_it_can_start", "--nocapture"])
+                .env("BT_EVAL_BLOCKING_QUEUE_CHILD", "1")
+                .env("BLOCKING_MAX_THREADS", "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let (release, waiting) = std::sync::mpsc::channel();
         let (entered, started) = std::sync::mpsc::channel();
-        let occupied = binding.spawn_blocking(move || {
+        let occupied = ::blocking::unblock(move || {
             entered.send(()).unwrap();
             waiting
                 .recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap()
+                .unwrap();
         });
         started
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
         let called = Arc::new(AtomicBool::new(false));
-        runtime.block_on(async {
+        futures::executor::block_on(async {
             {
                 let called = called.clone();
-                let callback = invoke(Some(&binding), move || {
+                let callback = invoke(move || {
                     called.store(true, Ordering::SeqCst);
                     Ok(())
                 });
@@ -60,8 +65,8 @@ mod tests {
                 assert!(futures::poll!(callback).is_pending());
             }
             release.send(()).unwrap();
-            occupied.await.unwrap();
-            binding.spawn_blocking(|| ()).await.unwrap();
+            occupied.await;
+            ::blocking::unblock(|| ()).await;
         });
         assert!(!called.load(Ordering::SeqCst));
     }

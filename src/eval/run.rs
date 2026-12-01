@@ -2,7 +2,7 @@
 use super::{
     executor::{EvalExecutor, EvalPlan},
     recorder::BraintrustRecorder,
-    EvalOpts, EvalRunError, EvalRunFailure, EvalSummary,
+    EvalOpts, EvalRunError, EvalSummary,
 };
 use crate::{BraintrustClient, Completion};
 use serde::Serialize;
@@ -34,20 +34,11 @@ pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
         Ok(plan) => plan,
         Err(error) => return Completion::rejected(error.into()),
     };
-    let callbacks = match crate::runtime::handle() {
-        Ok(handle) => handle,
-        Err(source) => {
-            return Completion::rejected(EvalRunError::new(EvalRunFailure::Runtime(source)))
-        }
-    };
-    crate::operation::submit(async move {
-        EvalExecutor::run(plan, None, reporter.as_mut(), Some(&callbacks)).await
-    })
+    crate::operation::submit(async move { EvalExecutor::run(plan, None, reporter.as_mut()).await })
 }
 
 impl BraintrustClient {
-    /// Submit a recorded evaluation on this client's fixed runtime.
-    /// A run runtime override is rejected before admission or source access.
+    /// Submit a recorded evaluation through this client's shared reporting service.
     pub fn eval<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>(
         &self,
         mut options: EvalOpts<I, O>,
@@ -62,10 +53,8 @@ impl BraintrustClient {
         };
         let client = self.clone();
         crate::operation::submit(async move {
-            let callbacks = crate::runtime::handle()
-                .map_err(|source| EvalRunError::new(EvalRunFailure::Runtime(source)))?;
             let recorder = BraintrustRecorder::new(client, name, metadata, tags).await?;
-            EvalExecutor::run(plan, Some(&recorder), reporter.as_mut(), Some(&callbacks)).await
+            EvalExecutor::run(plan, Some(&recorder), reporter.as_mut()).await
         })
     }
 }

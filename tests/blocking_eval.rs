@@ -23,7 +23,7 @@ fn options(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn synchronous_task_uses_selected_blocking_pool_and_preserves_shared_hooks_without_clones() {
+async fn synchronous_task_runs_off_the_async_executor_and_preserves_shared_hooks_without_clones() {
     let worker = std::thread::current().id();
     let entered = Arc::new(tokio::sync::Notify::new());
     let started = entered.clone();
@@ -135,9 +135,6 @@ async fn synchronous_panics_become_case_errors_and_later_cases_continue() {
     let [CaseError::Task { source }] = summary.results()[0].errors() else {
         panic!("expected task error")
     };
-    assert!(source
-        .downcast_ref::<tokio::task::JoinError>()
-        .unwrap()
-        .is_panic());
+    assert!(source.to_string().contains("synchronous application panic"));
     assert_eq!(summary.results()[1].output().copied(), Some(1));
 }

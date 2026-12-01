@@ -55,7 +55,6 @@ impl EvalExecutor {
         mut plan: EvalPlan<I, O>,
         recorder: Option<&dyn EvalRecorder<I, O>>,
         reporter: &mut (impl EvalReporter<I, O> + ?Sized),
-        binding: Option<&tokio::runtime::Handle>,
     ) -> std::result::Result<EvalSummary<I, O>, EvalRunError<I, O>> {
         reporter.started(&plan.name);
         let dataset = plan.source.provenance();
@@ -99,7 +98,7 @@ impl EvalExecutor {
             pending.push(async move {
                 (
                     index,
-                    Self::run_case(case, definition, recorder, index, binding).await,
+                    Self::run_case(case, definition, recorder, index).await,
                 )
             });
             if pending.len() >= plan.concurrency {
@@ -155,7 +154,6 @@ impl EvalExecutor {
         definition: &EvalDefinition<I, O>,
         recorder: Option<&dyn EvalRecorder<I, O>>,
         index: usize,
-        binding: Option<&tokio::runtime::Handle>,
     ) -> CaseOutcome<I, O> {
         let mut failures = Vec::new();
         let recording = if let Some(recorder) = recorder {
@@ -170,7 +168,7 @@ impl EvalExecutor {
             None
         };
         let span = recording.as_ref().and_then(|recording| recording.span());
-        let mut result = CaseRunner::run(case, definition, span, binding).await;
+        let mut result = CaseRunner::run(case, definition, span).await;
         if let Some(recording) = recording {
             failures.extend(recording.finish(&mut result).await);
         }
@@ -288,7 +286,7 @@ mod tests {
         )
         .unwrap();
         let mut reporter = Observed::default();
-        let error = futures::executor::block_on(EvalExecutor::run(plan, None, &mut reporter, None))
+        let error = futures::executor::block_on(EvalExecutor::run(plan, None, &mut reporter))
             .err()
             .expect("source should fail");
         assert!(
@@ -354,9 +352,8 @@ mod tests {
             )
             .unwrap();
             let mut reporter = Observed::default();
-            let summary =
-                futures::executor::block_on(EvalExecutor::run(plan, None, &mut reporter, None))
-                    .expect("local computation should succeed");
+            let summary = futures::executor::block_on(EvalExecutor::run(plan, None, &mut reporter))
+                .expect("local computation should succeed");
             assert_eq!(summary.total_cases, count);
             assert_eq!(summary.successful_cases, count);
             assert_eq!(
@@ -433,13 +430,9 @@ mod tests {
         )
         .unwrap();
         let mut reporter = Observed::default();
-        let error = futures::executor::block_on(EvalExecutor::run(
-            plan,
-            Some(&recorder),
-            &mut reporter,
-            None,
-        ))
-        .unwrap_err();
+        let error =
+            futures::executor::block_on(EvalExecutor::run(plan, Some(&recorder), &mut reporter))
+                .unwrap_err();
         assert_eq!(error.failures.len(), 3);
         assert!(matches!(
             &error.failures[0],

@@ -3,7 +3,6 @@ use super::{Case, CaseError, EvalDefinition, EvalResult, ScorerArgs, TaskHooks};
 use crate::SpanHandle;
 use futures::{stream::FuturesOrdered, StreamExt};
 use std::sync::Arc;
-use tokio::runtime::Handle;
 
 pub(crate) struct CaseRunner;
 impl CaseRunner {
@@ -11,7 +10,6 @@ impl CaseRunner {
         case: Case<I, O>,
         definition: &EvalDefinition<I, O>,
         span: Option<&SpanHandle>,
-        binding: Option<&Handle>,
     ) -> EvalResult<I, O> {
         let case = Arc::new(case);
         let hooks = TaskHooks::for_case(
@@ -25,7 +23,7 @@ impl CaseRunner {
             let case = case.clone();
             let state = hooks.rebind(None, None);
             let span = span.cloned();
-            super::blocking::invoke(binding, move || {
+            super::blocking::invoke(move || {
                 let hooks = state.rebind(span.as_ref(), case.expected.as_ref());
                 task.run_blocking(&case.input, &hooks)
             })
@@ -51,7 +49,7 @@ impl CaseRunner {
                 pending.push_back(async move {
                     let name = name.clone();
                     let result = if scorer.is_blocking() {
-                        super::blocking::invoke(binding, move || {
+                        super::blocking::invoke(move || {
                             scorer.score_blocking(ScorerArgs {
                                 input: &case.input,
                                 output: &output,
@@ -156,7 +154,6 @@ mod tests {
             case,
             &EvalDefinition::new(Box::new(LocalTask), vec![]).unwrap(),
             None,
-            None,
         ));
         assert_eq!(result.output.unwrap().0, 6);
         assert_eq!(result.case_id.as_deref(), Some("case"));
@@ -209,7 +206,6 @@ mod tests {
                 ..Default::default()
             },
             &EvalDefinition::new(Box::new(FailTask), scorers).unwrap(),
-            None,
             None,
         )
         .await;
@@ -274,7 +270,6 @@ mod tests {
                     scorers,
                 )
                 .unwrap(),
-                None,
                 None,
             ),
         )

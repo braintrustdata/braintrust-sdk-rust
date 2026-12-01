@@ -73,8 +73,15 @@ fn local_runs_from_a_plain_thread_without_serialization_clone_or_debug() {
     ));
     assert!(token.is_ok());
     let result = futures::executor::block_on(token.into_future()).unwrap();
-    assert_eq!(result.results()[0].output().unwrap().0, 6);
     assert!(result.results()[0].span_id().is_none());
+    let output = result
+        .into_results()
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_output()
+        .unwrap();
+    assert_eq!(output.0, 6);
 }
 
 #[test]
@@ -120,35 +127,49 @@ fn invalid_options_return_an_immediate_config_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn synchronous_callback_can_wait_for_recording_without_blocking_delivery() {
+async fn synchronous_callbacks_can_wait_for_recording_without_blocking_delivery() {
     let server = MockServer::start().await;
     let client = client(&server).await;
     let worker = std::thread::current().id();
+    let all_started = Arc::new(std::sync::Barrier::new(4));
+    let timer = tokio::runtime::Handle::current();
     let callback = SyncFnTask::new(move |input: &usize, hooks: &TaskHooks<'_, usize, usize>| {
         assert_ne!(std::thread::current().id(), worker);
-        futures::executor::block_on(
-            hooks
-                .span()
-                .unwrap()
-                .log(
-                    SpanLog::builder()
-                        .metadata(
-                            serde_json::json!({"sync_write": true})
-                                .as_object()
-                                .unwrap()
-                                .clone(),
-                        )
-                        .build(),
-                )
-                .into_future(),
-        )?;
+        all_started.wait();
+        let completion = hooks
+            .span()
+            .unwrap()
+            .log(
+                SpanLog::builder()
+                    .metadata(
+                        serde_json::json!({"sync_write": true})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .build(),
+            )
+            .into_future();
+        // A test-runtime timer releases blocked callbacks on the broken path,
+        // so the regression reports a failure instead of hanging the process.
+        let wait = {
+            let _entered = timer.enter();
+            tokio::time::timeout(Duration::from_secs(2), completion)
+        };
+        futures::executor::block_on(wait)??;
         Ok(*input)
     });
     let token = client.eval(options(
         EvalDefinition::new(Box::new(callback), vec![]).unwrap(),
-        vec![Case::builder().input(9).build()],
+        (0..4).map(|_| Case::builder().input(9).build()).collect(),
     ));
-    assert_eq!(token.await.unwrap().results()[0].output(), Some(&9));
+    let summary = token.await.unwrap();
+    assert_eq!(summary.total_cases(), 4);
+    assert_eq!(summary.failed_cases(), 0, "{:?}", summary.results());
+    assert!(summary
+        .results()
+        .iter()
+        .all(|result| result.output() == Some(&9)));
     client.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 

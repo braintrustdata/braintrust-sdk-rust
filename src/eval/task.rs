@@ -19,7 +19,7 @@ pub trait Task<I, O>: Send + Sync {
     }
 
     /// Synchronous callback body used when `is_blocking()` returns true.
-    /// The evaluation runner calls this on its selected blocking pool.
+    /// The evaluation runner calls this on an isolated blocking pool.
     fn run_blocking(&self, _input: &I, _hooks: &TaskHooks<'_, I, O>) -> Result<O> {
         anyhow::bail!("task has no synchronous callback")
     }
@@ -31,7 +31,7 @@ pub trait Task<I, O>: Send + Sync {
 /// Wrapper for sync task functions
 ///
 /// This allows sync functions to be used as tasks in both async and sync evaluators.
-/// Evaluation runs dispatch this callback on their selected runtime's blocking pool.
+/// Evaluation runs isolate this callback from the delivery runtime's blocking pool.
 /// Direct calls to `Task::run` execute the callback on the calling thread.
 pub struct SyncFnTask<I, O, F>
 where

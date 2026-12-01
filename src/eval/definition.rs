@@ -121,8 +121,8 @@ mod tests {
         };
         let (one, two) = futures::executor::block_on(async {
             futures::join!(
-                CaseRunner::run(case(1, 10), &first, None, None),
-                CaseRunner::run(case(2, 20), &other, None, None),
+                CaseRunner::run(case(1, 10), &first, None),
+                CaseRunner::run(case(2, 20), &other, None),
             )
         });
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -133,8 +133,8 @@ mod tests {
         // Reuse the same callbacks after both prior invocations have completed.
         let (one, two) = futures::executor::block_on(async {
             futures::join!(
-                CaseRunner::run(case(3, 30), &first, None, None),
-                CaseRunner::run(case(4, 40), &other, None, None),
+                CaseRunner::run(case(3, 30), &first, None),
+                CaseRunner::run(case(4, 40), &other, None),
             )
         });
         assert_eq!(one.output.unwrap().0, 33);
@@ -176,7 +176,6 @@ mod tests {
                     ..Default::default()
                 },
                 &definition,
-                None,
                 None,
             ));
             assert!(

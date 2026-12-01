@@ -22,7 +22,7 @@ pub trait Scorer<I, O>: Send + Sync {
     }
 
     /// Synchronous callback body used when `is_blocking()` returns true.
-    /// The evaluation runner calls this on its selected blocking pool.
+    /// The evaluation runner calls this on an isolated blocking pool.
     fn score_blocking(&self, _args: ScorerArgs<'_, I, O>) -> Result<Scores> {
         anyhow::bail!("scorer has no synchronous callback")
     }
@@ -60,7 +60,7 @@ where
 
 /// Wrapper for sync scoring functions
 ///
-/// Evaluation runs dispatch this callback on their selected runtime's blocking pool.
+/// Evaluation runs isolate this callback from the delivery runtime's blocking pool.
 /// Direct calls to `Scorer::score` execute the callback on the calling thread.
 pub struct SyncFnScorer<I, O, F>
 where

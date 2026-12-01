@@ -19,6 +19,7 @@ braintrust-api-client = { version = "=0.1.0-alpha.2", path = "crates/braintrust-
 anyhow = "1"
 base64 = "0.23"
 bon = "3"
+blocking = "1.7"
 async-trait = "0.1"
 backon = { version = "1.6", default-features = false, features = ["std", "tokio-sleep"] }
 bytes = "1"
