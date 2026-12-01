@@ -494,7 +494,8 @@ impl<
         })
     }
 
-    /// Start a traced callback immediately. Awaiting observes its result and final delivery.
+    /// Start a traced callback immediately. Awaiting observes its result and waits
+    /// for this experiment's writes accepted through the callback's completion.
     ///
     /// ```no_run
     /// use braintrust_sdk_rust::{Experiment, SpanLog};
@@ -522,7 +523,12 @@ impl<
                 .name("root")
                 .build();
             let result = callback(span.clone()).await;
-            span.end().await?;
+            let end = span.end();
+            // Capture all accepted experiment writes before awaiting delivery, and
+            // drain them even if the root's final write fails.
+            let flushed = experiment.flush().await;
+            end.await?;
+            flushed?;
             Ok(result)
         })
     }
@@ -705,5 +711,122 @@ impl<
         }
 
         builder.build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BraintrustClient, TokenProvider};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, Notify, Semaphore};
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn traced_waits_for_child_delivery_and_reports_child_failure() {
+        struct GatedToken {
+            entered: Notify,
+            release: Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl TokenProvider for GatedToken {
+            async fn token(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+                self.entered.notify_one();
+                self.release.acquire().await?.forget();
+                Ok("child-token".into())
+            }
+        }
+
+        for (fail_root, fail_child) in [(false, false), (false, true), (true, false)] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/experiment/register"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "project": {"id": "project", "name": "project"},
+                    "experiment": {"id": "experiment", "name": "experiment"}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/logs3"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            if fail_root || fail_child {
+                let token = if fail_root {
+                    "root-token"
+                } else {
+                    "child-token"
+                };
+                Mock::given(method("POST"))
+                    .and(path("/logs3"))
+                    .and(header("authorization", format!("Bearer {token}")))
+                    .respond_with(ResponseTemplate::new(400).set_body_string("write rejected"))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            let client = BraintrustClient::builder()
+                .skip_login(true)
+                .api_url(server.uri())
+                .app_url(server.uri())
+                .build()
+                .await
+                .unwrap();
+            let experiment = client
+                .experiment_builder_with_credentials("root-token", "org")
+                .project_name("project")
+                .build()
+                .unwrap();
+            let gate = Arc::new(GatedToken {
+                entered: Notify::new(),
+                release: Semaphore::new(0),
+            });
+            let child_gate = gate.clone();
+            // Keep the experiment's observer, but separate credentials so child
+            // preparation can stall without preventing the root batch's delivery.
+            let submitter = experiment.submitter.clone();
+            let (root_sender, root_receiver) = oneshot::channel();
+            let mut traced = experiment.traced(move |root| async move {
+                let child = submitter
+                    .span_builder_with_token_provider(child_gate, "org")
+                    .parent_info(root.export().unwrap().to_parent_span_info().unwrap())
+                    .name("child")
+                    .build();
+                drop(child.end());
+                assert!(root_sender.send(root).is_ok());
+                42
+            });
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            let root = root_receiver.await.unwrap();
+            let root_result = tokio::time::timeout(Duration::from_secs(5), root.end())
+                .await
+                .unwrap();
+            assert_eq!(root_result.is_err(), fail_root);
+            let premature = tokio::time::timeout(Duration::from_millis(100), &mut traced).await;
+            gate.release.add_permits(1);
+            let returned_early = premature.is_ok();
+            let result = match premature {
+                Ok(result) => result,
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), traced)
+                    .await
+                    .unwrap(),
+            };
+            // Drain the gated write even when running against the broken implementation.
+            let _ = experiment.flush().await;
+            assert!(
+                !returned_early,
+                "traced returned before its child was delivered"
+            );
+            assert_eq!(result.is_err(), fail_root || fail_child);
+            if !fail_root && !fail_child {
+                assert_eq!(result.unwrap(), 42);
+            }
+        }
     }
 }

@@ -179,12 +179,6 @@ impl BraintrustClient {
             if let Some(name) = state.org_name() {
                 builder = builder.org_name(name);
             }
-            if let Some(environment) = &client.inner.settings.environment {
-                builder = builder.span_origin_environment(environment.clone());
-            }
-            if let Some(span_origin) = &client.inner.settings.span_origin {
-                builder = builder.span_origin(span_origin.clone());
-            }
             if let Some(ref project) = client.inner.default_project {
                 builder = builder.project_name(project);
             }
@@ -249,12 +243,6 @@ impl BraintrustClient {
         let submitter = Arc::new(self.clone());
         let mut builder =
             crate::span::SpanBuilder::new_with_credential(submitter, credential, org_id);
-        if let Some(environment) = &self.inner.settings.environment {
-            builder = builder.span_origin_environment(environment.clone());
-        }
-        if let Some(span_origin) = &self.inner.settings.span_origin {
-            builder = builder.span_origin(span_origin.clone());
-        }
         if let Some(project) = &self.inner.default_project {
             builder = builder.project_name(project);
         }
@@ -1014,6 +1002,13 @@ impl SpanSubmitter for BraintrustClient {
 
     fn tracks_pending(&self) -> bool {
         true
+    }
+
+    fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
+        (
+            self.inner.settings.environment.clone(),
+            self.inner.settings.span_origin.clone(),
+        )
     }
 
     fn for_resource(self: Arc<Self>, org_id: &str) -> Arc<Self> {

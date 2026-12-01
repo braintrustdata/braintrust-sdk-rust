@@ -23,6 +23,57 @@ async fn recording_client() -> (BraintrustClient, MockServer) {
 }
 
 #[tokio::test]
+async fn recorded_cases_inherit_client_span_origin_defaults() {
+    let server = MockServer::start().await;
+    eval_server::mount(&server, true).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .api_key("test-key")
+        .blocking_login(true)
+        .default_project("project")
+        .environment("ci", Some("test"))
+        .span_origin(
+            SpanOrigin::builder()
+                .name("client-origin")
+                .version("1.2.3")
+                .build(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let summary = client
+        .eval(
+            EvalOpts::builder()
+                .name("origin-defaults".to_string())
+                .source(vec![Case::builder().input(1).build()].into())
+                .definition(
+                    EvalDefinition::new(
+                        Box::new(SimpleFnTask::new(|input: &i32| Ok(*input))),
+                        vec![],
+                    )
+                    .unwrap(),
+                )
+                .quiet(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.successful_cases(), 1);
+    let rows = rows(&server.received_requests().await.unwrap());
+    assert!(!rows.is_empty());
+    for row in rows {
+        let origin = &row["context"]["span_origin"];
+        assert_eq!(origin["name"], "client-origin");
+        assert_eq!(origin["version"], "1.2.3");
+        assert_eq!(
+            origin["environment"],
+            serde_json::json!({"type": "ci", "name": "test"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_basic_eval_flow() {
     let (client, server) = recording_client().await;
     let execute = |options| client.clone().eval(options);
