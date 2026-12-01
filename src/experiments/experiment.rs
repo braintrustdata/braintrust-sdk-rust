@@ -223,6 +223,8 @@ impl<
     ///
     /// The builder starts with this experiment as its parent. Explicitly replacing
     /// `parent_info` selects another destination under the same credentials.
+    /// IDs are fresh by default; explicit IDs follow [`SpanBuilder::row_id`]'s
+    /// new-span write semantics.
     ///
     /// Use this for more control over span lifecycle. Once called,
     /// you cannot use `log()` on this experiment.

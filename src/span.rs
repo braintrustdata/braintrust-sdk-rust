@@ -363,10 +363,11 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
 
     /// Supply a caller-chosen `row_id` for a NEW span instead of a random UUIDv4.
     ///
-    /// The `row_id` is the server-side merge key: re-emitting a span with the
-    /// same `row_id` (and same destination/org) MERGES into the existing row
-    /// rather than creating a duplicate. Any stable string works; a UUID (v4 or
-    /// v5) is encoded compactly in the base64 `SpanComponents` export.
+    /// The ID identifies a row within its destination and organization. A new
+    /// span's initial write is not a merge and can replace an existing row with
+    /// that ID. To merge into an existing row, use
+    /// [`BraintrustClient::update_span`](crate::BraintrustClient::update_span).
+    /// Any stable string works; UUIDs encode compactly in `SpanComponents` exports.
     pub fn row_id(mut self, row_id: impl Into<String>) -> Self {
         self.row_id_override = Some(row_id.into());
         self
@@ -1418,6 +1419,10 @@ mod tests {
         span.flush().await.expect("flush");
 
         let captured = collector.spans().into_iter().next().unwrap();
+        assert!(
+            !captured.payload.is_merge,
+            "custom IDs do not imply a merge"
+        );
         assert_eq!(captured.payload.span_id, "0123456789abcdef");
         assert_eq!(
             captured.payload.row_id,
