@@ -1,3 +1,6 @@
+// This binary uses only the process-wide runtime fixture.
+#[allow(dead_code)]
+mod support;
 use braintrust_sdk_rust::eval::*;
 use std::{
     sync::{Arc, Mutex},
@@ -10,6 +13,7 @@ fn options(
     task: Box<dyn Task<Input, Output>>,
     scorers: Vec<Box<dyn Scorer<Input, Output>>>,
 ) -> EvalOpts<Input, Output> {
+    support::use_dedicated_runtime();
     EvalOpts::builder()
         .name("blocking".into())
         .source(vec![Case::builder().input(Input(3)).expected(Output(6)).build()].into())
@@ -102,6 +106,7 @@ async fn synchronous_scorers_run_concurrently_and_keep_definition_order_without_
 
 #[tokio::test]
 async fn synchronous_panics_become_case_errors_and_later_cases_continue() {
+    support::use_dedicated_runtime();
     let opts = EvalOpts::builder()
         .name("panic".into())
         .source(
