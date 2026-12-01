@@ -477,7 +477,16 @@ async fn invalid_public_login_state_does_not_stop_other_clients() {
         server.uri(),
     );
     bad.log_rows_with_credentials("token", "org", None, [row("bad", "p")]);
-    assert!(bad.flush().await.is_err());
+    // A row can fail before flush captures its cutoff. Once retired, its
+    // failure must not be replayed by a later flush.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while bad.dropped_rows().upload_failed == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    bad.flush().await.unwrap();
     assert_eq!(bad.dropped_rows().upload_failed, 1);
     let good = client(&server);
     good.log_rows_with_credentials("token", "org", None, [row("good", "p")]);
