@@ -2,18 +2,22 @@
 pub(crate) async fn invoke<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
+    let runtime = crate::runtime::handle()?;
     // Dropping the task cancels queued work. Running closures retain their owned
     // data until they return; synchronous application code cannot be interrupted.
-    ::blocking::unblock(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)))
-        .await
-        .map_err(|payload| {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("non-string panic payload");
-            anyhow::anyhow!("evaluation callback panicked: {message}")
-        })?
+    ::blocking::unblock(move || {
+        let _entered = runtime.enter();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+    })
+    .await
+    .map_err(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        anyhow::anyhow!("evaluation callback panicked: {message}")
+    })?
 }
 
 #[cfg(test)]
@@ -23,6 +27,23 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    #[tokio::test]
+    async fn callbacks_keep_the_selected_tokio_context_for_spawns_and_timers() {
+        let expected = crate::runtime::handle().unwrap().id();
+        let observed = invoke(move || {
+            assert_eq!(tokio::runtime::Handle::current().id(), expected);
+            let timer = tokio::time::sleep(std::time::Duration::from_millis(1));
+            let task = tokio::spawn(async move {
+                timer.await;
+                tokio::runtime::Handle::current().id()
+            });
+            Ok(futures::executor::block_on(task)?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed, expected);
+    }
 
     #[test]
     fn dropping_an_invocation_cancels_queued_work_before_it_can_start() {
