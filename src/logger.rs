@@ -271,7 +271,7 @@ impl BraintrustClient {
     ) -> crate::Completion<(), BraintrustError> {
         let mut reservation = match self.inner.pending_auth.reserve() {
             Ok(reservation) => reservation,
-            Err(error) => return pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let mut capacity = self
             .inner
@@ -280,7 +280,7 @@ impl BraintrustClient {
         if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
             self.inner.queue.account_rejected(1, error);
             reservation.reject(error);
-            return pending_auth::rejected(BraintrustError::Background(error.to_string()));
+            return crate::Completion::rejected(BraintrustError::Background(error.to_string()));
         }
         reservation.set_capacity(capacity);
         let client = self.clone();
@@ -728,7 +728,7 @@ impl BraintrustClient {
             })
             .unwrap_or_else(|| {
                 self.inner.queue.account_closed(1);
-                pending_auth::rejected(crate::EnqueueError::Closed.into())
+                crate::Completion::rejected(crate::EnqueueError::Closed.into())
             })
     }
 
@@ -743,7 +743,7 @@ impl BraintrustClient {
     ) -> crate::Completion<(), BraintrustError> {
         let mut reservation = match self.inner.pending_auth.reserve() {
             Ok(reservation) => reservation,
-            Err(error) => return pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let mut capacity = self
             .inner
@@ -754,7 +754,7 @@ impl BraintrustClient {
             if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
                 self.inner.queue.account_rejected(retained.len() + 1, error);
                 reservation.reject(error);
-                return pending_auth::rejected(BraintrustError::Background(error.to_string()));
+                return crate::Completion::rejected(BraintrustError::Background(error.to_string()));
             }
             retained.push(row);
         }

@@ -154,7 +154,7 @@ impl<
         }
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let write = self.writes.start();
@@ -266,7 +266,7 @@ impl<
     ) -> crate::Completion<(), crate::BraintrustError> {
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let id = id.to_owned();
@@ -528,7 +528,7 @@ impl<
     ) -> crate::Completion<(), crate::BraintrustError> {
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let id = id.to_owned();
