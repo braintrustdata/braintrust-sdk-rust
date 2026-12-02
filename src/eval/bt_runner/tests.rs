@@ -1,0 +1,368 @@
+use std::sync::Mutex;
+
+use super::config::{env_flag, parse_filters, EvalFilter};
+use super::*;
+
+#[test]
+fn test_env_flag() {
+    assert!(!env_flag("BT_TEST_NONEXISTENT_FLAG_XYZ"));
+}
+#[test]
+fn test_parse_filters_empty() {
+    assert!(parse_filters(None).unwrap().is_empty());
+    assert!(parse_filters(Some("")).unwrap().is_empty());
+}
+#[test]
+fn test_parse_filters_valid() {
+    let filters = parse_filters(Some(r#"[{"path":["name"],"pattern":"foo.*"}]"#)).unwrap();
+    assert_eq!(filters.len(), 1);
+    assert!(filters[0].matches("foobar"));
+    assert!(!filters[0].matches("bar"));
+}
+#[test]
+fn test_parse_filters_invalid_json() {
+    assert!(matches!(
+        parse_filters(Some("not-json")),
+        Err(BtInitError::Filters(_))
+    ));
+}
+
+#[test]
+fn test_eval_filter_matches_by_name() {
+    let filter = EvalFilter {
+        path: vec!["name".to_string()],
+        pattern: regex::Regex::new("^my-.*").unwrap(),
+    };
+    assert!(filter.matches("my-eval"));
+    assert!(!filter.matches("your-eval"));
+}
+
+#[test]
+fn test_eval_filter_empty_path_matches_name() {
+    let filter = EvalFilter {
+        path: vec![],
+        pattern: regex::Regex::new("foo").unwrap(),
+    };
+    assert!(filter.matches("foo-eval"));
+    assert!(!filter.matches("bar-eval"));
+}
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn local_config(terminate_on_failure: bool) -> RunnerConfig {
+    RunnerConfig {
+        jsonl: true,
+        list: false,
+        terminate_on_failure,
+        filters: vec![],
+        no_send_logs: true,
+        endpoint: None,
+    }
+}
+fn local_reported_runner(config: RunnerConfig, sse: Arc<SseWriter>) -> BtEvalRunner {
+    BtEvalRunner::assemble(config, Some(sse), None)
+}
+fn local_options(fail: bool) -> EvalOpts<usize, usize> {
+    super::super::EvalOpts::builder()
+        .name("cli".into())
+        .quiet(false)
+        .source(
+            vec![super::super::Case {
+                input: 1,
+                ..Default::default()
+            }]
+            .into(),
+        )
+        .definition(
+            super::super::EvalDefinition::new(
+                Box::new(super::super::SimpleFnTask::new(move |input: &usize| {
+                    if fail {
+                        anyhow::bail!("case failed")
+                    } else {
+                        Ok(*input)
+                    }
+                })),
+                vec![],
+            )
+            .unwrap(),
+        )
+        .build()
+}
+#[tokio::test]
+async fn sse_protocol_is_the_only_reporter_and_case_failures_update_cli_status() {
+    crate::runtime::handle().unwrap();
+    let output = Buffer::default();
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(output.clone())),
+    });
+    let mut runner = local_reported_runner(local_config(false), sse);
+    assert!(runner.client.is_none());
+    runner.eval("project", local_options(false)).await.unwrap();
+    runner.eval("project", local_options(true)).await.unwrap();
+    assert!(!runner.all_passed());
+    assert!(!runner.finish().await.unwrap());
+    let bytes = output.0.lock().unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let events: Vec<_> = text.split("\n\n").filter(|s| !s.is_empty()).collect();
+    assert_eq!(events.len(), 4);
+    assert!(events[0].starts_with("event: start\ndata: "));
+    assert!(events[1].starts_with("event: summary\ndata: "));
+    assert!(events[2].starts_with("event: start\ndata: "));
+    let summary: Value =
+        serde_json::from_str(events[3].strip_prefix("event: summary\ndata: ").unwrap()).unwrap();
+    assert_eq!(summary["failed_cases"], 1);
+}
+#[tokio::test]
+async fn terminate_on_failure_returns_an_error_and_retains_failed_session_status() {
+    crate::runtime::handle().unwrap();
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(Buffer::default())),
+    });
+    let mut runner = local_reported_runner(local_config(true), sse);
+    assert!(runner.eval("project", local_options(true)).await.is_err());
+    assert!(!runner.all_passed());
+    assert!(!runner.finish().await.unwrap());
+}
+#[tokio::test]
+async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
+    use crate::eval::{EvalRunFailure, ReportStage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Broken {
+        allow_start: bool,
+        started: bool,
+        attempts: Arc<AtomicUsize>,
+    }
+    impl Write for Broken {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.allow_start && !self.started {
+                return Ok(bytes.len());
+            }
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed socket",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.started = true;
+            Ok(())
+        }
+    }
+    for allow_start in [false, true] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sse = Arc::new(SseWriter {
+            writer: Mutex::new(Box::new(Broken {
+                allow_start,
+                started: false,
+                attempts: attempts.clone(),
+            })),
+        });
+        let mut runner = local_reported_runner(local_config(true), sse);
+        let Err(BtEvalError::Run(error)) = runner.eval("project", local_options(false)).await
+        else {
+            panic!("expected reporting failure");
+        };
+        let [EvalRunFailure::Reporting {
+            stage,
+            source: ReportError::Io(_),
+            ..
+        }] = error.failures()
+        else {
+            panic!("expected output I/O failure");
+        };
+        assert_eq!(
+            *stage,
+            if allow_start {
+                ReportStage::Finished
+            } else {
+                ReportStage::Started
+            }
+        );
+        assert_eq!(error.partial().unwrap().successful_cases(), 1);
+        assert!(!runner.finish().await.unwrap());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "do not retry a broken socket"
+        );
+    }
+}
+#[tokio::test]
+async fn serialization_failure_closes_sse_for_inputs_and_outputs() {
+    use crate::eval::{Case, EvalDefinition, SimpleFnTask};
+    struct InvalidValue(bool);
+    impl Serialize for InvalidValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if self.0 {
+                Err(serde::ser::Error::custom("unserializable case"))
+            } else {
+                serializer.serialize_u8(1)
+            }
+        }
+    }
+    for fail_input in [false, true] {
+        for terminate in [false, true] {
+            let output = Buffer::default();
+            let sse = Arc::new(SseWriter {
+                writer: Mutex::new(Box::new(output.clone())),
+            });
+            let mut runner = local_reported_runner(local_config(terminate), sse);
+            let options = EvalOpts::builder()
+                .name("serialization".into())
+                .source(vec![Case::builder().input(InvalidValue(fail_input)).build()].into())
+                .definition(
+                    EvalDefinition::new(
+                        Box::new(SimpleFnTask::new(|input: &InvalidValue| {
+                            Ok(InvalidValue(!input.0))
+                        })),
+                        vec![],
+                    )
+                    .unwrap(),
+                )
+                .build();
+            assert_eq!(runner.eval("project", options).await.is_err(), terminate);
+            assert!(!runner.finish().await.unwrap());
+            let bytes = output.0.lock().unwrap();
+            let events: Vec<_> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .split("\n\n")
+                .filter(|event| !event.is_empty())
+                .collect();
+            assert_eq!(events.len(), 2, "each start needs one closing event");
+            assert!(events[0].starts_with("event: start\ndata: "));
+            assert!(events[1].starts_with("event: error\ndata: "));
+            assert!(events[1].contains("unserializable case"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn source_failure_has_one_ending_before_the_next_run() {
+    use crate::eval::{Case, CaseSource, EvalRunFailure};
+    for terminate in [false, true] {
+        let output = Buffer::default();
+        let sse = Arc::new(SseWriter {
+            writer: Mutex::new(Box::new(output.clone())),
+        });
+        let mut runner = local_reported_runner(local_config(terminate), sse);
+        let mut opts = local_options(false);
+        opts.max_concurrency = 1;
+        opts.source = CaseSource::from_results([
+            Ok(Case::builder().input(1).build()),
+            Err(anyhow::anyhow!("source failed")),
+        ]);
+        let first = runner.eval("project", opts);
+        let mut next = local_options(false);
+        next.name = "next".into();
+        let second = runner.eval("project", next);
+        let result = first.await;
+        assert_eq!(result.is_err(), terminate);
+        if let Err(BtEvalError::Run(error)) = result {
+            assert!(matches!(error.failures(), [EvalRunFailure::Source { .. }]));
+            let partial = error.partial().unwrap();
+            assert_eq!(partial.successful_cases(), 1);
+            assert_eq!(partial.failed_cases(), 0);
+            assert_eq!(partial.results()[0].output(), Some(&1));
+        }
+        assert_eq!(second.await.is_err(), terminate);
+        assert!(!runner.finish().await.unwrap());
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<_> = text
+            .split("\n\n")
+            .filter(|event| !event.is_empty())
+            .collect();
+        let names: Vec<_> = events
+            .iter()
+            .map(|event| event.lines().next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            if terminate {
+                vec!["event: start", "event: error"]
+            } else {
+                vec![
+                    "event: start",
+                    "event: error",
+                    "event: start",
+                    "event: summary",
+                ]
+            }
+        );
+        assert!(events[1].contains("source failed"));
+        if !terminate {
+            assert!(events[3].contains("next"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn recording_failure_has_one_error_ending_and_preserves_computed_results() {
+    use crate::eval::EvalRunFailure;
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experiment/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "project": {"id": "project", "name": "project"},
+            "experiment": {"id": "experiment", "name": "experiment"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("recording rejected"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/apikey/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "org_info": [{"id": "org", "name": "org"}]
+        })))
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .api_url(server.uri())
+        .app_url(server.uri())
+        .api_key("token")
+        .blocking_login(true)
+        .build()
+        .await
+        .unwrap();
+    let output = Buffer::default();
+    let sse = Arc::new(SseWriter {
+        writer: Mutex::new(Box::new(output.clone())),
+    });
+    let mut config = local_config(true);
+    config.no_send_logs = false;
+    let mut runner = BtEvalRunner::assemble(config, Some(sse), Some(Arc::new(client)));
+    let Err(BtEvalError::Run(error)) = runner.eval("project", local_options(false)).await else {
+        panic!("expected recording failure");
+    };
+    assert!(error
+        .failures()
+        .iter()
+        .any(|failure| matches!(failure, EvalRunFailure::Recording { .. })));
+    let partial = error.partial().unwrap();
+    assert_eq!(partial.successful_cases(), 1);
+    assert_eq!(partial.failed_cases(), 0);
+    assert_eq!(partial.results()[0].output(), Some(&1));
+    assert!(!runner.finish().await.unwrap());
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let names: Vec<_> = text
+        .split("\n\n")
+        .filter(|event| !event.is_empty())
+        .map(|event| event.lines().next().unwrap())
+        .collect();
+    assert_eq!(names, ["event: start", "event: error"]);
+}
