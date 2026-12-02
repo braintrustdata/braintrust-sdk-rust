@@ -1,4 +1,7 @@
-use braintrust_sdk_rust::eval::{scorer, task, Score, Scorer, ScorerArgs, Scores, Task, TaskHooks};
+use braintrust_sdk_rust::eval::{
+    scorer, task, EvalConfigError, EvalDefinition, ExactMatch, Score, Scorer, ScorerArgs, Scores,
+    SimpleFnTask, Task, TaskHooks,
+};
 use futures::future::BoxFuture;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -124,4 +127,32 @@ async fn scorer_helpers_accept_borrowed_and_owned_names_and_captured_state() {
         );
     }
     assert_eq!(observed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn duplicate_names_are_rejected_across_custom_tuple_and_builtin_scorers() {
+    struct Custom;
+    #[async_trait::async_trait]
+    impl Scorer<usize, usize> for Custom {
+        fn name(&self) -> &str {
+            "exact_match"
+        }
+        async fn score(&self, _: ScorerArgs<'_, usize, usize>) -> anyhow::Result<Scores> {
+            Ok(vec![])
+        }
+    }
+    for callback in [
+        Box::new(Custom) as Box<dyn Scorer<usize, usize>>,
+        Box::new(scorer(String::from("exact_match"), |_args| {
+            Box::pin(async { Ok(vec![]) })
+        })),
+    ] {
+        let definition = EvalDefinition::new(
+            Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
+            vec![Box::new(ExactMatch::new()), callback],
+        );
+        assert!(
+            matches!(definition, Err(EvalConfigError::DuplicateScorerName { name }) if name == "exact_match")
+        );
+    }
 }
