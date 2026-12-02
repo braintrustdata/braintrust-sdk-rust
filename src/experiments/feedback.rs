@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 ///
 /// Use `Feedback::builder()` to construct instances.
 #[derive(bon::Builder, Clone, Default)]
-#[builder(derive(Clone), state_mod(vis = "pub"))]
+#[builder(derive(Clone))]
 #[non_exhaustive]
 pub struct Feedback {
     #[builder(field)]

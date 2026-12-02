@@ -44,9 +44,9 @@ mod summary;
 // Public re-exports
 pub use builder::{ExperimentBuilder, ExperimentBuilderError};
 pub use experiment::Experiment;
-pub use feedback::{feedback_builder, Feedback, FeedbackBuilder};
+pub use feedback::{Feedback, FeedbackBuilder};
 pub use metadata::{
-    repo_info_builder, BaseExperimentInfo, ExportedExperiment, GitMetadataCollect,
-    GitMetadataField, GitMetadataSettings, ProjectMetadata, RepoInfo, RepoInfoBuilder,
+    BaseExperimentInfo, ExportedExperiment, GitMetadataCollect, GitMetadataField,
+    GitMetadataSettings, ProjectMetadata, RepoInfo, RepoInfoBuilder,
 };
 pub use summary::{ExperimentSummary, MetricSummary, ScoreSummary};
