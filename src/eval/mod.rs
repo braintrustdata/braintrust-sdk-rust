@@ -44,6 +44,9 @@
 
 mod blocking;
 mod case_runner;
+// The bt eval runner in the next change is the first caller of the session.
+#[allow(dead_code)]
+mod cli_session;
 mod definition;
 mod error;
 mod executor;
@@ -57,6 +60,7 @@ mod submission;
 mod task;
 mod types;
 
+pub use cli_session::{BtEvalError, BtFinishError, BtInitError};
 pub use definition::EvalDefinition;
 pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure, InvalidScore};
 
