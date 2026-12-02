@@ -1,6 +1,7 @@
 //! Immediate submission of local and recorded evaluations.
 use super::{executor::EvalPlan, submission, EvalOpts, EvalRunError, EvalSummary};
-use crate::Completion;
+use crate::{BraintrustClient, Completion};
+use serde::Serialize;
 
 /// Submit a local evaluation immediately, without serialization or a client.
 /// Dropping the completion does not cancel accepted computation.
@@ -32,4 +33,17 @@ pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
     submission::local(plan, reporter, || {
         Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
     })
+}
+
+impl BraintrustClient {
+    /// Submit a recorded evaluation through this client's shared reporting service.
+    pub fn eval<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>(
+        &self,
+        mut options: EvalOpts<I, O>,
+    ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
+        let reporter = options.take_reporter();
+        submission::recorded(self.clone(), options, reporter, || {
+            Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
+        })
+    }
 }
