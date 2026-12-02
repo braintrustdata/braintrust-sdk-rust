@@ -176,6 +176,14 @@ pub struct ScoreStats {
     pub(crate) count: usize,
 }
 
+/// Experiment identity captured before a recorded run reads cases.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvalRecording {
+    pub(crate) project_id: String,
+    pub(crate) experiment_id: String,
+    pub(crate) experiment_name: String,
+}
+
 /// Summary of evaluation results
 #[derive(Debug, Serialize)]
 pub struct EvalSummary<I, O> {
@@ -191,6 +199,9 @@ pub struct EvalSummary<I, O> {
     pub(crate) successful_cases: usize,
     /// Cases with task/scorer errors, independently of recording status.
     pub(crate) failed_cases: usize,
+    /// Resolved recording target; absent for local runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recording: Option<EvalRecording>,
 }
 
 impl<I, O> EvalSummary<I, O> {
@@ -408,6 +419,17 @@ impl ScoreStats {
         self.count
     }
 }
+impl EvalRecording {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn experiment_id(&self) -> &str {
+        &self.experiment_id
+    }
+    pub fn experiment_name(&self) -> &str {
+        &self.experiment_name
+    }
+}
 impl<I, O> EvalSummary<I, O> {
     pub fn name(&self) -> &str {
         &self.name
@@ -430,6 +452,9 @@ impl<I, O> EvalSummary<I, O> {
     }
     pub fn failed_cases(&self) -> usize {
         self.failed_cases
+    }
+    pub fn recording(&self) -> Option<&EvalRecording> {
+        self.recording.as_ref()
     }
 }
 impl<'a, I, O> TaskHooks<'a, I, O> {

@@ -2,6 +2,7 @@ mod support;
 use support::MockServer;
 #[path = "support/eval_server.rs"]
 mod eval_server;
+use braintrust_sdk_rust::eval::CaseSource;
 use braintrust_sdk_rust::eval::*;
 use braintrust_sdk_rust::*;
 
@@ -232,6 +233,181 @@ async fn recorded_scorer_failure_keeps_valid_scores_and_finishes_the_case() {
 }
 
 #[tokio::test]
+async fn source_failure_drains_active_cases_and_finishes_recording() {
+    use std::{
+        cell::Cell,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+    use tokio::sync::{Notify, Semaphore};
+    #[derive(serde::Serialize)]
+    struct Input(usize);
+    #[derive(serde::Serialize)]
+    struct Output(usize);
+    #[derive(Debug, thiserror::Error)]
+    #[error("source read failed")]
+    struct ReadFailure;
+    struct Source {
+        reads: Cell<usize>,
+        started: Arc<Notify>,
+        failed: Arc<Notify>,
+    }
+    impl Source {
+        async fn next(&mut self) -> anyhow::Result<Option<Case<Input, Output>>> {
+            let index = self.reads.get();
+            self.reads.set(index + 1);
+            if index == 1 {
+                self.started.notified().await;
+            }
+            if index == 2 {
+                self.failed.notify_one();
+                return Err(ReadFailure.into());
+            }
+            Ok(Some(
+                Case::builder()
+                    .input(Input(index))
+                    .id(format!("case-{index}"))
+                    .xact_id(format!("row-version-{index}"))
+                    .build(),
+            ))
+        }
+    }
+    let (client, server) = recording_client().await;
+    let started = Arc::new(Notify::new());
+    let failed = Arc::new(Notify::new());
+    let second_done = Arc::new(Notify::new());
+    let gates = Arc::new([Semaphore::new(0), Semaphore::new(0)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback = {
+        let started = started.clone();
+        let second_done = second_done.clone();
+        let gates = gates.clone();
+        let calls = calls.clone();
+        task(move |input: &Input, _hooks| {
+            let started = started.clone();
+            let second_done = second_done.clone();
+            let gates = gates.clone();
+            let calls = calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if input.0 == 0 {
+                    started.notify_one();
+                }
+                gates[input.0].acquire().await.unwrap().forget();
+                if input.0 == 1 {
+                    second_done.notify_one();
+                }
+                Ok(Output(input.0 * 2))
+            })
+        })
+    };
+    let opts = EvalOpts::builder()
+        .name("source-failure".into())
+        .source(CaseSource::from_stream(futures::stream::try_unfold(
+            Source {
+                reads: Cell::new(0),
+                started,
+                failed: failed.clone(),
+            },
+            |mut source| async move { Ok(source.next().await?.map(|case| (case, source))) },
+        )))
+        .definition(EvalDefinition::new(Box::new(callback), vec![]).unwrap())
+        .max_concurrency(3)
+        .quiet(true)
+        .build();
+    let run = tokio::spawn(async move { client.eval(opts).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), failed.notified())
+        .await
+        .expect("pending source reads must allow active task progress");
+    gates[1].add_permits(1);
+    second_done.notified().await;
+    assert!(
+        !run.is_finished(),
+        "source failure must still wait for the other scheduled case"
+    );
+    gates[0].add_permits(1);
+    let error = match tokio::time::timeout(std::time::Duration::from_secs(3), run)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Err(error) => error,
+        Ok(_) => panic!("source failure must not become a successful summary"),
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let [EvalRunFailure::Source { case_index, source }] = error.failures() else {
+        panic!("expected a typed source failure")
+    };
+    assert_eq!(*case_index, 2);
+    assert!(source.downcast_ref::<ReadFailure>().is_some());
+    let partial = error.partial().unwrap();
+    assert_eq!(partial.total_cases(), 2);
+    assert_eq!(partial.successful_cases(), 2);
+    assert_eq!(partial.failed_cases(), 0);
+    assert_eq!(
+        partial
+            .results()
+            .iter()
+            .map(|case| case.input().0)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(partial.results()[1].case_id(), Some("case-1"));
+    assert_eq!(partial.results()[1].xact_id(), Some("row-version-1"));
+    assert_eq!(partial.results()[1].output().unwrap().0, 2);
+    let rows = rows(&server.received_requests().await.unwrap());
+    let ended: std::collections::HashSet<_> = rows
+        .iter()
+        .filter(|row| row["metrics"]["end"].is_number())
+        .map(|row| row["span_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ended.len(),
+        2,
+        "both case roots must finish before returning partial results"
+    );
+}
+
+#[tokio::test]
+async fn failure_before_the_first_case_returns_the_resolved_target_without_trace_rows() {
+    let (client, server) = recording_client().await;
+    let items: Vec<anyhow::Result<Case<String, String>>> =
+        vec![Err(anyhow::anyhow!("source unavailable"))];
+    let opts = EvalOpts::builder()
+        .name("empty-failure".into())
+        .source(CaseSource::from_results(items))
+        .definition(
+            EvalDefinition::new(
+                Box::new(SimpleFnTask::new(|_: &String| -> anyhow::Result<String> {
+                    panic!("no case was read")
+                })),
+                vec![],
+            )
+            .unwrap(),
+        )
+        .quiet(true)
+        .build();
+    let error = client.eval(opts).await.unwrap_err();
+    assert!(
+        matches!(&error.failures()[0],EvalRunFailure::Source {case_index:0,source} if source.to_string()=="source unavailable")
+    );
+    let partial = error.partial().unwrap();
+    assert_eq!(partial.total_cases(), 0);
+    assert_eq!(partial.successful_cases(), 0);
+    assert_eq!(partial.failed_cases(), 0);
+    assert!(partial.results().is_empty());
+    assert_eq!(partial.recording().unwrap().experiment_id(), "experiment");
+    assert!(!server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path() == "/logs3"));
+}
+
+#[tokio::test]
 async fn recording_failure_stops_new_cases_but_drains_already_scheduled_cases() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -383,6 +559,280 @@ async fn reusable_definition_keeps_recorded_runs_and_sources_independent() {
     assert_eq!(later.total_cases(), 1);
     assert_eq!(later.results()[0].output().copied(), Some(10));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn serialization_failures_keep_outputs_and_finalize_recording() {
+    #[derive(Debug)]
+    struct Value(usize);
+    impl serde::Serialize for Value {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(
+                "application serialization failed",
+            ))
+        }
+    }
+    let (client, server) = recording_client().await;
+    let options = EvalOpts::builder()
+        .name("serialization-failure".into())
+        .source(vec![Case::builder().input(Value(7)).expected(Value(14)).build()].into())
+        .definition(
+            EvalDefinition::new(
+                Box::new(SimpleFnTask::new(|input: &Value| Ok(Value(input.0 * 2)))),
+                vec![],
+            )
+            .unwrap(),
+        )
+        .quiet(true)
+        .build();
+    let error = client.eval(options).await.unwrap_err();
+    let fields = error
+        .failures()
+        .iter()
+        .map(|failure| match failure {
+            EvalRunFailure::Recording {
+                case_index: Some(0),
+                source,
+            } => source.to_string(),
+            other => panic!("unexpected failure: {other}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(fields.len(), 3);
+    for (field, message) in ["input", "expected", "output"].into_iter().zip(fields) {
+        assert!(message.contains(field));
+        assert!(message.contains("application serialization failed"));
+    }
+    let summary = error.partial().unwrap();
+    assert_eq!(summary.successful_cases(), 1);
+    assert_eq!(summary.failed_cases(), 0);
+    assert_eq!(summary.results()[0].output().unwrap().0, 14);
+    assert!(summary.results()[0].span_id().is_some());
+    let requests = server.received_requests().await.unwrap();
+    let ended: std::collections::HashSet<_> = rows(&requests)
+        .into_iter()
+        .filter(|row| row["metrics"]["end"].is_number())
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ended.len(), 1, "case recording must finalize");
+}
+
+#[tokio::test]
+async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independent_traces() {
+    use serde_json::json;
+    use std::{
+        cell::Cell,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, ResponseTemplate,
+    };
+    let (client, server) = recording_client().await;
+    let registered = Arc::new(AtomicBool::new(false));
+    Mock::given(method("POST")).and(path("/api/experiment/register"))
+        .and(header("authorization", "Bearer test-key"))
+        .and(|request: &wiremock::Request| !request.headers.contains_key("x-bt-org-name"))
+        .respond_with({
+            let registered = registered.clone();
+            move |_: &wiremock::Request| {
+                registered.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({"project":{"id":"chosen-project","name":"chosen"},"experiment":{"id":"chosen-id","name":"resolved-name"}}))
+            }
+        }).with_priority(1).expect(1).mount(&server).await;
+    struct Source {
+        cursor: Cell<usize>,
+        registered: Arc<AtomicBool>,
+    }
+    impl Source {
+        async fn next(&mut self) -> anyhow::Result<Option<Case<usize, usize>>> {
+            assert!(self.registered.load(Ordering::SeqCst));
+            let index = self.cursor.get();
+            self.cursor.set(index + 1);
+            Ok((index < 2).then(|| {
+                Case::builder()
+                    .input(index)
+                    .id(format!("application-case-{index}"))
+                    .xact_id("application-version".into())
+                    .metadata(json!({"collision":"case"}).as_object().unwrap().clone())
+                    .tags(vec!["shared".into(), "case".into()])
+                    .build()
+            }))
+        }
+    }
+    let child_client = client.clone();
+    let definition = EvalDefinition::new(
+        Box::new(task(move |input: &usize, hooks| {
+            let child_client = child_client.clone();
+            Box::pin(async move {
+                assert_eq!(hooks.get_metadata().unwrap()["shared"], "run");
+                assert_eq!(hooks.get_metadata().unwrap()["collision"], "case");
+                let child = child_client
+                    .span_builder()
+                    .await?
+                    .parent_info(hooks.span().unwrap().export()?.to_parent_span_info()?)
+                    .name("nested")
+                    .build();
+                child
+                    .log(SpanLog::builder().input(json!(input)).build())
+                    .await?;
+                child.end().await?;
+                hooks.add_tag("task");
+                Ok(*input * 2)
+            })
+        })),
+        vec![],
+    )
+    .unwrap();
+    let opts = EvalOpts::builder()
+        .name("named-eval".into())
+        .source(CaseSource::from_stream(futures::stream::try_unfold(
+            Source {
+                cursor: Cell::new(0),
+                registered,
+            },
+            |mut source| async move { Ok(source.next().await?.map(|case| (case, source))) },
+        )))
+        .definition(definition)
+        .project_name("chosen".into())
+        .experiment_name("requested-name".into())
+        .metadata(
+            json!({"shared":"run", "collision":"run"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .tags(vec!["run".into(), "shared".into()])
+        .quiet(true)
+        .build();
+    let summary = client.eval(opts).await.unwrap();
+    let recording = summary.recording().unwrap();
+    assert_eq!(recording.project_id(), "chosen-project");
+    assert_eq!(recording.experiment_id(), "chosen-id");
+    assert_eq!(recording.experiment_name(), "resolved-name");
+    assert_eq!(
+        summary.results()[0].tags().unwrap(),
+        &["run", "shared", "case", "task"]
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests
+        .iter()
+        .any(|request| request.url.path() == "/api/project/register"));
+    let registration: serde_json::Value = serde_json::from_slice(
+        &requests
+            .iter()
+            .find(|request| request.url.path() == "/api/experiment/register")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(registration["project_name"], "chosen");
+    assert_eq!(registration["experiment_name"], "requested-name");
+    assert_eq!(registration["metadata"]["collision"], "run");
+    assert!(registration.get("dataset_id").is_none());
+    assert!(registration.get("dataset_version").is_none());
+    let rows = rows(&requests);
+    assert!(rows
+        .iter()
+        .all(|row| row["experiment_id"] == "chosen-id" && row.get("project_id").is_none()));
+    assert!(rows
+        .iter()
+        .all(|row| row["span_attributes"]["name"] != "eval-named-eval"));
+    assert!(rows.iter().all(|row| row.get("origin").is_none()));
+    let mut roots = std::collections::HashSet::new();
+    for case in summary.results() {
+        let id = case.span_id().unwrap();
+        let root = rows
+            .iter()
+            .find(|row| row["span_id"] == id && row["metrics"]["end"].is_number())
+            .unwrap();
+        assert_eq!(root["root_span_id"], *id);
+        roots.insert(id);
+        let child = rows
+            .iter()
+            .find(|row| row["span_attributes"]["name"] == "nested" && row["root_span_id"] == *id)
+            .unwrap();
+        assert_eq!(child["span_parents"][0], *id);
+    }
+    assert_eq!(roots.len(), 2);
+}
+
+#[tokio::test]
+async fn registration_failure_reads_no_cases_and_a_later_run_can_record_normally() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use wiremock::{
+        matchers::{method, path},
+        Mock, ResponseTemplate,
+    };
+    let (client, server) = recording_client().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experiment/register"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("registration denied"))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let definition = EvalDefinition::new(
+        Box::new(SimpleFnTask::new({
+            let calls = calls.clone();
+            move |input: &usize| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(*input)
+            }
+        })),
+        vec![],
+    )
+    .unwrap();
+    let opts = EvalOpts::builder()
+        .name("blocked".into())
+        .source(CaseSource::from_results({
+            let reads = reads.clone();
+            (0..1).map(move |input| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Case::builder().input(input).build())
+            })
+        }))
+        .definition(definition.clone())
+        .quiet(true)
+        .build();
+    let error = client.clone().eval(opts).await.unwrap_err();
+    assert!(matches!(
+        error.failures(),
+        [EvalRunFailure::Recording {
+            case_index: None,
+            source: BraintrustError::Resource(cause)
+        }] if matches!(cause.as_ref(), BraintrustError::Api { status: 403, .. })
+    ));
+    assert_eq!(error.partial().as_ref().unwrap().total_cases(), 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path() == "/logs3"));
+    let opts = EvalOpts::builder()
+        .name("later".into())
+        .source(vec![Case::builder().input(5).build()].into())
+        .definition(definition)
+        .quiet(true)
+        .build();
+    let summary = client.clone().eval(opts).await.unwrap();
+    assert_eq!(summary.results()[0].output().copied(), Some(5));
+    assert_eq!(summary.recording().unwrap().experiment_id(), "experiment");
+    client
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 fn rows(requests: &[wiremock::Request]) -> Vec<serde_json::Value> {

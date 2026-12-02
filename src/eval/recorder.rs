@@ -1,7 +1,7 @@
 //! Braintrust serialization and write completions, outside the run engine.
 use super::{
     executor::{CaseRecording, EvalRecorder},
-    Case, EvalResult,
+    Case, EvalRecording, EvalResult,
 };
 use crate::{
     BraintrustClient, BraintrustError, Completion, DeliveryReceipt, Result, SpanHandle, SpanLog,
@@ -22,6 +22,7 @@ pub(crate) struct BraintrustRecorder {
 }
 struct RecordingState {
     template: crate::SpanBuilder,
+    target: EvalRecording,
 }
 impl BraintrustRecorder {
     pub fn new(
@@ -53,8 +54,14 @@ impl BraintrustRecorder {
         let experiment = builder
             .build()
             .map_err(|error| BraintrustError::InvalidConfig(error.to_string()))?;
+        let resolved = experiment.ensure_registered().await?;
+        let target = EvalRecording {
+            project_id: resolved.project_id.clone(),
+            experiment_id: resolved.experiment_id.clone(),
+            experiment_name: resolved.experiment_name.clone(),
+        };
         let template = experiment.start_span().await?;
-        self.ready = Some(RecordingState { template });
+        self.ready = Some(RecordingState { template, target });
         Ok(())
     }
 }
@@ -117,6 +124,9 @@ impl<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>
             initial_write,
             failures,
         }))
+    }
+    fn target(&self) -> Option<EvalRecording> {
+        self.ready.as_ref().map(|ready| ready.target.clone())
     }
 
     async fn finish(&self) -> Vec<BraintrustError> {
