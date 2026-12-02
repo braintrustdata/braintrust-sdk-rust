@@ -336,6 +336,7 @@ mod tests {
             output: &"HELLO".to_string(),
             expected: Some(&expected),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();
@@ -348,6 +349,7 @@ mod tests {
             output: &"HELLO".to_string(),
             expected: Some(&expected),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();
@@ -364,6 +366,7 @@ mod tests {
             output: &"hello".to_string(),
             expected: Some(&expected),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();
@@ -381,6 +384,7 @@ mod tests {
             output: &10.0,
             expected: Some(&8.0),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();

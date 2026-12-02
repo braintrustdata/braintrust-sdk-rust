@@ -3,7 +3,7 @@ mod support;
 use support::MockServer;
 
 use braintrust_sdk_rust::{
-    eval::{Scorer, ScorerArgs, Task, TaskHooks},
+    eval::{task, Case, EvalDefinition, EvalOpts, Scorer, ScorerArgs, Task, TaskHooks},
     BraintrustClient, DatasetInsert, Logs3BatchUploader, ParentSpanInfo,
 };
 use serde_json::json;
@@ -108,6 +108,38 @@ async fn high_level_operations_work_from_a_plain_sync_thread() {
                 )
                 .blocking_wait()
                 .unwrap();
+            let definition = EvalDefinition::new(
+                Box::new(task(|input: &String, _hooks| {
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        Ok(input.to_uppercase())
+                    })
+                })),
+                vec![Box::new(braintrust_sdk_rust::eval::ExactMatch::new())],
+            )
+            .unwrap();
+            let summary = client
+                .eval(
+                    EvalOpts::builder()
+                        .name("async-task-from-sync-code".into())
+                        .source(
+                            vec![Case::builder()
+                                .input("hello".to_owned())
+                                .expected("HELLO".to_owned())
+                                .build()]
+                            .into(),
+                        )
+                        .definition(definition)
+                        .quiet(true)
+                        .build(),
+                )
+                .blocking_wait()
+                .unwrap();
+            assert_eq!(summary.successful_cases(), 1);
+            assert_eq!(
+                summary.results()[0].output().map(String::as_str),
+                Some("HELLO")
+            );
             client.flush().blocking_wait().unwrap();
         })
         .join()

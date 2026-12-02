@@ -11,6 +11,10 @@ pub struct EvalOpts<I, O> {
     pub(crate) source: CaseSource<I, O>,
     /// Reusable task and ordered scorers
     pub(crate) definition: EvalDefinition<I, O>,
+    /// Braintrust project for recording; falls back to the client default project.
+    pub(crate) project_name: Option<String>,
+    /// Experiment name for recording; defaults to the evaluation name.
+    pub(crate) experiment_name: Option<String>,
     /// Run metadata stored on the experiment and used as case defaults.
     /// Case metadata overrides matching keys.
     pub(crate) metadata: Option<Map<String, Value>>,

@@ -126,6 +126,8 @@ pub struct ScorerArgs<'a, I, O> {
     pub(crate) expected: Option<&'a O>,
     /// Metadata from the case
     pub(crate) metadata: Option<&'a Map<String, Value>>,
+    /// The scorer's own span when the run is recorded.
+    pub(crate) span: Option<&'a SpanHandle>,
 }
 
 /// Result of evaluating a single case
@@ -176,6 +178,14 @@ pub struct ScoreStats {
     pub(crate) count: usize,
 }
 
+/// Experiment identity captured before a recorded run reads cases.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvalRecording {
+    pub(crate) project_id: String,
+    pub(crate) experiment_id: String,
+    pub(crate) experiment_name: String,
+}
+
 /// Summary of evaluation results
 #[derive(Debug, Serialize)]
 pub struct EvalSummary<I, O> {
@@ -191,6 +201,9 @@ pub struct EvalSummary<I, O> {
     pub(crate) successful_cases: usize,
     /// Cases with task/scorer errors, independently of recording status.
     pub(crate) failed_cases: usize,
+    /// Resolved recording target; absent for local runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recording: Option<EvalRecording>,
 }
 
 impl<I, O> EvalSummary<I, O> {
@@ -351,6 +364,11 @@ impl<'a, I, O> ScorerArgs<'a, I, O> {
     pub fn metadata(&self) -> Option<&'a Map<String, Value>> {
         self.metadata
     }
+    /// This scorer's span in a recorded run, for attaching nested traces such
+    /// as an LLM judge's calls. `None` for local runs and direct calls.
+    pub fn span(&self) -> Option<&'a SpanHandle> {
+        self.span
+    }
 }
 impl<I, O> EvalResult<I, O> {
     pub fn input(&self) -> &I {
@@ -408,6 +426,17 @@ impl ScoreStats {
         self.count
     }
 }
+impl EvalRecording {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn experiment_id(&self) -> &str {
+        &self.experiment_id
+    }
+    pub fn experiment_name(&self) -> &str {
+        &self.experiment_name
+    }
+}
 impl<I, O> EvalSummary<I, O> {
     pub fn name(&self) -> &str {
         &self.name
@@ -430,6 +459,9 @@ impl<I, O> EvalSummary<I, O> {
     }
     pub fn failed_cases(&self) -> usize {
         self.failed_cases
+    }
+    pub fn recording(&self) -> Option<&EvalRecording> {
+        self.recording.as_ref()
     }
 }
 impl<'a, I, O> TaskHooks<'a, I, O> {
