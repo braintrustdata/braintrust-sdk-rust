@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tokio::runtime::{Handle, Id};
 
-/// Where the SDK runs its work.
+/// Where the SDK runs its asynchronous work.
 ///
 /// The SDK selects one runtime when the process first uses the service.
 /// The selected runtime must have I/O and timers enabled. Keep driving a
 /// current-thread runtime until its SDK work finishes. If the selected
 /// application runtime shuts down, the SDK moves pending rows to its own thread.
 /// In-flight operations can fail with [`crate::ExecutionError::WorkerLost`].
+/// Synchronous evaluation callbacks use a separate blocking pool, so waiting
+/// for delivery cannot occupy the runtime threads needed to perform it.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub enum ServiceRuntime {
@@ -18,9 +20,9 @@ pub enum ServiceRuntime {
     /// own runtime if there is none.
     #[default]
     Current,
-    /// Everything runs on the SDK's own single-threaded runtime on a dedicated thread.
+    /// Async SDK work runs on the SDK's single-threaded runtime on a dedicated thread.
     Dedicated,
-    /// Everything runs on a runtime the application provides and keeps running.
+    /// Async SDK work runs on a runtime the application provides and keeps running.
     Handle(Handle),
 }
 impl PartialEq for ServiceRuntime {
