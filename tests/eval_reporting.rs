@@ -1,6 +1,7 @@
-#[allow(dead_code)]
+#[path = "support/eval_server.rs"]
+mod eval_server;
 mod support;
-use braintrust_sdk_rust::eval::*;
+use braintrust_sdk_rust::{eval::*, BraintrustClient};
 use std::{
     cell::Cell,
     io::{self, Write},
@@ -220,6 +221,57 @@ fn jsonl_outputs_one_complete_summary_and_terminal_uses_separate_writers() {
     assert!(String::from_utf8(errors.0.lock().unwrap().clone())
         .unwrap()
         .contains("task-error"));
+}
+
+#[tokio::test]
+async fn reporter_failure_preserves_recorded_results_and_does_not_poison_shutdown() {
+    support::use_dedicated_runtime();
+    let server = support::MockServer::start().await;
+    eval_server::mount(&server, false).await;
+    let client = BraintrustClient::builder()
+        .api_key("key")
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .default_project("project")
+        .blocking_login(true)
+        .build()
+        .await
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completion = client
+        .clone()
+        .eval(options(calls.clone()).with_reporter(FailedReporter {
+            stage: ReportStage::Started,
+            attempts: Arc::new(AtomicUsize::new(0)),
+        }));
+    let result = completion.await;
+    client.flush().await.unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error.failures(),
+        [EvalRunFailure::Reporting { .. }]
+    ));
+    let partial = error.partial().unwrap();
+    assert_eq!(partial.recording().unwrap().experiment_id(), "experiment");
+    assert_eq!(partial.successful_cases(), 4);
+    let requests = server.received_requests().await.unwrap();
+    let rows: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/logs3")
+        .flat_map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    for case in partial.results() {
+        assert!(rows
+            .iter()
+            .any(|r| r["span_id"] == *case.span_id().as_ref().unwrap()
+                && r["metrics"]["end"].is_number()));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 #[test]
