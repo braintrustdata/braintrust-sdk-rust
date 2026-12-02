@@ -31,6 +31,12 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         .api_key("token")
         .app_url(server.uri())
         .api_url(server.uri())
+        .environment("ci", Some("test"))
+        .span_origin(
+            braintrust_sdk_rust::SpanOrigin::builder()
+                .name("experiment-client")
+                .build(),
+        )
         .build()
         .await
         .expect("client");
@@ -54,11 +60,6 @@ async fn experiment_log_flushes_to_logs_endpoint() {
                     "source".into(),
                     json!({"nested": [1, true]}),
                 )]))
-                .span_origin(
-                    braintrust_sdk_rust::SpanOrigin::builder()
-                        .name("experiment-test")
-                        .build(),
-                )
                 .span_attribute("custom_attribute", json!({"key": "value"}))
                 .build(),
         )
@@ -90,7 +91,11 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         json!({"key": "value"})
     );
     assert_eq!(row["context"]["source"], json!({"nested": [1, true]}));
-    assert_eq!(row["context"]["span_origin"]["name"], "experiment-test");
+    assert_eq!(row["context"]["span_origin"]["name"], "experiment-client");
+    assert_eq!(
+        row["context"]["span_origin"]["environment"],
+        json!({"type":"ci", "name":"test"})
+    );
 }
 
 #[tokio::test]
@@ -364,7 +369,7 @@ async fn a_failed_registration_is_not_retried_by_every_write() {
         experiment
             .log(SpanLog::builder().input(json!("row")).build())
             .await
-            .unwrap();
+            .unwrap_err();
     }
     let registrations = server
         .received_requests()
@@ -485,4 +490,37 @@ async fn experiment_flush_reports_failure_of_write_waiting_for_registration() {
     let flush = experiment.flush();
     write.await.unwrap();
     assert!(flush.await.is_err());
+}
+
+#[tokio::test]
+async fn client_flush_reports_the_registration_failure_of_a_waiting_write() {
+    let server = experiment_server(
+        ResponseTemplate::new(403)
+            .set_delay(std::time::Duration::from_millis(100))
+            .set_body_string("denied"),
+    )
+    .await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let write = experiment.log(SpanLog::builder().input(json!("pending")).build());
+    let flush = client.flush();
+    write.await.unwrap_err();
+    let Err(braintrust_sdk_rust::FlushError::Delivery(failure)) = flush.await else {
+        panic!("the flush must report the write that failed registration");
+    };
+    assert!(matches!(
+        failure
+            .cause()
+            .cause()
+            .downcast_ref::<braintrust_sdk_rust::BraintrustError>(),
+        Some(braintrust_sdk_rust::BraintrustError::Api { status: 403, .. })
+    ));
 }

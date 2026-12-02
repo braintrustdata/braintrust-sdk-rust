@@ -185,6 +185,11 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         false
     }
 
+    /// Client provenance defaults shared by every span factory.
+    fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
+        (None, None)
+    }
+
     /// Derive an independent delivery observer for a newly built resource.
     fn for_resource(self: Arc<Self>, _org_id: &str) -> Arc<Self> {
         self
@@ -350,6 +355,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         credential: Credential,
         org_id: impl Into<String>,
     ) -> Self {
+        let (environment, span_origin) = submitter.span_origin_defaults();
         Self {
             name: None,
             submitter,
@@ -361,10 +367,10 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             span_type: SpanType::default(),
             purpose: None,
             start_time_override: None,
-            environment: detected_environment(),
+            environment: environment.or_else(detected_environment),
             span_id_override: None,
             row_id_override: None,
-            span_origin: None,
+            span_origin,
             span_attributes_extra: HashMap::new(),
         }
     }
@@ -453,11 +459,6 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         name: Option<impl Into<String>>,
     ) -> Self {
         self.environment = Some(SpanOriginEnvironment::new(environment_type, name));
-        self
-    }
-
-    pub(crate) fn span_origin_environment(mut self, environment: SpanOriginEnvironment) -> Self {
-        self.environment = Some(environment);
         self
     }
 
