@@ -66,13 +66,13 @@ pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure};
 pub use bt_runner::{summary_to_value, BtEvalRunner};
 pub use reporter::EvalReporter;
 pub use run::run;
-pub use runner::{eval_opts_builder, EvalOpts, EvalOptsBuilder};
+pub use runner::{EvalOpts, EvalOptsBuilder};
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
 pub use source::{
     CaseSource, DatasetVersionRef, IterCaseSource, SourceError, StreamCaseSource, VecCaseSource,
 };
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
-    case_builder, scorer_args_builder, Case, CaseBuilder, EvalResult, EvalSummary, Score,
-    ScoreStats, ScorerArgs, ScorerArgsBuilder, Scores, TaskHooks,
+    Case, CaseBuilder, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs, ScorerArgsBuilder,
+    Scores, TaskHooks,
 };

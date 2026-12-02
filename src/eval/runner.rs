@@ -4,7 +4,6 @@ use super::{source::CaseSource, EvalConfigError, EvalDefinition};
 
 /// Options for running an evaluation
 #[derive(bon::Builder)]
-#[builder(state_mod(vis = "pub"))]
 pub struct EvalOpts<I, O> {
     /// Name of the evaluation
     pub(crate) name: String,

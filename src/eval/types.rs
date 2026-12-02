@@ -7,7 +7,6 @@ use crate::SpanHandle;
 
 /// A single test case for evaluation
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
-#[builder(state_mod(vis = "pub"))]
 pub struct Case<I, O> {
     /// The input to the task
     pub(crate) input: I,
@@ -86,7 +85,6 @@ pub type Scores = Vec<Score>;
 
 /// Arguments passed to a scorer
 #[derive(Debug, bon::Builder)]
-#[builder(state_mod(vis = "pub"))]
 pub struct ScorerArgs<'a, I, O> {
     /// The input that was provided
     pub(crate) input: &'a I,
