@@ -70,6 +70,6 @@ pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Score
 pub use source::{CaseSource, SourceError};
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
-    Case, CaseBuilder, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs, ScorerArgsBuilder,
-    Scores, TaskHooks,
+    Case, CaseBuilder, EvalRecording, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs,
+    ScorerArgsBuilder, Scores, TaskHooks,
 };
