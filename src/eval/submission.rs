@@ -11,7 +11,8 @@ use std::future::Future;
 pub(crate) type RunReporter<I, O> = Box<dyn EvalReporter<I, O>>;
 
 // Reserve CLI order at the call boundary and finalize it after result publication.
-pub(crate) fn local<I, O, T, E, M, B, A, C>(
+// `after` may wait, such as for CLI output, without blocking the runtime.
+pub(crate) fn local<I, O, T, E, M, B, A, F, C>(
     plan: EvalPlan<I, O>,
     mut reporter: RunReporter<I, O>,
     make: M,
@@ -23,7 +24,8 @@ where
     E: From<EvalRunError<I, O>> + From<ExecutionError> + From<EnqueueError> + Send + 'static,
     M: FnOnce() -> Result<(B, A, C), E>,
     B: Future<Output = Result<(), E>> + Send + 'static,
-    A: FnOnce(Result<EvalSummary<I, O>, E>) -> Result<T, E> + Send + 'static,
+    A: FnOnce(Result<EvalSummary<I, O>, E>) -> F + Send + 'static,
+    F: Future<Output = Result<T, E>> + Send,
     C: FnOnce(bool) + Send + 'static,
 {
     let submitted = (|| {
@@ -37,7 +39,7 @@ where
                     Err(error) => Err(error),
                 };
                 drop(reporter);
-                after(result)
+                after(result).await
             },
             finalized,
         ))
@@ -48,7 +50,7 @@ where
     }
 }
 
-pub(crate) fn recorded<I, O, T, E, M, B, A, C>(
+pub(crate) fn recorded<I, O, T, E, M, B, A, F, C>(
     client: BraintrustClient,
     options: EvalOpts<I, O>,
     mut reporter: RunReporter<I, O>,
@@ -61,7 +63,8 @@ where
     E: From<EvalRunError<I, O>> + From<ExecutionError> + From<EnqueueError> + Send + 'static,
     M: FnOnce() -> Result<(B, A, C), E>,
     B: Future<Output = Result<(), E>> + Send + 'static,
-    A: FnOnce(Result<EvalSummary<I, O>, E>) -> Result<T, E> + Send + 'static,
+    A: FnOnce(Result<EvalSummary<I, O>, E>) -> F + Send + 'static,
+    F: Future<Output = Result<T, E>> + Send,
     C: FnOnce(bool) + Send + 'static,
 {
     let project = options.project_name.clone();
@@ -89,7 +92,7 @@ where
                     Err(error) => Err(error),
                 };
                 drop(reporter);
-                after(result)
+                after(result).await
             },
             finalized,
         ))

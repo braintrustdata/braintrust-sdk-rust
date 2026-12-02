@@ -31,7 +31,7 @@ pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
         Err(error) => return Completion::rejected(error.into()),
     };
     submission::local(plan, reporter, || {
-        Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
+        Ok((std::future::ready(Ok(())), std::future::ready, |_| {}))
     })
 }
 
@@ -43,7 +43,7 @@ impl BraintrustClient {
     ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
         let reporter = options.take_reporter();
         submission::recorded(self.clone(), options, reporter, || {
-            Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
+            Ok((std::future::ready(Ok(())), std::future::ready, |_| {}))
         })
     }
 }
