@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
-use uuid::Uuid;
 
 use crate::experiments::api::{
     BaseExperimentFetcher, ExperimentComparisonFetcher, ExperimentRegisterRequest,
@@ -48,7 +47,8 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) public: Option<bool>,
     pub(crate) update: Option<bool>,
     pub(crate) repo_info: Option<RepoInfo>,
-    pub(crate) lazy_metadata: Arc<OnceCell<ExperimentMetadata>>,
+    pub(crate) lazy_metadata:
+        Arc<OnceCell<Result<ExperimentMetadata, Arc<crate::BraintrustError>>>>,
     /// Last start time for sequential log() calls (stored as bits).
     pub(crate) last_start_time: Arc<AtomicU64>,
     /// Whether start_span() has been called (prevents mixing with log()).
@@ -154,7 +154,7 @@ impl<
         }
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let write = self.writes.start();
@@ -211,7 +211,7 @@ impl<
     ) -> Result<ExperimentMetadata, crate::BraintrustError> {
         let prepare = async {
             write.0.wait(write.1).await;
-            Ok(self.ensure_registered().await)
+            self.ensure_registered().await
         };
         match reservation {
             Some(reservation) => reservation.wait(prepare).await,
@@ -232,13 +232,13 @@ impl<
     pub fn start_span(&self) -> crate::Completion<SpanBuilder<S>, crate::BraintrustError> {
         self.called_start_span.store(true, Ordering::Release);
         let experiment = self.clone();
-        crate::operation::submit(async move { Ok(experiment.registered_span_builder().await) })
+        crate::operation::submit(async move { experiment.registered_span_builder().await })
     }
 
     /// Register the experiment and switch it to explicit spans.
-    async fn registered_span_builder(&self) -> SpanBuilder<S> {
+    async fn registered_span_builder(&self) -> crate::Result<SpanBuilder<S>> {
         self.called_start_span.store(true, Ordering::Release);
-        let metadata = self.ensure_registered().await;
+        let metadata = self.ensure_registered().await?;
         {
             let mut builder = SpanBuilder::new(
                 self.submitter.clone(),
@@ -252,7 +252,7 @@ impl<
             if let Some(org) = &self.org_name {
                 builder = builder.org_name(org.clone());
             }
-            builder
+            Ok(builder)
         }
     }
 
@@ -266,7 +266,7 @@ impl<
     ) -> crate::Completion<(), crate::BraintrustError> {
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let id = id.to_owned();
@@ -358,7 +358,7 @@ impl<
             // Flush all pending data first
             experiment.flush().await?;
 
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
 
             // Try to get base experiment for comparison
             let base_exp_id = experiment
@@ -458,13 +458,17 @@ impl<
 
     /// Get the experiment ID (after registration).
     pub fn experiment_id(&self) -> Option<String> {
-        self.lazy_metadata.get().map(|m| m.experiment_id.clone())
+        self.lazy_metadata
+            .get()
+            .and_then(|m| m.as_ref().ok())
+            .map(|m| m.experiment_id.clone())
     }
 
     /// Get the experiment name (after registration).
     pub fn experiment_name(&self) -> String {
         self.lazy_metadata
             .get()
+            .and_then(|m| m.as_ref().ok())
             .map(|m| m.experiment_name.clone())
             .unwrap_or_else(|| {
                 self.experiment_name
@@ -478,7 +482,7 @@ impl<
     pub fn project(&self) -> crate::Completion<ProjectMetadata, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             Ok(ProjectMetadata {
                 id: metadata.project_id.clone(),
                 name: experiment.project_name.clone(),
@@ -486,35 +490,43 @@ impl<
         })
     }
 
-    /// Execute a callback within a traced root span.
-    ///
-    /// The callback runs in the caller's task, so dropping the returned future
-    /// cancels it. When the callback returns, the span is ended and its data is
-    /// flushed. Flush errors are ignored, and a callback that panics leaves the
-    /// span open.
-    ///
-    /// # Example
+    /// Start a traced callback immediately. Awaiting observes its result and waits
+    /// for this experiment's writes accepted through the callback's completion.
     ///
     /// ```no_run
     /// use braintrust_sdk_rust::{Experiment, SpanLog};
     /// use serde_json::json;
-    /// # async fn example(experiment: &Experiment) {
-    /// let _result = experiment.traced(|span| async move {
+    /// # async fn example(experiment: &Experiment) -> anyhow::Result<()> {
+    /// let result = experiment.traced(|span| async move {
     ///     span.log(SpanLog::builder().input(json!({"x": 1})).build());
     ///     1
-    /// }).await;
+    /// }).await?;
+    /// assert_eq!(result, 1);
+    /// # Ok(())
     /// # }
     /// ```
-    pub async fn traced<F, Fut, R>(&self, callback: F) -> R
+    pub fn traced<F, Fut, R>(&self, callback: F) -> crate::Completion<R, crate::BraintrustError>
     where
-        F: FnOnce(SpanHandle<S>) -> Fut,
-        Fut: std::future::Future<Output = R>,
+        F: FnOnce(SpanHandle<S>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = R> + Send,
+        R: Send + 'static,
     {
-        let span = self.registered_span_builder().await.name("root").build();
-        let result = callback(span.clone()).await;
-        span.end();
-        let _ = span.flush().await;
-        result
+        let experiment = self.clone();
+        crate::operation::submit(async move {
+            let span = experiment
+                .registered_span_builder()
+                .await?
+                .name("root")
+                .build();
+            let result = callback(span.clone()).await;
+            let end = span.end();
+            // Capture all accepted experiment writes before awaiting delivery, and
+            // drain them even if the root's final write fails.
+            let flushed = experiment.flush().await;
+            end.await?;
+            flushed?;
+            Ok(result)
+        })
     }
 
     /// Update an existing span by ID, merging new data with existing data.
@@ -528,7 +540,7 @@ impl<
     ) -> crate::Completion<(), crate::BraintrustError> {
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let id = id.to_owned();
@@ -602,7 +614,7 @@ impl<
     ) -> crate::Completion<Option<BaseExperimentInfo>, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             experiment
                 .submitter
                 .fetch_base_experiment(&experiment.token, &metadata.experiment_id)
@@ -618,7 +630,7 @@ impl<
     pub fn export(&self) -> crate::Completion<ExportedExperiment, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             Ok(ExportedExperiment {
                 object_type: "experiment".to_string(),
                 object_id: metadata.experiment_id.clone(),
@@ -627,9 +639,8 @@ impl<
     }
 
     /// Ensure the experiment is registered, returning cached metadata.
-    pub(crate) async fn ensure_registered(&self) -> ExperimentMetadata {
-        // A failure is cached as a placeholder too, as on main: registering
-        // again after an ambiguous failure could create a second experiment.
+    pub(crate) async fn ensure_registered(&self) -> crate::Result<ExperimentMetadata> {
+        // Cache failures too: retrying an ambiguous registration could create duplicates.
         self.lazy_metadata
             .get_or_init(|| async {
                 let mut request =
@@ -653,31 +664,19 @@ impl<
                     value
                 });
 
-                match self
-                    .submitter
+                self.submitter
                     .register_experiment(&self.token, request)
                     .await
-                {
-                    Ok(response) => ExperimentMetadata {
+                    .map(|response| ExperimentMetadata {
                         project_id: response.project.id,
                         experiment_id: response.experiment.id,
                         experiment_name: response.experiment.name,
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "experiment registration failed");
-                        ExperimentMetadata {
-                            project_id: String::new(),
-                            experiment_id: Uuid::new_v4().to_string(),
-                            experiment_name: self
-                                .experiment_name
-                                .clone()
-                                .unwrap_or_else(|| "unnamed".into()),
-                        }
-                    }
-                }
+                    })
+                    .map_err(Arc::new)
             })
             .await
             .clone()
+            .map_err(crate::BraintrustError::Resource)
     }
 
     /// Create an internal span for log() calls.
@@ -706,5 +705,122 @@ impl<
         }
 
         builder.build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BraintrustClient, TokenProvider};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, Notify, Semaphore};
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn traced_waits_for_child_delivery_and_reports_child_failure() {
+        struct GatedToken {
+            entered: Notify,
+            release: Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl TokenProvider for GatedToken {
+            async fn token(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+                self.entered.notify_one();
+                self.release.acquire().await?.forget();
+                Ok("child-token".into())
+            }
+        }
+
+        for (fail_root, fail_child) in [(false, false), (false, true), (true, false)] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/experiment/register"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "project": {"id": "project", "name": "project"},
+                    "experiment": {"id": "experiment", "name": "experiment"}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/logs3"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            if fail_root || fail_child {
+                let token = if fail_root {
+                    "root-token"
+                } else {
+                    "child-token"
+                };
+                Mock::given(method("POST"))
+                    .and(path("/logs3"))
+                    .and(header("authorization", format!("Bearer {token}")))
+                    .respond_with(ResponseTemplate::new(400).set_body_string("write rejected"))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            let client = BraintrustClient::builder()
+                .skip_login(true)
+                .api_url(server.uri())
+                .app_url(server.uri())
+                .build()
+                .await
+                .unwrap();
+            let experiment = client
+                .experiment_builder_with_credentials("root-token", "org")
+                .project_name("project")
+                .build()
+                .unwrap();
+            let gate = Arc::new(GatedToken {
+                entered: Notify::new(),
+                release: Semaphore::new(0),
+            });
+            let child_gate = gate.clone();
+            // Keep the experiment's observer, but separate credentials so child
+            // preparation can stall without preventing the root batch's delivery.
+            let submitter = experiment.submitter.clone();
+            let (root_sender, root_receiver) = oneshot::channel();
+            let mut traced = experiment.traced(move |root| async move {
+                let child = submitter
+                    .span_builder_with_token_provider(child_gate, "org")
+                    .parent_info(root.export().unwrap().to_parent_span_info().unwrap())
+                    .name("child")
+                    .build();
+                drop(child.end());
+                assert!(root_sender.send(root).is_ok());
+                42
+            });
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            let root = root_receiver.await.unwrap();
+            let root_result = tokio::time::timeout(Duration::from_secs(5), root.end())
+                .await
+                .unwrap();
+            assert_eq!(root_result.is_err(), fail_root);
+            let premature = tokio::time::timeout(Duration::from_millis(100), &mut traced).await;
+            gate.release.add_permits(1);
+            let returned_early = premature.is_ok();
+            let result = match premature {
+                Ok(result) => result,
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), traced)
+                    .await
+                    .unwrap(),
+            };
+            // Drain the gated write even when running against the broken implementation.
+            let _ = experiment.flush().await;
+            assert!(
+                !returned_early,
+                "traced returned before its child was delivered"
+            );
+            assert_eq!(result.is_err(), fail_root || fail_child);
+            if !fail_root && !fail_child {
+                assert_eq!(result.unwrap(), 42);
+            }
+        }
     }
 }

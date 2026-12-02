@@ -31,6 +31,12 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         .api_key("token")
         .app_url(server.uri())
         .api_url(server.uri())
+        .environment("ci", Some("test"))
+        .span_origin(
+            braintrust_sdk_rust::SpanOrigin::builder()
+                .name("experiment-client")
+                .build(),
+        )
         .build()
         .await
         .expect("client");
@@ -54,11 +60,6 @@ async fn experiment_log_flushes_to_logs_endpoint() {
                     "source".into(),
                     json!({"nested": [1, true]}),
                 )]))
-                .span_origin(
-                    braintrust_sdk_rust::SpanOrigin::builder()
-                        .name("experiment-test")
-                        .build(),
-                )
                 .span_attribute("custom_attribute", json!({"key": "value"}))
                 .build(),
         )
@@ -90,7 +91,11 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         json!({"key": "value"})
     );
     assert_eq!(row["context"]["source"], json!({"nested": [1, true]}));
-    assert_eq!(row["context"]["span_origin"]["name"], "experiment-test");
+    assert_eq!(row["context"]["span_origin"]["name"], "experiment-client");
+    assert_eq!(
+        row["context"]["span_origin"]["environment"],
+        json!({"type":"ci", "name":"test"})
+    );
 }
 
 #[tokio::test]
@@ -364,7 +369,7 @@ async fn a_failed_registration_is_not_retried_by_every_write() {
         experiment
             .log(SpanLog::builder().input(json!("row")).build())
             .await
-            .unwrap();
+            .unwrap_err();
     }
     let registrations = server
         .received_requests()
