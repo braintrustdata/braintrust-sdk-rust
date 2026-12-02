@@ -303,6 +303,8 @@ pub(crate) use crate::api::{DatasetRegisterRequest, DatasetRegisterResponse};
 /// BTQL query for fetching dataset records.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BTQLQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub query: BTQLQueryInner,
 }
 
@@ -710,6 +712,14 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
         &self,
         batch_size: Option<usize>,
     ) -> crate::Completion<DatasetIterator<S>, crate::BraintrustError> {
+        self.fetch_version(batch_size, None)
+    }
+
+    pub(crate) fn fetch_version(
+        &self,
+        batch_size: Option<usize>,
+        version: Option<String>,
+    ) -> crate::Completion<DatasetIterator<S>, crate::BraintrustError> {
         let dataset = self.clone();
         crate::operation::submit(async move {
             let metadata = dataset.ensure_registered().await?;
@@ -718,6 +728,7 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
                 dataset.token.clone(),
                 metadata.dataset_id.clone(),
                 batch_size.unwrap_or(1000),
+                version,
             ))
         })
     }
@@ -875,71 +886,86 @@ struct DatasetIteratorState<S: DatasetFetcher> {
     dataset_id: String,
     batch_size: usize,
     cursor: Option<String>,
+    /// Every cursor accepted so far, so a cycle of cursors cannot loop forever.
+    seen: std::collections::HashSet<String>,
+    version: Option<String>,
     buffer: VecDeque<DatasetRecord>,
     done: bool,
 }
 
 #[allow(private_bounds)]
 impl<S: DatasetFetcher + 'static> DatasetIteratorState<S> {
-    fn new(fetcher: Arc<S>, token: String, dataset_id: String, batch_size: usize) -> Self {
+    fn new(
+        fetcher: Arc<S>,
+        token: String,
+        dataset_id: String,
+        batch_size: usize,
+        version: Option<String>,
+    ) -> Self {
         Self {
             fetcher,
             token,
             dataset_id,
             batch_size,
             cursor: None,
+            seen: Default::default(),
+            version,
             buffer: VecDeque::new(),
             done: false,
         }
     }
 
     /// Get the next record, fetching a new batch if needed.
-    async fn next(&mut self) -> Option<DatasetRecord> {
-        // Return buffered record if available
-        if let Some(record) = self.buffer.pop_front() {
-            return Some(record);
-        }
-
-        // If we've exhausted all pages, return None
-        if self.done {
-            return None;
-        }
-
-        // Fetch next batch
-        let query = BTQLQuery {
-            query: BTQLQueryInner {
-                from: format!("dataset('{}')", self.dataset_id),
-                limit: Some(self.batch_size),
-                cursor: self.cursor.take(),
-            },
-        };
-
-        match self.fetcher.fetch_dataset_records(&self.token, query).await {
-            Ok(response) => {
-                // Update cursor for next page
-                self.cursor = response.cursor;
-                self.done = self.cursor.is_none();
-
-                // Buffer the records
-                self.buffer.extend(response.data);
-
-                // Return first record
-                self.buffer.pop_front()
+    async fn next(&mut self) -> Result<Option<DatasetRecord>> {
+        loop {
+            if let Some(record) = self.buffer.pop_front() {
+                return Ok(Some(record));
             }
-            Err(e) => {
-                tracing::warn!("failed to fetch dataset records: {}", e);
-                self.done = true;
-                None
+            if self.done {
+                return Ok(None);
             }
+            let query = BTQLQuery {
+                version: self.version.clone(),
+                query: BTQLQueryInner {
+                    from: format!("dataset('{}')", self.dataset_id),
+                    limit: Some(self.batch_size),
+                    cursor: self.cursor.clone(),
+                },
+            };
+            let response = self
+                .fetcher
+                .fetch_dataset_records(&self.token, query)
+                .await?;
+            // An empty cursor ends the read, as in the shared BTQL response.
+            let cursor = response.cursor.filter(|cursor| !cursor.is_empty());
+            if let Some(cursor) = &cursor {
+                // A repeated cursor, adjacent or not, would read the same
+                // pages forever. The state is unchanged, so a retry resumes.
+                if self.seen.contains(cursor) {
+                    return Err(crate::BraintrustError::Background(
+                        "dataset pagination cursor did not advance".into(),
+                    ));
+                }
+                self.seen.insert(cursor.clone());
+            }
+            self.cursor = cursor;
+            self.done = self.cursor.is_none();
+            self.buffer.extend(response.data);
         }
     }
 }
 #[allow(private_bounds)]
 impl<S: DatasetFetcher + 'static> DatasetIterator<S> {
-    fn new(fetcher: Arc<S>, token: String, dataset_id: String, batch_size: usize) -> Self {
+    fn new(
+        fetcher: Arc<S>,
+        token: String,
+        dataset_id: String,
+        batch_size: usize,
+        version: Option<String>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(DatasetIteratorState::new(
-                fetcher, token, dataset_id, batch_size,
+                fetcher, token, dataset_id, batch_size, version,
             ))),
             sequence: crate::operation::Sequence::default(),
         }
@@ -951,7 +977,7 @@ impl<S: DatasetFetcher + 'static> DatasetIterator<S> {
     pub fn next(&mut self) -> crate::Completion<Option<DatasetRecord>, crate::BraintrustError> {
         let state = self.state.clone();
         self.sequence
-            .submit(async move { Ok(state.lock().await.next().await) })
+            .submit(async move { state.lock().await.next().await })
     }
     /// Collect remaining records on the shared executor.
     #[must_use = "await or call blocking_wait to obtain the result"]
@@ -960,7 +986,7 @@ impl<S: DatasetFetcher + 'static> DatasetIterator<S> {
         self.sequence.submit(async move {
             let mut state = state.lock().await;
             let mut records = Vec::new();
-            while let Some(row) = state.next().await {
+            while let Some(row) = state.next().await? {
                 records.push(row);
             }
             Ok(records)
