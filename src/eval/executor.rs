@@ -14,7 +14,7 @@ use crate::{BraintrustError, Result, SpanHandle};
 /// An invocation owns its source and options; only the definition is shared.
 pub(crate) struct EvalPlan<I, O> {
     name: String,
-    source: Box<dyn super::CaseSource<I, O>>,
+    source: super::CaseSource<I, O>,
     definition: EvalDefinition<I, O>,
     concurrency: usize,
 }
@@ -57,7 +57,6 @@ impl EvalExecutor {
         reporter: &mut (impl EvalReporter<I, O> + ?Sized),
     ) -> std::result::Result<EvalSummary<I, O>, EvalRunError<I, O>> {
         reporter.started(&plan.name);
-        let dataset = plan.source.provenance();
         let mut results = Vec::new();
         let mut failures = Vec::new();
         let mut case_count = 0;
@@ -65,7 +64,7 @@ impl EvalExecutor {
         loop {
             // Keep one source read alive while cases run. Sources may await
             // case progress and need not support cancellation/restarting next().
-            let mut next = Box::pin(plan.source.next());
+            let mut next = std::pin::pin!(plan.source.next());
             let next_case = loop {
                 if pending.is_empty() {
                     break next.await;
@@ -136,7 +135,6 @@ impl EvalExecutor {
             total_cases: case_count,
             successful_cases,
             failed_cases: case_count - successful_cases,
-            dataset,
         };
         reporter.finished(&summary);
         if failures.is_empty() {
@@ -199,7 +197,7 @@ impl EvalExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::{task, CaseSource, SourceError};
+    use crate::eval::{task, CaseSource};
     use std::{
         cell::Cell,
         sync::{
@@ -240,9 +238,8 @@ mod tests {
         task_progress: Option<futures::channel::oneshot::Receiver<()>>,
         reads: Arc<AtomicUsize>,
     }
-    #[async_trait]
-    impl CaseSource<Input, Output> for WaitingSource {
-        async fn next(&mut self) -> std::result::Result<Option<Case<Input, Output>>, SourceError> {
+    impl WaitingSource {
+        async fn next(&mut self) -> anyhow::Result<Option<Case<Input, Output>>> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             let index = self.cursor.get();
             self.cursor.set(index + 1);
@@ -275,11 +272,14 @@ mod tests {
         let plan = EvalPlan::new(
             EvalOpts::builder()
                 .name("local".into())
-                .source(Box::new(WaitingSource {
-                    cursor: Cell::new(0),
-                    task_progress: Some(receiver),
-                    reads: reads.clone(),
-                }))
+                .source(CaseSource::from_stream(futures::stream::try_unfold(
+                    WaitingSource {
+                        cursor: Cell::new(0),
+                        task_progress: Some(receiver),
+                        reads: reads.clone(),
+                    },
+                    |mut source| async move { Ok(source.next().await?.map(|case| (case, source))) },
+                )))
                 .definition(definition)
                 .max_concurrency(2)
                 .build(),

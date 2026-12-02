@@ -64,13 +64,10 @@ pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure};
 
 // Re-export public API
 pub use bt_runner::{summary_to_value, BtEvalRunner};
-pub use reporter::EvalReporter;
 pub use run::run;
 pub use runner::{EvalOpts, EvalOptsBuilder};
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
-pub use source::{
-    CaseSource, DatasetVersionRef, IterCaseSource, SourceError, StreamCaseSource, VecCaseSource,
-};
+pub use source::{CaseSource, SourceError};
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
     Case, CaseBuilder, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs, ScorerArgsBuilder,

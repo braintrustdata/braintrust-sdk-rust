@@ -3,7 +3,7 @@ mod support;
 use support::MockServer;
 
 use braintrust_sdk_rust::{
-    eval::{task, Case, CaseSource, EvalDefinition, EvalOpts, Scorer, ScorerArgs, Task, TaskHooks},
+    eval::{task, Case, EvalDefinition, EvalOpts, Scorer, ScorerArgs, Task, TaskHooks},
     BraintrustClient, DatasetInsert, Logs3BatchUploader, ParentSpanInfo,
 };
 use serde_json::json;
@@ -186,18 +186,6 @@ impl Scorer<Input, Output> for BorrowedScorer<'_> {
     }
 }
 
-struct BorrowedDataset<'a>(Option<&'a str>);
-#[async_trait::async_trait]
-impl<'a> CaseSource<&'a str, &'a str> for BorrowedDataset<'a> {
-    async fn next(&mut self) -> anyhow::Result<Option<Case<&'a str, &'a str>>> {
-        tokio::task::yield_now().await;
-        Ok(self
-            .0
-            .take()
-            .map(|input| Case::builder().input(input).expected(input).build()))
-    }
-}
-
 struct BorrowedProvider<'a>(&'a str);
 #[async_trait::async_trait]
 impl braintrust_sdk_rust::TokenProvider for BorrowedProvider<'_> {
@@ -239,9 +227,6 @@ async fn extension_traits_preserve_borrowed_async_implementations() {
     assert_eq!(scores[0].name(), "borrowed");
     assert_eq!(scores[0].score(), 1.0);
     let text = "case".to_owned();
-    let mut dataset = BorrowedDataset(Some(&text));
-    assert_eq!(*dataset.next().await.unwrap().unwrap().input(), "case");
-    assert!(dataset.next().await.unwrap().is_none());
     let provider = BorrowedProvider(&text);
     assert_eq!(provider.token().await.unwrap(), "case");
 }

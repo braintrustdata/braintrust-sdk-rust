@@ -1,9 +1,8 @@
 mod support;
-use async_trait::async_trait;
 use braintrust_sdk_rust::{
     eval::{
-        scorer, task, Case, CaseSource, EvalConfigError, EvalDefinition, EvalOpts, ExactMatch,
-        Score, Scorer, ScorerArgs, Scores, SimpleFnTask, Task, TaskHooks,
+        scorer, task, CaseSource, EvalConfigError, EvalDefinition, EvalOpts, ExactMatch, Score,
+        Scorer, ScorerArgs, Scores, SimpleFnTask, Task, TaskHooks,
     },
     BraintrustClient,
 };
@@ -135,15 +134,6 @@ async fn scorer_helpers_accept_borrowed_and_owned_names_and_captured_state() {
     assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
 
-struct UntouchedSource(Arc<AtomicBool>);
-#[async_trait]
-impl CaseSource<usize, usize> for UntouchedSource {
-    async fn next(&mut self) -> anyhow::Result<Option<Case<usize, usize>>> {
-        self.0.store(true, Ordering::SeqCst);
-        panic!("invalid plans must not read their source");
-    }
-}
-
 #[tokio::test]
 async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_access() {
     let server = MockServer::start().await;
@@ -186,15 +176,19 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
             assert!(matches!(definition, Err(actual) if actual == expected));
             continue;
         }
-        let opts =
-            EvalOpts::builder()
-                .name("invalid".into())
-                .source(Box::new(UntouchedSource(accessed.clone()))
-                    as Box<dyn CaseSource<usize, usize>>)
-                .definition(definition.unwrap())
-                .max_concurrency(concurrency)
-                .quiet(true)
-                .build();
+        let opts = EvalOpts::builder()
+            .name("invalid".into())
+            .source(CaseSource::from_stream(futures::stream::poll_fn({
+                let accessed = accessed.clone();
+                move |_| {
+                    accessed.store(true, Ordering::SeqCst);
+                    panic!("invalid options must not read cases")
+                }
+            })))
+            .definition(definition.unwrap())
+            .max_concurrency(concurrency)
+            .quiet(true)
+            .build();
         assert_eq!(opts.validate(), Err(expected.clone()));
         let completion = client.eval(opts);
         assert!(
@@ -212,7 +206,7 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
 #[test]
 fn duplicate_names_are_rejected_across_custom_tuple_and_builtin_scorers() {
     struct Custom;
-    #[async_trait]
+    #[async_trait::async_trait]
     impl Scorer<usize, usize> for Custom {
         fn name(&self) -> &str {
             "exact_match"

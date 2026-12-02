@@ -100,25 +100,6 @@ async fn test_basic_eval_flow() {
 }
 
 #[test]
-fn test_eval_types_compile() {
-    // Test that all the types and builders work correctly
-    let cases = vec![Case::builder()
-        .input("test".to_string())
-        .expected("TEST".to_string())
-        .build()];
-
-    let _dataset: Box<dyn CaseSource<String, String>> = cases.into();
-    let _task: Box<dyn Task<String, String>> =
-        Box::new(SimpleFnTask::new(|input: &String| Ok(input.to_uppercase())));
-    let _scorers: Vec<Box<dyn Scorer<String, String>>> = vec![Box::new(ExactMatch::new())];
-
-    // Verify Score creation
-    let score = Score::new("test_score", 0.95);
-    assert_eq!(score.name(), "test_score");
-    assert_eq!(score.score(), 0.95);
-}
-
-#[test]
 fn test_case_default() {
     let case: Case<String, String> = Case::builder().input("hello".to_string()).build();
 
@@ -169,28 +150,6 @@ async fn test_scorers() {
         .build();
     let scores = scorer.score(args).await.unwrap();
     assert_eq!(scores[0].score(), 2.0); // absolute difference
-}
-
-#[test]
-fn test_eval_opts_builder() {
-    // Verify the builder pattern works
-    let cases = vec![Case::builder()
-        .input("test".to_string())
-        .expected("TEST".to_string())
-        .build()];
-
-    let dataset: Box<dyn CaseSource<String, String>> = cases.into();
-    let task: Box<dyn Task<String, String>> =
-        Box::new(SimpleFnTask::new(|input: &String| Ok(input.to_uppercase())));
-    let scorers: Vec<Box<dyn Scorer<String, String>>> = vec![Box::new(ExactMatch::new())];
-
-    let _opts = EvalOpts::builder()
-        .name("test-eval".to_string())
-        .source(dataset)
-        .definition(EvalDefinition::new(task, scorers).unwrap())
-        .max_concurrency(10)
-        .quiet(true)
-        .build();
 }
 
 #[tokio::test]
@@ -256,8 +215,7 @@ async fn recorded_scorer_failure_keeps_valid_scores_and_finishes_the_case() {
 }
 
 #[tokio::test]
-async fn source_failure_drains_active_cases_preserves_provenance_and_finishes_recording() {
-    use async_trait::async_trait;
+async fn source_failure_drains_active_cases_and_finishes_recording() {
     use std::{
         cell::Cell,
         sync::{
@@ -278,8 +236,7 @@ async fn source_failure_drains_active_cases_preserves_provenance_and_finishes_re
         started: Arc<Notify>,
         failed: Arc<Notify>,
     }
-    #[async_trait]
-    impl CaseSource<Input, Output> for Source {
+    impl Source {
         async fn next(&mut self) -> anyhow::Result<Option<Case<Input, Output>>> {
             let index = self.reads.get();
             self.reads.set(index + 1);
@@ -297,12 +254,6 @@ async fn source_failure_drains_active_cases_preserves_provenance_and_finishes_re
                     .xact_id(format!("row-version-{index}"))
                     .build(),
             ))
-        }
-        fn provenance(&self) -> Option<DatasetVersionRef> {
-            Some(DatasetVersionRef {
-                dataset_id: "source-dataset".into(),
-                version: Some(format!("version-{}", self.reads.get())),
-            })
         }
     }
     let (client, server) = recording_client().await;
@@ -336,11 +287,14 @@ async fn source_failure_drains_active_cases_preserves_provenance_and_finishes_re
     };
     let opts = EvalOpts::builder()
         .name("source-failure".into())
-        .source(Box::new(Source {
-            reads: Cell::new(0),
-            started,
-            failed: failed.clone(),
-        }) as Box<dyn CaseSource<Input, Output>>)
+        .source(CaseSource::from_stream(futures::stream::try_unfold(
+            Source {
+                reads: Cell::new(0),
+                started,
+                failed: failed.clone(),
+            },
+            |mut source| async move { Ok(source.next().await?.map(|case| (case, source))) },
+        )))
         .definition(EvalDefinition::new(Box::new(callback), vec![]).unwrap())
         .max_concurrency(3)
         .quiet(true)
@@ -374,9 +328,6 @@ async fn source_failure_drains_active_cases_preserves_provenance_and_finishes_re
     assert_eq!(partial.total_cases(), 2);
     assert_eq!(partial.successful_cases(), 2);
     assert_eq!(partial.failed_cases(), 0);
-    let dataset = partial.dataset().unwrap();
-    assert_eq!(dataset.dataset_id, "source-dataset");
-    assert_eq!(dataset.version.as_deref(), Some("version-0"));
     assert_eq!(
         partial
             .results()
@@ -420,9 +371,7 @@ async fn failure_before_the_first_case_returns_an_empty_partial_run_and_finalize
         vec![Err(anyhow::anyhow!("source unavailable"))];
     let opts = EvalOpts::builder()
         .name("empty-failure".into())
-        .source(
-            Box::new(IterCaseSource::new(items.into_iter())) as Box<dyn CaseSource<String, String>>
-        )
+        .source(CaseSource::from_results(items))
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|_: &String| -> anyhow::Result<String> {
@@ -443,7 +392,6 @@ async fn failure_before_the_first_case_returns_an_empty_partial_run_and_finalize
     assert_eq!(partial.successful_cases(), 0);
     assert_eq!(partial.failed_cases(), 0);
     assert!(partial.results().is_empty());
-    assert!(partial.dataset().is_none());
     let ended = server
         .received_requests()
         .await

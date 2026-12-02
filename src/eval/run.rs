@@ -27,23 +27,27 @@ use serde::Serialize;
 /// # }
 /// ```
 pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-    mut options: EvalOpts<I, O>,
+    options: EvalOpts<I, O>,
 ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
-    let mut reporter = options.take_reporter();
+    let mut reporter = super::reporter::TerminalReporter {
+        quiet: options.quiet,
+    };
     let plan = match EvalPlan::new(options) {
         Ok(plan) => plan,
         Err(error) => return Completion::rejected(error.into()),
     };
-    crate::operation::submit(async move { EvalExecutor::run(plan, None, reporter.as_mut()).await })
+    crate::operation::submit(async move { EvalExecutor::run(plan, None, &mut reporter).await })
 }
 
 impl BraintrustClient {
     /// Submit a recorded evaluation through this client's shared reporting service.
     pub fn eval<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>(
         &self,
-        mut options: EvalOpts<I, O>,
+        options: EvalOpts<I, O>,
     ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
-        let mut reporter = options.take_reporter();
+        let mut reporter = super::reporter::TerminalReporter {
+            quiet: options.quiet,
+        };
         let name = options.name.clone();
         let metadata = options.metadata.clone();
         let tags = options.tags.clone();
@@ -54,7 +58,7 @@ impl BraintrustClient {
         let client = self.clone();
         crate::operation::submit(async move {
             let recorder = BraintrustRecorder::new(client, name, metadata, tags).await?;
-            EvalExecutor::run(plan, Some(&recorder), reporter.as_mut()).await
+            EvalExecutor::run(plan, Some(&recorder), &mut reporter).await
         })
     }
 }

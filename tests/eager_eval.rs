@@ -1,10 +1,6 @@
 mod support;
 use braintrust_sdk_rust::{eval::*, BraintrustClient, SpanLog};
-use std::{
-    future::IntoFuture,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{future::IntoFuture, sync::Arc, time::Duration};
 use support::MockServer;
 use wiremock::{
     matchers::{method, path},
@@ -171,40 +167,4 @@ async fn synchronous_callbacks_can_wait_for_recording_without_blocking_delivery(
         .iter()
         .all(|result| result.output() == Some(&9)));
     client.shutdown(Duration::from_secs(5)).await.unwrap();
-}
-
-#[test]
-fn options_reporter_overrides_quiet_and_observes_local_results() {
-    struct Reporter(Arc<Mutex<Vec<String>>>);
-    // Deliberately no Serialize or Clone on local output.
-    struct Output(usize);
-    impl EvalReporter<usize, Output> for Reporter {
-        fn started(&mut self, name: &str) {
-            self.0.lock().unwrap().push(name.into());
-        }
-        fn case_finished(&mut self, index: usize, result: &EvalResult<usize, Output>) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{index}:{}", result.output().unwrap().0));
-        }
-        fn finished(&mut self, summary: &EvalSummary<usize, Output>) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("done:{}", summary.total_cases()));
-        }
-    }
-    let events = Arc::new(Mutex::new(vec![]));
-    let opts = options(
-        EvalDefinition::new(
-            Box::new(SimpleFnTask::new(|input: &usize| Ok(Output(input * 2)))),
-            vec![],
-        )
-        .unwrap(),
-        vec![Case::builder().input(3).build()],
-    )
-    .with_reporter(Reporter(events.clone()));
-    futures::executor::block_on(run(opts).into_future()).unwrap();
-    assert_eq!(*events.lock().unwrap(), ["eager", "0:6", "done:1"]);
 }

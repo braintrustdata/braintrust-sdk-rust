@@ -3,13 +3,10 @@ use braintrust_sdk_rust::eval::*;
 #[test]
 fn partial_results_release_nonclone_outputs_to_the_caller() {
     struct Output(Box<usize>);
-    let source = IterCaseSource::new(
-        vec![
-            Ok(Case::builder().input(3).build()),
-            Err(anyhow::anyhow!("source unavailable")),
-        ]
-        .into_iter(),
-    );
+    let source = CaseSource::from_results(vec![
+        Ok(Case::builder().input(3).build()),
+        Err(anyhow::anyhow!("source unavailable")),
+    ]);
     let definition = EvalDefinition::new(
         Box::new(SimpleFnTask::new(|input: &usize| {
             Ok(Output(Box::new(input * 2)))
@@ -19,7 +16,7 @@ fn partial_results_release_nonclone_outputs_to_the_caller() {
     .unwrap();
     let error = match run(EvalOpts::builder()
         .name("owned".into())
-        .source(Box::new(source))
+        .source(source)
         .definition(definition)
         .max_concurrency(1)
         .quiet(true)
