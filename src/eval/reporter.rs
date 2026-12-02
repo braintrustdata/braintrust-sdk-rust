@@ -1,6 +1,8 @@
 //! Run-owned output adapters. Reporting never owns computation or recording.
 use std::io::{self, Write};
 
+use serde::Serialize;
+
 use super::{EvalResult, EvalRunFailure, EvalSummary};
 
 /// A failure to present evaluation progress or results.
@@ -116,6 +118,38 @@ impl<I, O> EvalReporter<I, O> for TerminalReporter {
         }
         self.output.flush()?;
         self.errors.flush()?;
+        Ok(())
+    }
+}
+
+/// Emit one serialized summary followed by a newline, with no progress text.
+/// Serialization is required only when this adapter is selected. Serialization
+/// errors are returned before writing a line; I/O failures may leave a partial line.
+///
+/// ```no_run
+/// use braintrust_sdk_rust::eval::{EvalOpts, JsonlReporter};
+/// # fn example(options: EvalOpts<usize, usize>) {
+/// let completion = braintrust_sdk_rust::eval::run(
+///     options.with_reporter(JsonlReporter::new(std::io::stdout())),
+/// );
+/// # }
+/// ```
+pub struct JsonlReporter<W> {
+    writer: W,
+}
+impl<W> JsonlReporter<W> {
+    pub fn new(writer: W) -> Self {
+        Self { writer }
+    }
+}
+impl<I: Serialize, O: Serialize, W: Write + Send> EvalReporter<I, O> for JsonlReporter<W> {
+    fn finished(&mut self, summary: &EvalSummary<I, O>) -> Result<(), ReportError> {
+        // One write per record, so a locked writer such as stdout never
+        // interleaves another run's output inside a line.
+        let mut line = serde_json::to_vec(summary)?;
+        line.push(b'\n');
+        self.writer.write_all(&line)?;
+        self.writer.flush()?;
         Ok(())
     }
 }

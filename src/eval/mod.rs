@@ -26,7 +26,9 @@ pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure, Invali
 
 // Re-export public API
 pub use options::{EvalOpts, EvalOptsBuilder};
-pub use reporter::{EvalReporter, ReportError, ReportStage, SilentReporter, TerminalReporter};
+pub use reporter::{
+    EvalReporter, JsonlReporter, ReportError, ReportStage, SilentReporter, TerminalReporter,
+};
 pub use run::run;
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
 pub use source::{CaseSource, SourceError};
