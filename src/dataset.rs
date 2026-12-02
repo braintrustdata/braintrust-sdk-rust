@@ -7,7 +7,10 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```no_run
+//! use braintrust_sdk_rust::{BraintrustClient, DatasetInsert};
+//! use serde_json::json;
+//! # async fn example(client: &BraintrustClient) -> anyhow::Result<()> {
 //! let dataset = client
 //!     .dataset_builder()
 //!     .await?
@@ -19,10 +22,12 @@
 //!     DatasetInsert::builder()
 //!         .input(json!({"question": "What is 2+2?"}))
 //!         .expected(json!({"answer": "4"}))
-//!         .build()?
-//! ).await;
+//!         .build()
+//! ).await?;
 //!
 //! dataset.flush().await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use futures::FutureExt;
@@ -46,104 +51,139 @@ use crate::types::{ParentSpanInfo, SpanPayload};
 // Dataset Insert Types
 // ============================================================================
 
-/// Error type for DatasetInsert builder validation.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum DatasetInsertBuilderError {
-    /// Input is required but was not provided.
-    MissingInput,
+/// Fields stored in a dataset record. Absent fields are omitted from the wire.
+///
+/// ```
+/// use braintrust_sdk_rust::DatasetFields;
+/// use serde_json::json;
+/// let fields = DatasetFields::builder().input(json!(null)).tags(vec!["test".into()]).build();
+/// assert_eq!(fields.input(), Some(&json!(null)));
+/// assert!(fields.expected().is_none());
+/// ```
+///
+/// Construct fields through the builder rather than depending on their layout:
+///
+/// ```compile_fail
+/// use braintrust_sdk_rust::DatasetFields;
+/// let mut fields = DatasetFields::default();
+/// fields.input = Some(serde_json::json!(1));
+/// ```
+#[derive(bon::Builder, Debug, Clone, Default, Serialize)]
+pub struct DatasetFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(into)]
+    pub(crate) input: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(into)]
+    pub(crate) expected: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tags: Option<Vec<String>>,
+}
+impl DatasetFields {
+    /// Return the supplied input, including an explicit JSON null.
+    pub fn input(&self) -> Option<&Value> {
+        self.input.as_ref()
+    }
+    /// Return the expected output, if supplied.
+    pub fn expected(&self) -> Option<&Value> {
+        self.expected.as_ref()
+    }
+    /// Return the metadata entries, if supplied.
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+    /// Return the tags, if supplied.
+    pub fn tags(&self) -> Option<&[String]> {
+        self.tags.as_deref()
+    }
 }
 
-impl fmt::Display for DatasetInsertBuilderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingInput => write!(f, "input is required but was not provided"),
+/// Data to insert into a dataset. Input is required, including when its value is JSON null.
+///
+/// ```
+/// use braintrust_sdk_rust::DatasetInsert;
+/// use serde_json::json;
+/// let record = DatasetInsert::builder().input(json!(null)).build();
+/// assert_eq!(record.input(), &json!(null));
+/// ```
+///
+/// Missing input is rejected at compile time:
+///
+/// ```compile_fail
+/// use braintrust_sdk_rust::DatasetInsert;
+/// let record = DatasetInsert::builder().expected(serde_json::json!(4)).build();
+/// ```
+///
+/// There is no default record that bypasses the required input:
+///
+/// ```compile_fail
+/// use braintrust_sdk_rust::DatasetInsert;
+/// let record = DatasetInsert::default();
+/// ```
+#[derive(bon::Builder, Debug, Clone)]
+pub struct DatasetInsert {
+    #[builder(field)]
+    pub(crate) metadata: Option<Map<String, Value>>,
+    #[builder(field)]
+    pub(crate) tags: Option<Vec<String>>,
+    #[builder(into)]
+    pub(crate) input: Value,
+    #[builder(into)]
+    pub(crate) expected: Option<Value>,
+}
+
+impl DatasetInsert {
+    /// Return the input, including an explicit JSON null.
+    pub fn input(&self) -> &Value {
+        &self.input
+    }
+    /// Return the expected output, if supplied.
+    pub fn expected(&self) -> Option<&Value> {
+        self.expected.as_ref()
+    }
+    /// Return the metadata entries, if supplied.
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+    /// Return the tags, if supplied.
+    pub fn tags(&self) -> Option<&[String]> {
+        self.tags.as_deref()
+    }
+}
+
+impl From<DatasetInsert> for DatasetFields {
+    fn from(record: DatasetInsert) -> Self {
+        Self {
+            input: Some(record.input),
+            expected: record.expected,
+            metadata: record.metadata,
+            tags: record.tags,
         }
     }
 }
 
-impl std::error::Error for DatasetInsertBuilderError {}
-
-/// Data to insert into a dataset.
-#[derive(Clone, Default)]
-#[non_exhaustive]
-pub struct DatasetInsert {
-    pub(crate) input: Option<Value>,
-    pub(crate) expected: Option<Value>,
-    pub(crate) metadata: Option<Map<String, Value>>,
-    pub(crate) tags: Option<Vec<String>>,
-}
-
-impl DatasetInsert {
-    /// Create a new DatasetInsert builder.
-    pub fn builder() -> DatasetInsertBuilder {
-        DatasetInsertBuilder::new()
-    }
-}
-
-/// Builder for DatasetInsert.
-#[derive(Clone, Default)]
-pub struct DatasetInsertBuilder {
-    inner: DatasetInsert,
-}
-
-impl DatasetInsertBuilder {
-    /// Create a new DatasetInsertBuilder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set the input data (required).
-    pub fn input(mut self, input: impl Into<Value>) -> Self {
-        self.inner.input = Some(input.into());
+impl<S: dataset_insert_builder::State> DatasetInsertBuilder<S> {
+    pub fn metadata(mut self, value: Map<String, Value>) -> Self {
+        self.metadata = Some(value);
         self
     }
-
-    /// Set the expected output for evaluation.
-    pub fn expected(mut self, expected: impl Into<Value>) -> Self {
-        self.inner.expected = Some(expected.into());
-        self
-    }
-
-    /// Set the metadata map.
-    pub fn metadata(mut self, metadata: Map<String, Value>) -> Self {
-        self.inner.metadata = Some(metadata);
-        self
-    }
-
-    /// Add a single metadata entry.
     pub fn metadata_entry(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.inner
-            .metadata
+        self.metadata
             .get_or_insert_with(Map::new)
             .insert(key.into(), value.into());
         self
     }
-
-    /// Set multiple tags at once.
-    pub fn tags(mut self, tags: Vec<String>) -> Self {
-        self.inner.tags = Some(tags);
+    pub fn tags(mut self, value: Vec<String>) -> Self {
+        self.tags = Some(value);
         self
     }
-
-    /// Add a single tag.
-    pub fn tag(mut self, tag: impl Into<String>) -> Self {
-        self.inner
-            .tags
-            .get_or_insert_with(Vec::new)
-            .push(tag.into());
+    pub fn tag(mut self, value: impl Into<String>) -> Self {
+        self.tags.get_or_insert_with(Vec::new).push(value.into());
         self
-    }
-
-    /// Build the DatasetInsert.
-    pub fn build(self) -> std::result::Result<DatasetInsert, DatasetInsertBuilderError> {
-        if self.inner.input.is_none() {
-            return Err(DatasetInsertBuilderError::MissingInput);
-        }
-        Ok(self.inner)
     }
 }
-
 // ============================================================================
 // Dataset Record
 // ============================================================================
@@ -153,25 +193,25 @@ impl DatasetInsertBuilder {
 #[non_exhaustive]
 pub struct DatasetRecord {
     /// Unique record ID.
-    pub id: String,
+    pub(crate) id: String,
     /// Input data for the operation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<Value>,
+    pub(crate) input: Option<Value>,
     /// Expected output for evaluation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected: Option<Value>,
+    pub(crate) expected: Option<Value>,
     /// Key-value metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Map<String, Value>>,
+    pub(crate) metadata: Option<Map<String, Value>>,
     /// String tags for filtering.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    pub(crate) tags: Option<Vec<String>>,
     /// Transaction ID (for versioning).
     #[serde(rename = "_xact_id", skip_serializing_if = "Option::is_none")]
-    pub xact_id: Option<String>,
+    pub(crate) xact_id: Option<String>,
     /// ISO 8601 timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub(crate) created: Option<String>,
 }
 
 // ============================================================================
@@ -617,7 +657,7 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
         let id = Uuid::new_v4().to_string();
         self.pending_rows.lock().unwrap().push(PendingDatasetRow {
             id: id.clone(),
-            input: record.input,
+            input: Some(record.input),
             expected: record.expected,
             metadata: record.metadata,
             tags: record.tags,
@@ -633,8 +673,9 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
     pub fn update(
         &self,
         id: &str,
-        record: DatasetInsert,
+        record: impl Into<DatasetFields>,
     ) -> crate::Completion<(), crate::BraintrustError> {
+        let record = record.into();
         self.pending_rows.lock().unwrap().push(PendingDatasetRow {
             id: id.to_owned(),
             input: record.input,
@@ -926,20 +967,45 @@ impl<S: DatasetFetcher + 'static> DatasetIterator<S> {
     }
 }
 
+impl DatasetRecord {
+    /// Return the id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Return the input.
+    pub fn input(&self) -> Option<&Value> {
+        self.input.as_ref()
+    }
+    /// Return the expected.
+    pub fn expected(&self) -> Option<&Value> {
+        self.expected.as_ref()
+    }
+    /// Return the metadata.
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+    /// Return the tags.
+    pub fn tags(&self) -> Option<&Vec<String>> {
+        self.tags.as_ref()
+    }
+    /// Return the xact id.
+    pub fn xact_id(&self) -> Option<&str> {
+        self.xact_id.as_deref()
+    }
+    /// Return the created.
+    pub fn created(&self) -> Option<&str> {
+        self.created.as_deref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_dataset_insert_builder_requires_input() {
-        let result = DatasetInsert::builder()
-            .expected(serde_json::json!({"answer": "4"}))
-            .build();
-
-        assert!(matches!(
-            result,
-            Err(DatasetInsertBuilderError::MissingInput)
-        ));
+    fn test_dataset_insert_accepts_explicit_null_input() {
+        let record = DatasetInsert::builder().input(Value::Null).build();
+        assert_eq!(record.input(), &Value::Null);
     }
 
     #[test]
@@ -952,9 +1018,9 @@ mod tests {
             .metadata_entry("difficulty", serde_json::json!("easy"))
             .build();
 
-        assert!(result.is_ok());
-        let insert = result.unwrap();
-        assert!(insert.input.is_some());
+        assert!(result.input().is_object());
+        let insert = result;
+        assert!(insert.input.is_object());
         assert!(insert.expected.is_some());
         assert_eq!(insert.tags.as_ref().map(|t| t.len()), Some(2));
     }

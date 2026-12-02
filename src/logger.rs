@@ -1367,8 +1367,7 @@ mod tests {
             span.log(
                 SpanLog::builder()
                     .input(Value::String("hello".into()))
-                    .build()
-                    .expect("build"),
+                    .build(),
             );
             span.flush().await.expect("flush");
             client.flush().await.expect("client flush");
@@ -1427,8 +1426,7 @@ mod tests {
         span.log(
             SpanLog::builder()
                 .input(Value::String("input".into()))
-                .build()
-                .expect("build"),
+                .build(),
         );
         span.flush().await.expect("flush");
         client.flush().await.expect("client flush");
@@ -2107,7 +2105,7 @@ mod tests {
             });
         for id in ["first", "second"] {
             let span = builder.clone().row_id(id).build();
-            span.log(crate::SpanLog::builder().name(id).build().unwrap());
+            span.log(crate::SpanLog::builder().name(id).build());
         }
 
         assert_eq!(state.calls.load(Ordering::SeqCst), 0);
@@ -2415,7 +2413,7 @@ mod tests {
             .unwrap();
         assert!(!client.is_logged_in());
         experiment
-            .log(crate::ExperimentLog::builder().build())
+            .log(crate::SpanLog::builder().build())
             .await
             .unwrap();
         experiment.flush().await.unwrap();

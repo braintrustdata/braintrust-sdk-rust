@@ -416,8 +416,7 @@ async fn dataset_flush_retains_pending_rows_when_registration_fails() {
         .insert(
             braintrust_sdk_rust::DatasetInsert::builder()
                 .input(json!("pending row"))
-                .build()
-                .unwrap(),
+                .build(),
         )
         .await
         .unwrap();
@@ -477,8 +476,17 @@ async fn invalid_public_login_state_does_not_stop_other_clients() {
         "invalid URL".into(),
         server.uri(),
     );
-    bad.log_rows_with_credentials("token", "org", None, [row("bad", "p")]);
-    assert!(bad.flush().await.is_err());
+    let failed = bad
+        .span_builder_with_credentials("token", "org")
+        .project_name("p")
+        .build()
+        .log(Default::default())
+        .await;
+    assert!(matches!(
+        failed,
+        Err(braintrust_sdk_rust::WriteError::Delivery(_))
+    ));
+    bad.flush().await.unwrap();
     assert_eq!(bad.dropped_rows().upload_failed, 1);
     let good = client(&server);
     good.log_rows_with_credentials("token", "org", None, [row("good", "p")]);
@@ -566,8 +574,7 @@ async fn dataset_flush_reports_rejected_rows_when_client_capacity_is_full() {
         .insert(
             braintrust_sdk_rust::DatasetInsert::builder()
                 .input(json!("rejected"))
-                .build()
-                .unwrap(),
+                .build(),
         )
         .await
         .unwrap();

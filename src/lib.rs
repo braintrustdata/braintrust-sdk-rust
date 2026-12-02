@@ -29,8 +29,8 @@ pub use braintrust_api_client as api;
 
 pub use completion::{BlockingWaitError, Completion};
 pub use dataset::{
-    DatasetBuilder, DatasetBuilderError, DatasetInsert, DatasetInsertBuilder,
-    DatasetInsertBuilderError, DatasetIterator, DatasetRecord, DatasetSummary,
+    DatasetBuilderError, DatasetFields, DatasetFieldsBuilder, DatasetInsert, DatasetInsertBuilder,
+    DatasetRecord, DatasetSummary,
 };
 pub use delivery::{
     DeliveryError, DeliveryReceipt, EnqueueError, ExecutionError, FlushError, FlushFailure,
@@ -38,10 +38,9 @@ pub use delivery::{
 };
 pub use error::{BraintrustError, Result};
 pub use experiments::{
-    BaseExperimentInfo, Experiment, ExperimentBuilder, ExperimentBuilderError, ExperimentLog,
-    ExperimentLogBuilder, ExperimentSpanBuilder, ExperimentSummary, ExportedExperiment, Feedback,
-    FeedbackBuilder, FeedbackBuilderError, GitMetadataCollect, GitMetadataField,
-    GitMetadataSettings, MetricSummary, ProjectMetadata, RepoInfo, ScoreSummary,
+    BaseExperimentInfo, ExperimentBuilderError, ExperimentSummary, ExportedExperiment, Feedback,
+    FeedbackBuilder, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
+    ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
 pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
@@ -50,10 +49,7 @@ pub use logger::{
     DEFAULT_APP_URL,
 };
 pub use logs3::{Logs3BatchUploader, Logs3UploadResult};
-pub use span::{
-    SpanBuilder, SpanHandle, SpanLog, SpanLogBuilder, SpanLogBuilderError, SpanOrigin,
-    SpanOriginEnvironment,
-};
+pub use span::{SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginBuilder, SpanOriginEnvironment};
 pub use span_components::{project_logs_identifier, ProjectLogsIdentifier, SpanComponents};
 pub use stream::{
     wrap_stream_with_span, BraintrustStream, ChatMessage, ChatMessageBuilder,
@@ -71,3 +67,18 @@ pub use runtime::ServiceRuntime;
 pub use service::{configure_service, ServiceConfig};
 
 pub use project::Project;
+
+/// A span using the shared SDK service.
+pub type SpanHandle = span::SpanHandle<BraintrustClient>;
+/// Builder for a span using the shared SDK service.
+pub type SpanBuilder = span::SpanBuilder<BraintrustClient>;
+/// A dataset using the shared SDK service.
+pub type Dataset = dataset::Dataset<BraintrustClient>;
+/// Builder for a dataset using the shared SDK service.
+pub type DatasetBuilder = dataset::DatasetBuilder<BraintrustClient>;
+/// Ordered, paginated records from a dataset.
+pub type DatasetIterator = dataset::DatasetIterator<BraintrustClient>;
+/// An experiment using the shared SDK service.
+pub type Experiment = experiments::Experiment<BraintrustClient>;
+/// Builder for an experiment using the shared SDK service.
+pub type ExperimentBuilder = experiments::ExperimentBuilder<BraintrustClient>;

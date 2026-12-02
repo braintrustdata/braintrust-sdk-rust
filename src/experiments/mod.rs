@@ -7,23 +7,28 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```no_run
+//! use braintrust_sdk_rust::{BraintrustClient, SpanLog};
+//! use serde_json::json;
+//! # async fn example(client: &BraintrustClient) -> anyhow::Result<()> {
 //! let experiment = client
-//!     .experiment_builder_with_credentials(&api_key, &org_id)
+//!     .experiment_builder().await?
 //!     .project_name("my-project")
 //!     .experiment_name("gpt-4-baseline")
-//!     .build();
+//!     .build()?;
 //!
 //! let id = experiment.log(
-//!     ExperimentLog::builder()
+//!     SpanLog::builder()
 //!         .input(json!({"question": "What is 2+2?"}))
 //!         .output(json!({"answer": "4"}))
 //!         .expected(json!({"answer": "4"}))
 //!         .score("accuracy", 1.0)
-//!         .build()?
-//! ).await;
+//!         .build()
+//! ).await?;
 //!
 //! experiment.flush().await?;
+//! # Ok(())
+//! # }
 //! ```
 
 // Internal API module (not public)
@@ -31,21 +36,17 @@ pub(crate) mod api;
 
 // Public modules
 mod builder;
-mod event_log;
 mod experiment;
 mod feedback;
 mod metadata;
-mod span_builder;
 mod summary;
 
 // Public re-exports
 pub use builder::{ExperimentBuilder, ExperimentBuilderError};
-pub use event_log::{ExperimentLog, ExperimentLogBuilder};
 pub use experiment::Experiment;
-pub use feedback::{Feedback, FeedbackBuilder, FeedbackBuilderError};
+pub use feedback::{Feedback, FeedbackBuilder};
 pub use metadata::{
     BaseExperimentInfo, ExportedExperiment, GitMetadataCollect, GitMetadataField,
-    GitMetadataSettings, ProjectMetadata, RepoInfo,
+    GitMetadataSettings, ProjectMetadata, RepoInfo, RepoInfoBuilder,
 };
-pub use span_builder::ExperimentSpanBuilder;
 pub use summary::{ExperimentSummary, MetricSummary, ScoreSummary};
