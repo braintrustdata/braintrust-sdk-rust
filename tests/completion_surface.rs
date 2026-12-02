@@ -3,7 +3,7 @@ mod support;
 use support::MockServer;
 
 use braintrust_sdk_rust::{
-    eval::{Case, Dataset, Scorer, ScorerArgs, SimpleAsyncFnTask, Task, TaskHooks},
+    eval::{Scorer, ScorerArgs, Task, TaskHooks},
     BraintrustClient, DatasetInsert, Logs3BatchUploader, ParentSpanInfo,
 };
 use serde_json::json;
@@ -108,33 +108,6 @@ async fn high_level_operations_work_from_a_plain_sync_thread() {
                 )
                 .blocking_wait()
                 .unwrap();
-            // Evaluations run user tasks, so sync code drives them on its own runtime.
-            let summary = braintrust_sdk_rust::eval::SyncEvaluator::new(client.clone())
-                .unwrap()
-                .run(
-                    braintrust_sdk_rust::eval::EvalOpts::builder()
-                        .name("async-task-from-sync-code".into())
-                        .dataset(
-                            vec![Case {
-                                input: "hello".to_owned(),
-                                expected: Some("HELLO".to_owned()),
-                                ..Default::default()
-                            }]
-                            .into(),
-                        )
-                        .task(Box::new(SimpleAsyncFnTask::new(|input: &String| {
-                            Box::pin(async move {
-                                tokio::task::yield_now().await;
-                                Ok(input.to_uppercase())
-                            })
-                        })))
-                        .scorers(vec![Box::new(braintrust_sdk_rust::eval::ExactMatch::new())])
-                        .quiet(true)
-                        .build(),
-                )
-                .unwrap();
-            assert_eq!(summary.successful_cases, 1);
-            assert_eq!(summary.results[0].output.as_deref(), Some("HELLO"));
             client.flush().blocking_wait().unwrap();
         })
         .join()
@@ -156,7 +129,7 @@ impl Task<Input, Output> for BorrowedTask<'_> {
         &self,
         input: &Input,
         hooks: &TaskHooks<'_, Input, Output>,
-    ) -> braintrust_sdk_rust::Result<Output> {
+    ) -> anyhow::Result<Output> {
         tokio::task::yield_now().await;
         hooks.add_tag(self.0);
         Ok(Output(format!("{}{}", input.0, self.0)))
@@ -172,25 +145,12 @@ impl Scorer<Input, Output> for BorrowedScorer<'_> {
     async fn score(
         &self,
         args: ScorerArgs<'_, Input, Output>,
-    ) -> braintrust_sdk_rust::Result<braintrust_sdk_rust::eval::Scores> {
+    ) -> anyhow::Result<braintrust_sdk_rust::eval::Scores> {
         tokio::task::yield_now().await;
         Ok(vec![braintrust_sdk_rust::eval::Score::new(
             self.0,
-            f64::from(args.output.0.starts_with(&args.input.0)),
+            f64::from(args.output().0.starts_with(&args.input().0)),
         )])
-    }
-}
-
-struct BorrowedDataset<'a>(Option<&'a str>);
-#[async_trait::async_trait]
-impl<'a> Dataset<&'a str, &'a str> for BorrowedDataset<'a> {
-    async fn next(&mut self) -> braintrust_sdk_rust::Result<Option<Case<&'a str, &'a str>>> {
-        tokio::task::yield_now().await;
-        Ok(self.0.take().map(|input| Case {
-            input,
-            expected: Some(input),
-            ..Default::default()
-        }))
     }
 }
 
@@ -217,7 +177,7 @@ async fn extension_traits_preserve_borrowed_async_implementations() {
     let output = task.run(&input, &hooks).await.unwrap();
     assert_eq!(output.0, "hello!");
     assert_eq!(hooks.get_tags().unwrap(), ["!"]);
-    let task = SimpleAsyncFnTask::new(|input: &Input| {
+    let task = braintrust_sdk_rust::eval::task(|input: &Input, _hooks| {
         let suffix = suffix.clone();
         Box::pin(async move {
             tokio::task::yield_now().await;
@@ -229,20 +189,12 @@ async fn extension_traits_preserve_borrowed_async_implementations() {
     let scorer = BorrowedScorer(&scorer_name);
     let scorer: &dyn Scorer<Input, Output> = &scorer;
     let scores = scorer
-        .score(ScorerArgs {
-            input: &input,
-            output: &output,
-            expected: None,
-            metadata: None,
-        })
+        .score(ScorerArgs::builder().input(&input).output(&output).build())
         .await
         .unwrap();
-    assert_eq!(scores[0].name, "borrowed");
-    assert_eq!(scores[0].score, 1.0);
+    assert_eq!(scores[0].name(), "borrowed");
+    assert_eq!(scores[0].score(), 1.0);
     let text = "case".to_owned();
-    let mut dataset = BorrowedDataset(Some(&text));
-    assert_eq!(dataset.next().await.unwrap().unwrap().input, "case");
-    assert!(dataset.next().await.unwrap().is_none());
     let provider = BorrowedProvider(&text);
     assert_eq!(provider.token().await.unwrap(), "case");
 }
