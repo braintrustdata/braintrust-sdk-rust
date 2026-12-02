@@ -67,7 +67,9 @@ pub use reporter::{
 };
 pub use run::run;
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
-pub use source::{CaseSource, SourceError};
+pub use source::{
+    CaseSource, DatasetCaseSource, DatasetVersionRef, DatasetVersionRefBuilder, SourceError,
+};
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
     Case, CaseBuilder, EvalRecording, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs,

@@ -398,6 +398,7 @@ async fn failure_before_the_first_case_returns_the_resolved_target_without_trace
     assert_eq!(partial.successful_cases(), 0);
     assert_eq!(partial.failed_cases(), 0);
     assert!(partial.results().is_empty());
+    assert!(partial.dataset().is_none());
     assert_eq!(partial.recording().unwrap().experiment_id(), "experiment");
     assert!(!server
         .received_requests()

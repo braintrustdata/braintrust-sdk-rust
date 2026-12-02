@@ -1,7 +1,7 @@
 //! Braintrust serialization and write completions, outside the run engine.
 use super::{
     executor::{CaseRecording, EvalRecorder, ScorerOutcome},
-    Case, EvalRecording, EvalResult,
+    Case, DatasetVersionRef, EvalRecording, EvalResult,
 };
 use crate::{
     BraintrustClient, BraintrustError, Completion, DeliveryReceipt, Result, SpanHandle, SpanLog,
@@ -23,6 +23,7 @@ pub(crate) struct BraintrustRecorder {
 struct RecordingState {
     template: crate::SpanBuilder,
     target: EvalRecording,
+    dataset: Option<DatasetVersionRef>,
 }
 impl BraintrustRecorder {
     pub fn new(
@@ -39,7 +40,7 @@ impl BraintrustRecorder {
             ready: None,
         }
     }
-    async fn initialize(&mut self) -> Result<()> {
+    async fn initialize(&mut self, dataset: Option<&DatasetVersionRef>) -> Result<()> {
         let mut builder = self
             .client
             .experiment_builder()
@@ -51,6 +52,12 @@ impl BraintrustRecorder {
         if let Some(metadata) = &self.metadata {
             builder = builder.metadata(metadata.clone());
         }
+        if let Some(dataset) = dataset {
+            builder = builder.dataset_id(dataset.dataset_id.clone());
+            if let Some(version) = &dataset.version {
+                builder = builder.dataset_version(version.clone());
+            }
+        }
         let experiment = builder
             .build()
             .map_err(|error| BraintrustError::InvalidConfig(error.to_string()))?;
@@ -61,7 +68,11 @@ impl BraintrustRecorder {
             experiment_name: resolved.experiment_name.clone(),
         };
         let template = experiment.start_span().await?;
-        self.ready = Some(RecordingState { template, target });
+        self.ready = Some(RecordingState {
+            template,
+            target,
+            dataset: dataset.cloned(),
+        });
         Ok(())
     }
 }
@@ -122,18 +133,30 @@ fn serialize<T: Serialize>(
 impl<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static> EvalRecorder<I, O>
     for BraintrustRecorder
 {
-    async fn prepare(&mut self) -> Result<()> {
-        self.initialize().await
+    async fn prepare(&mut self, dataset: Option<&DatasetVersionRef>) -> Result<()> {
+        self.initialize(dataset).await
     }
     async fn start(&self, index: usize, case: &Case<I, O>) -> Result<Box<dyn CaseRecording<I, O>>> {
         let ready = self.ready.as_ref().ok_or_else(|| {
             BraintrustError::Background("evaluation recorder is not initialized".into())
         })?;
-        let span = ready
-            .template
-            .clone()
-            .name(format!("case-{}", index + 1))
-            .build();
+        let mut builder = ready.template.clone().name(format!("case-{}", index + 1));
+        // Match the dataset object-reference contract: both row identity and row
+        // transaction are required. The selected dataset version is run metadata,
+        // not a substitute for a particular record's transaction.
+        if let (Some(dataset), Some(id), Some(xact_id)) = (
+            &ready.dataset,
+            case.id.as_ref().filter(|id| !id.is_empty()),
+            case.xact_id.as_ref().filter(|id| !id.is_empty()),
+        ) {
+            builder = builder.dataset_record_origin(crate::types::DatasetRecordOrigin {
+                object_id: dataset.dataset_id.clone(),
+                id: id.clone(),
+                xact_id: xact_id.clone(),
+                created: case.created.clone(),
+            });
+        }
+        let span = builder.build();
         let mut failures = Vec::new();
         let input = serialize(&case.input, "input", &mut failures);
         let expected = case

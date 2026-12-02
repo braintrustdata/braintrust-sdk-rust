@@ -70,6 +70,10 @@ pub struct ExperimentRepoInfo {
 #[derive(Debug, Clone, serde::Serialize)]
 #[non_exhaustive]
 pub struct ExperimentRegisterRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_version: Option<String>,
     pub project_name: String,
     pub org_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,6 +97,8 @@ impl ExperimentRegisterRequest {
             project_name,
             org_id,
             experiment_name: None,
+            dataset_id: None,
+            dataset_version: None,
             description: None,
             base_experiment: None,
             metadata: None,
