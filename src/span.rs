@@ -48,8 +48,33 @@ pub struct SpanLog {
     /// Error that occurred during execution.
     #[builder(into)]
     pub(crate) error: Option<Value>,
-    /// Arbitrary context data.
-    #[builder(into)]
+    /// Context must be a JSON object or null, as required by the logging API.
+    /// Pass `None` to send an explicit JSON null; omit this setter to leave context unchanged.
+    ///
+    /// ```
+    /// use braintrust_sdk_rust::SpanLog;
+    /// use serde_json::{json, Map};
+    ///
+    /// let event = SpanLog::builder()
+    ///     .context(Map::from_iter([("source".into(), json!("example"))]))
+    ///     .build();
+    /// let cleared = SpanLog::builder().context(None).build();
+    /// ```
+    ///
+    /// Scalars and arrays are rejected at compile time:
+    ///
+    /// ```compile_fail
+    /// use braintrust_sdk_rust::SpanLog;
+    /// let event = SpanLog::builder().context("invalid").build();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use braintrust_sdk_rust::SpanLog;
+    /// let event = SpanLog::builder().context(serde_json::json!([1, 2])).build();
+    /// ```
+    #[builder(with = |context: impl Into<Option<Map<String, Value>>>| {
+        context.into().map_or(Value::Null, Value::Object)
+    })]
     pub(crate) context: Option<Value>,
     /// Override for the auto-injected `context.span_origin`.
     pub(crate) span_origin: Option<SpanOrigin>,
@@ -1208,7 +1233,7 @@ mod tests {
                     .collect(),
                 )
                 .tags(vec!["geography".to_string(), "qa".to_string()])
-                .context(json!({"source": "test"}))
+                .context(Map::from_iter([("source".into(), json!("test"))]))
                 .build(),
         );
         span.flush().await.expect("flush");

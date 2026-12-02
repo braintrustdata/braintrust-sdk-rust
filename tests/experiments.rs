@@ -3,7 +3,7 @@ mod support;
 use support::MockServer;
 
 use braintrust_sdk_rust::{BraintrustClient, Feedback, SpanLog};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
 
@@ -45,10 +45,21 @@ async fn experiment_log_flushes_to_logs_endpoint() {
     let _id = experiment
         .log(
             SpanLog::builder()
+                .name("arithmetic")
                 .input(json!({"question": "What is 2+2?"}))
                 .output(json!({"answer": "4"}))
                 .expected(json!({"answer": "4"}))
                 .score("accuracy", 1.0)
+                .context(Map::from_iter([(
+                    "source".into(),
+                    json!({"nested": [1, true]}),
+                )]))
+                .span_origin(
+                    braintrust_sdk_rust::SpanOrigin::builder()
+                        .name("experiment-test")
+                        .build(),
+                )
+                .span_attribute("custom_attribute", json!({"key": "value"}))
                 .build(),
         )
         .await
@@ -73,6 +84,13 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         .and_then(|rows| rows.first())
         .expect("row");
     assert_eq!(row["experiment_id"], "exp-id");
+    assert_eq!(row["span_attributes"]["name"], "arithmetic");
+    assert_eq!(
+        row["span_attributes"]["custom_attribute"],
+        json!({"key": "value"})
+    );
+    assert_eq!(row["context"]["source"], json!({"nested": [1, true]}));
+    assert_eq!(row["context"]["span_origin"]["name"], "experiment-test");
 }
 
 #[tokio::test]

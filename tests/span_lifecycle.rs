@@ -234,8 +234,6 @@ async fn client_update_span_skip_span_origin_preserves_only_explicit_context() {
             None,
         ),
         (Some(json!(null)), None),
-        (Some(json!("custom context")), None),
-        (Some(json!([1, "context"])), None),
         (
             None,
             Some(json!({"span_origin": {"name": "propagated-plugin"}, "source": "parent"})),
@@ -259,7 +257,9 @@ async fn client_update_span_skip_span_origin_preserves_only_explicit_context() {
             .skip_span_origin()
             .span_origin(SpanOrigin::builder().name("event-origin").build())
             .output(json!({"status": "updated"}));
-        let event = event.maybe_context(context.clone());
+        let event = event.maybe_context(context.clone().map(|value| {
+            serde_json::from_value::<Option<Map<String, Value>>>(value).expect("object or null")
+        }));
         client
             .update_span_with_credentials("token", "org-id", &exported, event.build())
             .expect("update");
@@ -319,7 +319,9 @@ async fn span_handle_skip_span_origin_persists_through_logs_and_end() {
             .span_origin(SpanOrigin::builder().name("event-origin").build())
             .skip_span_origin()
             .input(json!("input"));
-        let event = event.maybe_context(context.clone());
+        let event = event.maybe_context(context.clone().map(|value| {
+            serde_json::from_value::<Option<Map<String, Value>>>(value).expect("object or null")
+        }));
         span.log(event.build());
         client.flush().await.expect("initial flush");
         span.log(SpanLog::builder().output(json!("output")).build());
