@@ -459,12 +459,13 @@ impl BraintrustClient {
                 Credential::token_value(token),
                 payload,
                 None,
+                None,
                 capacity,
             ),
             None => self
                 .inner
                 .queue
-                .submit(Credential::token_value(token), payload, None),
+                .submit(Credential::token_value(token), payload, None, None),
         };
         if let Err(error) = completion.submission() {
             return Err(BraintrustError::Background(error.to_string()));
@@ -716,10 +717,15 @@ impl BraintrustClient {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         self.inner
             .pending_auth
-            .direct(|| self.inner.queue.submit(credential, payload, parent_info))
+            .direct(|| {
+                self.inner
+                    .queue
+                    .submit(credential, payload, parent_info, outcome)
+            })
             .unwrap_or_else(|| {
                 self.inner.queue.account_closed(1);
                 pending_auth::rejected(crate::EnqueueError::Closed.into())
@@ -974,8 +980,9 @@ impl SpanSubmitter for BraintrustClient {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
-        self.submit_payload(credential, payload, parent_info)
+        self.submit_payload(credential, payload, parent_info, outcome)
     }
 
     fn reserve_pending(&self) -> Result<Option<pending_auth::Reservation>> {
@@ -997,11 +1004,12 @@ impl SpanSubmitter for BraintrustClient {
         credential: Credential,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
+        outcome: Option<crate::internal::write_outcome::WriteOutcome>,
         capacity: &mut crate::log_queue::engine::PendingCapacity,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         self.inner
             .queue
-            .submit_reserved(credential, payload, parent_info, capacity)
+            .submit_reserved(credential, payload, parent_info, outcome, capacity)
     }
 
     fn tracks_pending(&self) -> bool {

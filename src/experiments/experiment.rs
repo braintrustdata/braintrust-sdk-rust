@@ -330,6 +330,7 @@ impl<
                         credential,
                         payload,
                         Some(parent_info),
+                        None,
                         capacity.ok_or_else(|| {
                             crate::BraintrustError::Background("missing pending capacity".into())
                         })?,
@@ -339,7 +340,7 @@ impl<
                 drop(
                     experiment
                         .submitter
-                        .submit(credential, payload, Some(parent_info)),
+                        .submit(credential, payload, Some(parent_info), None),
                 );
             }
             Ok(())
@@ -575,6 +576,7 @@ impl<
                         credential,
                         payload,
                         Some(parent_info),
+                        None,
                         capacity.ok_or_else(|| {
                             crate::BraintrustError::Background("missing pending capacity".into())
                         })?,
@@ -584,7 +586,7 @@ impl<
                 drop(
                     experiment
                         .submitter
-                        .submit(credential, payload, Some(parent_info)),
+                        .submit(credential, payload, Some(parent_info), None),
                 );
             }
             Ok(())

@@ -1,3 +1,5 @@
 pub(crate) mod ingest;
 pub(crate) mod request;
 pub(crate) mod upload;
+
+pub(crate) mod write_outcome;
