@@ -246,7 +246,7 @@ async fn serialization_failure_closes_sse_for_inputs_and_outputs() {
 
 #[tokio::test]
 async fn source_failure_has_one_ending_before_the_next_run() {
-    use crate::eval::{Case, EvalRunFailure, IterCaseSource};
+    use crate::eval::{Case, CaseSource, EvalRunFailure};
     for terminate in [false, true] {
         let output = Buffer::default();
         let sse = Arc::new(SseWriter {
@@ -255,13 +255,10 @@ async fn source_failure_has_one_ending_before_the_next_run() {
         let mut runner = local_reported_runner(local_config(terminate), sse);
         let mut opts = local_options(false);
         opts.max_concurrency = 1;
-        opts.source = Box::new(IterCaseSource::new(
-            [
-                Ok(Case::builder().input(1).build()),
-                Err(anyhow::anyhow!("source failed")),
-            ]
-            .into_iter(),
-        ));
+        opts.source = CaseSource::from_results([
+            Ok(Case::builder().input(1).build()),
+            Err(anyhow::anyhow!("source failed")),
+        ]);
         let first = runner.eval("project", opts);
         let mut next = local_options(false);
         next.name = "next".into();
@@ -449,7 +446,7 @@ async fn eager_runs_keep_call_order_and_finish_joins_discarded_observers() {
 #[tokio::test]
 async fn terminate_on_failure_skips_already_admitted_successors_without_reading_sources() {
     crate::runtime::handle().unwrap();
-    use crate::eval::{task, EvalDefinition, IterCaseSource};
+    use crate::eval::{task, CaseSource, EvalDefinition};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut runner = runner_on(true);
     let (release, wait) = futures::channel::oneshot::channel();
@@ -468,7 +465,7 @@ async fn terminate_on_failure_skips_already_admitted_successors_without_reading_
     .unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let mut second = quiet_options(2);
-    second.source = Box::new(IterCaseSource::new({
+    second.source = CaseSource::from_results({
         let reads = reads.clone();
         (0..1).map(move |input| {
             reads.fetch_add(1, Ordering::SeqCst);
@@ -477,7 +474,7 @@ async fn terminate_on_failure_skips_already_admitted_successors_without_reading_
                 ..Default::default()
             })
         })
-    }));
+    });
     let first = runner.eval("project", first);
     let second = runner.eval("project", second);
     assert!(first.is_ok());
@@ -497,20 +494,17 @@ async fn terminate_on_failure_skips_already_admitted_successors_without_reading_
 #[tokio::test]
 async fn source_failure_keeps_its_typed_partial_summary_at_cli_boundary() {
     crate::runtime::handle().unwrap();
-    use crate::eval::{Case, EvalRunFailure, IterCaseSource};
+    use crate::eval::{Case, CaseSource, EvalRunFailure};
     let mut runner = runner_on(true);
     let mut opts = quiet_options(1);
     opts.max_concurrency = 1;
-    opts.source = Box::new(IterCaseSource::new(
-        vec![
-            Ok(Case {
-                input: 1,
-                ..Default::default()
-            }),
-            Err(anyhow::anyhow!("source failed")),
-        ]
-        .into_iter(),
-    ));
+    opts.source = CaseSource::from_results(vec![
+        Ok(Case {
+            input: 1,
+            ..Default::default()
+        }),
+        Err(anyhow::anyhow!("source failed")),
+    ]);
     let token = runner.eval("project", opts);
     assert!(token.is_ok());
     let BtEvalError::Run(error) = token.await.unwrap_err() else {

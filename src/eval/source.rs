@@ -1,9 +1,48 @@
 //! Owned, fallible streams of evaluation cases.
 use super::Case;
-use futures::{stream, Stream, StreamExt};
+use futures::{future::BoxFuture, stream, Stream, StreamExt};
+use serde::Serialize;
 
 /// Application errors from a source retain their original cause.
 pub type SourceError = anyhow::Error;
+
+/// Cases owned by one evaluation run, read sequentially.
+pub struct CaseSource<I, O>(Source<I, O>);
+
+pub(crate) type CaseStream<I, O> = stream::BoxStream<'static, Result<Case<I, O>, SourceError>>;
+type Prepared<I, O> = (CaseStream<I, O>, Option<DatasetVersionRef>);
+
+enum Source<I, O> {
+    Stream(CaseStream<I, O>),
+    Dataset(BoxFuture<'static, Result<Prepared<I, O>, SourceError>>),
+}
+
+impl<I, O> CaseSource<I, O> {
+    pub fn from_stream(
+        cases: impl Stream<Item = Result<Case<I, O>, SourceError>> + Send + 'static,
+    ) -> Self {
+        Self(Source::Stream(cases.boxed()))
+    }
+
+    pub fn from_results(
+        cases: impl IntoIterator<Item = Result<Case<I, O>, SourceError>, IntoIter: Send + 'static>,
+    ) -> Self {
+        Self::from_stream(stream::iter(cases))
+    }
+
+    pub(crate) async fn prepare(self) -> Result<Prepared<I, O>, SourceError> {
+        match self.0 {
+            Source::Stream(cases) => Ok((cases, None)),
+            Source::Dataset(prepare) => prepare.await,
+        }
+    }
+}
+
+impl<I: Send + 'static, O: Send + 'static> From<Vec<Case<I, O>>> for CaseSource<I, O> {
+    fn from(cases: Vec<Case<I, O>>) -> Self {
+        Self::from_results(cases.into_iter().map(Ok))
+    }
+}
 
 /// Dataset identity captured by a source and retained with its run result.
 /// Recorded runs also associate their experiment with this selection. Case row
@@ -26,31 +65,6 @@ impl DatasetVersionRef {
     }
 }
 
-/// One run owns its source and reads it sequentially. Sources need Send,
-/// without requiring Sync, cloning user values, or serializing local cases.
-#[async_trait]
-pub trait CaseSource<I, O>: Send {
-    /// Resolve source identity before provenance is captured or cases are read.
-    /// The executor calls this once, before initializing recorded experiments.
-    async fn prepare(&mut self) -> Result<(), SourceError> {
-        Ok(())
-    }
-
-    async fn next(&mut self) -> Result<Option<Case<I, O>>, SourceError>;
-    /// The executor captures this once after preparation. A recorded run uses
-    /// it for experiment association and for case origins with nonempty `id`
-    /// and `xact_id`; ordinary case IDs alone never imply a dataset association.
-    fn provenance(&self) -> Option<DatasetVersionRef> {
-        None
-    }
-}
-
-impl<I: Send + 'static, O: Send + 'static> From<Vec<Case<I, O>>> for CaseSource<I, O> {
-    fn from(cases: Vec<Case<I, O>>) -> Self {
-        Self::from_results(cases.into_iter().map(Ok))
-    }
-}
-
 /// Demand-driven typed cases from an SDK dataset on its bound runtime.
 ///
 /// Preparation resolves dataset identity; pages are fetched only as cases are
@@ -61,7 +75,7 @@ impl<I: Send + 'static, O: Send + 'static> From<Vec<Case<I, O>>> for CaseSource<
 /// only at this source boundary; values need not implement Clone or Serialize.
 ///
 /// ```no_run
-/// use braintrust_sdk_rust::{Dataset, eval::{CaseSource, DatasetCaseSource}};
+/// use braintrust_sdk_rust::{Dataset, eval::DatasetCaseSource};
 /// # async fn read(dataset: Dataset) -> anyhow::Result<()> {
 /// let mut cases = DatasetCaseSource::<String, String>::new(
 ///     dataset, Some("snapshot-version".into()), Some(100),
@@ -98,11 +112,8 @@ impl<I, O> DatasetCaseSource<I, O> {
         })
     }
 }
-#[async_trait]
-impl<I: serde::de::DeserializeOwned + Send, O: serde::de::DeserializeOwned + Send> CaseSource<I, O>
-    for DatasetCaseSource<I, O>
-{
-    async fn prepare(&mut self) -> Result<(), SourceError> {
+impl<I: serde::de::DeserializeOwned, O: serde::de::DeserializeOwned> DatasetCaseSource<I, O> {
+    pub async fn prepare(&mut self) -> Result<(), SourceError> {
         if self.records.is_none() {
             let id = self.dataset.dataset_id().await?;
             self.records = Some(
@@ -117,10 +128,10 @@ impl<I: serde::de::DeserializeOwned + Send, O: serde::de::DeserializeOwned + Sen
         }
         Ok(())
     }
-    fn provenance(&self) -> Option<DatasetVersionRef> {
+    pub fn provenance(&self) -> Option<DatasetVersionRef> {
         self.provenance.clone()
     }
-    async fn next(&mut self) -> Result<Option<Case<I, O>>, SourceError> {
+    pub async fn next(&mut self) -> Result<Option<Case<I, O>>, SourceError> {
         self.prepare().await?;
         let Some(record) = self
             .records
@@ -151,5 +162,22 @@ impl<I: serde::de::DeserializeOwned + Send, O: serde::de::DeserializeOwned + Sen
             xact_id: record.xact_id,
             created: record.created,
         }))
+    }
+}
+
+impl<I, O> From<DatasetCaseSource<I, O>> for CaseSource<I, O>
+where
+    I: serde::de::DeserializeOwned + Send + 'static,
+    O: serde::de::DeserializeOwned + Send + 'static,
+{
+    fn from(mut source: DatasetCaseSource<I, O>) -> Self {
+        Self(Source::Dataset(Box::pin(async move {
+            source.prepare().await?;
+            let provenance = source.provenance();
+            let cases = stream::try_unfold(source, |mut source| async move {
+                Ok(source.next().await?.map(|case| (case, source)))
+            });
+            Ok((cases.boxed(), provenance))
+        })))
     }
 }

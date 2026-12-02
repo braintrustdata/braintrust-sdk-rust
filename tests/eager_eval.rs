@@ -2,7 +2,11 @@
 mod eval_server;
 mod support;
 use braintrust_sdk_rust::{eval::*, BraintrustClient, SpanLog};
-use std::{future::IntoFuture, sync::Arc, time::Duration};
+use std::{
+    future::IntoFuture,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use support::MockServer;
 
 fn options<I: Send + Sync + 'static, O: Send + Sync + 'static>(

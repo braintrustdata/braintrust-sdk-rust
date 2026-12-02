@@ -23,7 +23,7 @@ use serde::Serialize;
 /// # }
 /// ```
 pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-    options: EvalOpts<I, O>,
+    mut options: EvalOpts<I, O>,
 ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
     let reporter = options.take_reporter();
     let plan = match EvalPlan::new(options) {
@@ -39,7 +39,7 @@ impl BraintrustClient {
     /// Submit a recorded evaluation through this client's shared reporting service.
     pub fn eval<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>(
         &self,
-        options: EvalOpts<I, O>,
+        mut options: EvalOpts<I, O>,
     ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
         let reporter = options.take_reporter();
         submission::recorded(self.clone(), options, reporter, || {

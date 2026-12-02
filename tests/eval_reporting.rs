@@ -427,13 +427,10 @@ fn source_and_reporting_failures_both_survive_in_partial_result() {
             )
             .unwrap(),
         )
-        .source(Box::new(IterCaseSource::new(
-            vec![
-                Ok(Case::builder().input(3).build()),
-                Err(anyhow::anyhow!("source failed")),
-            ]
-            .into_iter(),
-        )))
+        .source(CaseSource::from_results(vec![
+            Ok(Case::builder().input(3).build()),
+            Err(anyhow::anyhow!("source failed")),
+        ]))
         .build();
     let completion = run(opts.with_reporter(FailedReporter {
         stage: ReportStage::Finished,

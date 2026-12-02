@@ -272,14 +272,6 @@ async fn source_failure_drains_active_cases_and_finishes_recording() {
                     .build(),
             ))
         }
-        fn provenance(&self) -> Option<DatasetVersionRef> {
-            Some(
-                DatasetVersionRef::builder()
-                    .dataset_id("source-dataset".into())
-                    .version(format!("version-{}", self.reads.get()))
-                    .build(),
-            )
-        }
     }
     let (client, server) = recording_client().await;
     let started = Arc::new(Notify::new());
@@ -353,9 +345,6 @@ async fn source_failure_drains_active_cases_and_finishes_recording() {
     assert_eq!(partial.total_cases(), 2);
     assert_eq!(partial.successful_cases(), 2);
     assert_eq!(partial.failed_cases(), 0);
-    let dataset = partial.dataset().unwrap();
-    assert_eq!(dataset.dataset_id(), "source-dataset");
-    assert_eq!(dataset.version(), Some("version-0"));
     assert_eq!(
         partial
             .results()
@@ -643,15 +632,12 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
     };
     let (client, server) = recording_client().await;
     let registered = Arc::new(AtomicBool::new(false));
-    let prepared = Arc::new(AtomicBool::new(false));
     Mock::given(method("POST")).and(path("/api/experiment/register"))
         .and(header("authorization", "Bearer test-key"))
         .and(|request: &wiremock::Request| !request.headers.contains_key("x-bt-org-name"))
         .respond_with({
             let registered = registered.clone();
-            let prepared = prepared.clone();
             move |_: &wiremock::Request| {
-                assert!(prepared.load(Ordering::SeqCst));
                 registered.store(true, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(json!({"project":{"id":"chosen-project","name":"chosen"},"experiment":{"id":"chosen-id","name":"resolved-name"}}))
             }
@@ -659,18 +645,8 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
     struct Source {
         cursor: Cell<usize>,
         registered: Arc<AtomicBool>,
-        prepared: Arc<AtomicBool>,
     }
-    #[async_trait::async_trait]
-    impl CaseSource<usize, usize> for Source {
-        async fn prepare(&mut self) -> anyhow::Result<()> {
-            assert!(
-                !self.prepared.swap(true, Ordering::SeqCst),
-                "prepare exactly once"
-            );
-            assert!(!self.registered.load(Ordering::SeqCst));
-            Ok(())
-        }
+    impl Source {
         async fn next(&mut self) -> anyhow::Result<Option<Case<usize, usize>>> {
             assert!(self.registered.load(Ordering::SeqCst));
             let index = self.cursor.get();
@@ -712,11 +688,13 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
     .unwrap();
     let opts = EvalOpts::builder()
         .name("named-eval".into())
-        .source(Box::new(Source {
-            cursor: Cell::new(0),
-            registered,
-            prepared,
-        }))
+        .source(CaseSource::from_stream(futures::stream::try_unfold(
+            Source {
+                cursor: Cell::new(0),
+                registered,
+            },
+            |mut source| async move { Ok(source.next().await?.map(|case| (case, source))) },
+        )))
         .definition(definition)
         .project_name("chosen".into())
         .experiment_name("requested-name".into())
@@ -819,13 +797,13 @@ async fn registration_failure_reads_no_cases_and_a_later_run_can_record_normally
     .unwrap();
     let opts = EvalOpts::builder()
         .name("blocked".into())
-        .source(Box::new(IterCaseSource::new({
+        .source(CaseSource::from_results({
             let reads = reads.clone();
             (0..1).map(move |input| {
                 reads.fetch_add(1, Ordering::SeqCst);
                 Ok(Case::builder().input(input).build())
             })
-        })))
+        }))
         .definition(definition.clone())
         .quiet(true)
         .build();

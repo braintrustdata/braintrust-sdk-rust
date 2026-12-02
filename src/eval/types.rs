@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 
-use super::CaseError;
+use super::{CaseError, DatasetVersionRef};
 use crate::SpanHandle;
 
 /// A single test case for evaluation

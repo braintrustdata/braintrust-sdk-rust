@@ -87,7 +87,7 @@ struct Output {
 fn options(source: DatasetCaseSource<Input, Output>) -> EvalOpts<Input, Output> {
     EvalOpts::builder()
         .name("dataset".into())
-        .source(Box::new(source))
+        .source(source.into())
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|input: &Input| {
@@ -194,7 +194,7 @@ async fn recorded_source_fetches_all_pages_and_finishes_recording() {
     let source = DatasetCaseSource::<usize, usize>::new(dataset, None, Some(1)).unwrap();
     let opts = EvalOpts::builder()
         .name("recorded-dataset".into())
-        .source(Box::new(source))
+        .source(source.into())
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
@@ -237,7 +237,7 @@ async fn registration_failure_is_a_typed_source_error_before_cases_are_consumed(
     let source = DatasetCaseSource::<usize, usize>::new(dataset, None, None).unwrap();
     let opts = EvalOpts::builder()
         .name("failure".into())
-        .source(Box::new(source))
+        .source(source.into())
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new({
@@ -397,7 +397,7 @@ async fn recorded_dataset_selection_and_row_origins_preserve_distinct_versions()
         .unwrap();
         let opts = EvalOpts::builder()
             .name("dataset-origins".into())
-            .source(Box::new(source))
+            .source(source.into())
             .definition(definition)
             .quiet(true)
             .build();
@@ -476,7 +476,7 @@ async fn failed_dataset_preparation_creates_no_experiment_and_returns_empty_part
     let source = DatasetCaseSource::<usize, usize>::new(dataset, None, None).unwrap();
     let opts = EvalOpts::builder()
         .name("failed-source".into())
-        .source(Box::new(source))
+        .source(source.into())
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|_: &usize| -> anyhow::Result<usize> {
@@ -525,7 +525,7 @@ async fn failed_experiment_registration_retains_prepared_dataset_without_reading
         DatasetCaseSource::<usize, usize>::new(dataset, Some("snapshot".into()), None).unwrap();
     let opts = EvalOpts::builder()
         .name("failed-target".into())
-        .source(Box::new(source))
+        .source(source.into())
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|_: &usize| -> anyhow::Result<usize> {

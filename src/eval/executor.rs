@@ -33,15 +33,19 @@ impl<I, O> EvalPlan<I, O> {
             tags: opts.tags,
         })
     }
-    fn apply_context(&self, case: &mut Case<I, O>) {
-        if let Some(defaults) = &self.metadata {
+    fn apply_context(
+        metadata: &Option<serde_json::Map<String, serde_json::Value>>,
+        tags: &Option<Vec<String>>,
+        case: &mut Case<I, O>,
+    ) {
+        if let Some(defaults) = metadata {
             let mut metadata = defaults.clone();
             if let Some(specific) = case.metadata.take() {
                 metadata.extend(specific);
             }
             case.metadata = Some(metadata);
         }
-        if let Some(defaults) = &self.tags {
+        if let Some(defaults) = tags {
             let mut tags = Vec::new();
             for tag in defaults.iter().chain(case.tags.iter().flatten()) {
                 if !tags.contains(tag) {
@@ -80,22 +84,25 @@ struct CaseOutcome<I, O> {
 pub(crate) struct EvalExecutor;
 impl EvalExecutor {
     pub async fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-        mut plan: EvalPlan<I, O>,
+        plan: EvalPlan<I, O>,
         mut recorder: Option<&mut dyn EvalRecorder<I, O>>,
         reporter: &mut dyn EvalReporter<I, O>,
     ) -> std::result::Result<EvalSummary<I, O>, EvalRunError<I, O>> {
         let mut reporter = ReporterSession::new(reporter);
         reporter.started(&plan.name);
-        let prepared = plan.source.prepare().await;
-        let dataset = plan.source.provenance();
+
         let mut results = Vec::new();
         let mut failures = Vec::new();
-        if let Err(source) = prepared {
-            failures.push(EvalRunFailure::Source {
-                case_index: 0,
-                source,
-            });
-        }
+        let (mut cases, dataset) = match plan.source.prepare().await {
+            Ok((cases, dataset)) => (cases, dataset),
+            Err(source) => {
+                failures.push(EvalRunFailure::Source {
+                    case_index: 0,
+                    source,
+                });
+                (futures::stream::empty().boxed(), None)
+            }
+        };
         if failures.is_empty() {
             if let Some(recorder) = recorder.as_deref_mut() {
                 if let Err(source) = recorder.prepare(dataset.as_ref()).await {
@@ -113,7 +120,7 @@ impl EvalExecutor {
             // Keep one source read alive while cases run. Sources may await
             // case progress and need not support cancellation/restarting next().
             let next_case = {
-                let mut next = Box::pin(plan.source.next());
+                let mut next = std::pin::pin!(async { cases.next().await.transpose() });
                 loop {
                     if pending.is_empty() {
                         break next.await;
@@ -147,7 +154,7 @@ impl EvalExecutor {
                     break;
                 }
             };
-            plan.apply_context(&mut case);
+            EvalPlan::apply_context(&plan.metadata, &plan.tags, &mut case);
             let index = case_count;
             case_count += 1;
             let definition = &plan.definition;
