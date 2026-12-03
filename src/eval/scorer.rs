@@ -1,26 +1,67 @@
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use std::marker::PhantomData;
 
-use crate::Result;
+use anyhow::Result;
 
 use super::types::{Score, ScorerArgs, Scores};
 
 /// Scorer trait for evaluating task outputs
 ///
 /// Scorers compare the task output against expected values and produce numeric scores.
-/// The evaluator awaits this callback, including when its own completion is observed synchronously.
+/// Callback errors use `anyhow::Result` to preserve application error causes.
 #[async_trait]
 pub trait Scorer<I, O>: Send + Sync {
     /// Name of this scorer (used in results)
     fn name(&self) -> &str;
 
+    /// Whether evaluation runs should invoke this callback on their blocking pool.
+    /// Override together with `score_blocking` for synchronous work; async scorers use the defaults.
+    fn is_blocking(&self) -> bool {
+        false
+    }
+
+    /// Synchronous callback body used when `is_blocking()` returns true.
+    /// The evaluation runner calls this on an isolated blocking pool.
+    fn score_blocking(&self, _args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+        anyhow::bail!("scorer has no synchronous callback")
+    }
+
     /// Score the output
     async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores>;
 }
 
+/// Supply type context for a named async scoring closure. The returned tuple
+/// directly implements [`Scorer`]; names may be borrowed or owned strings.
+pub fn scorer<I, O, N, F>(name: N, callback: F) -> (N, F)
+where
+    N: AsRef<str> + Send + Sync,
+    F: for<'a> Fn(ScorerArgs<'a, I, O>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
+{
+    (name, callback)
+}
+
+#[async_trait]
+impl<I, O, N, F> Scorer<I, O> for (N, F)
+where
+    N: AsRef<str> + Send + Sync,
+    F: for<'a> Fn(ScorerArgs<'a, I, O>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
+    I: Send + Sync,
+    O: Send + Sync,
+{
+    fn name(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+        (self.1)(args).await
+    }
+}
+
 /// Wrapper for sync scoring functions
 ///
-/// This allows sync functions to be used as scorers in both async and sync evaluators.
+/// Evaluation runs isolate this callback from the delivery runtime's blocking pool.
+/// Direct calls to `Scorer::score` execute the callback on the calling thread.
 pub struct SyncFnScorer<I, O, F>
 where
     F: Fn(ScorerArgs<'_, I, O>) -> Result<Scores> + Send + Sync,
@@ -50,11 +91,19 @@ where
     I: Send + Sync,
     O: Send + Sync,
 {
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+        self.score_blocking(args)
+    }
+
+    fn score_blocking(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
         (self.func)(args)
     }
 }
@@ -88,46 +137,46 @@ where
     O: PartialEq + Send + Sync,
     I: Send + Sync,
 {
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
-        let score = match args.expected {
-            Some(expected) if expected == args.output => 1.0,
-            Some(_) => 0.0,
-            None => 0.0, // No expected value means we can't score
-        };
+        self.score_blocking(args)
+    }
 
-        Ok(vec![Score::new(self.name.clone(), score)])
+    fn score_blocking(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+        // Without an expected value there is nothing to compare against.
+        let score = match args.expected {
+            Some(expected) if expected == args.output => Score::new(self.name.clone(), 1.0),
+            Some(_) => Score::new(self.name.clone(), 0.0),
+            None => Score::skipped(self.name.clone()),
+        };
+        Ok(vec![score])
     }
 }
 
-/// Built-in scorer: Levenshtein distance for string comparison
+/// Built-in scorer: Levenshtein similarity for string comparison.
+///
+/// Scores `1 - distance / max(len(output), len(expected))`, so identical
+/// strings score 1. Cases without an expected value are skipped.
 pub struct LevenshteinScorer {
     name: String,
-    /// If true, normalize score to 0-1 range (default: true)
-    normalize: bool,
 }
 
 impl LevenshteinScorer {
     pub fn new() -> Self {
         Self {
             name: "levenshtein".to_string(),
-            normalize: true,
         }
     }
 
     pub fn with_name(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            normalize: true,
-        }
-    }
-
-    pub fn normalized(mut self, normalize: bool) -> Self {
-        self.normalize = normalize;
-        self
+        Self { name: name.into() }
     }
 
     /// Calculate Levenshtein distance between two strings.
@@ -177,29 +226,29 @@ impl<I> Scorer<I, String> for LevenshteinScorer
 where
     I: Send + Sync,
 {
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     async fn score(&self, args: ScorerArgs<'_, I, String>) -> Result<Scores> {
-        let expected = match args.expected {
-            Some(e) => e,
-            None => return Ok(vec![Score::new(self.name.clone(), 0.0)]),
-        };
+        self.score_blocking(args)
+    }
 
+    fn score_blocking(&self, args: ScorerArgs<'_, I, String>) -> Result<Scores> {
+        let Some(expected) = args.expected else {
+            return Ok(vec![Score::skipped(self.name.clone())]);
+        };
         let distance = Self::levenshtein_distance(args.output, expected);
-
-        let score = if self.normalize {
-            let max_len = std::cmp::max(args.output.chars().count(), expected.chars().count());
-            if max_len == 0 {
-                1.0
-            } else {
-                1.0 - (distance as f64 / max_len as f64)
-            }
+        let max_len = std::cmp::max(args.output.chars().count(), expected.chars().count());
+        let score = if max_len == 0 {
+            1.0
         } else {
-            distance as f64
+            1.0 - (distance as f64 / max_len as f64)
         };
-
         Ok(vec![Score::new(self.name.clone(), score)])
     }
 }
@@ -208,30 +257,23 @@ where
 // due to lifetime complexity with async_trait
 
 /// Built-in scorer: Numeric difference for numeric outputs
+///
+/// Scores `1 - |output - expected| / (|output| + |expected|)`, so equal values
+/// score 1 and values of opposite sign score 0. Cases without an expected value
+/// are skipped.
 pub struct NumericDiffScorer {
     name: String,
-    /// If true, return absolute difference; if false, return relative error
-    absolute: bool,
 }
 
 impl NumericDiffScorer {
     pub fn new() -> Self {
         Self {
             name: "numeric_diff".to_string(),
-            absolute: true,
         }
     }
 
     pub fn with_name(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            absolute: true,
-        }
-    }
-
-    pub fn absolute(mut self, absolute: bool) -> Self {
-        self.absolute = absolute;
-        self
+        Self { name: name.into() }
     }
 }
 
@@ -246,24 +288,28 @@ impl<I> Scorer<I, f64> for NumericDiffScorer
 where
     I: Send + Sync,
 {
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     async fn score(&self, args: ScorerArgs<'_, I, f64>) -> Result<Scores> {
-        let expected = match args.expected {
-            Some(e) => e,
-            None => return Ok(vec![Score::new(self.name.clone(), 0.0)]),
-        };
+        self.score_blocking(args)
+    }
 
-        let score = if self.absolute {
-            (args.output - expected).abs()
-        } else if *expected != 0.0 {
-            ((args.output - expected) / expected).abs()
+    fn score_blocking(&self, args: ScorerArgs<'_, I, f64>) -> Result<Scores> {
+        let Some(expected) = args.expected else {
+            return Ok(vec![Score::skipped(self.name.clone())]);
+        };
+        let scale = args.output.abs() + expected.abs();
+        let score = if scale == 0.0 {
+            1.0
         } else {
-            args.output.abs()
+            1.0 - (args.output - expected).abs() / scale
         };
-
         Ok(vec![Score::new(self.name.clone(), score)])
     }
 }
@@ -286,7 +332,7 @@ mod tests {
 
         let scores = scorer.score(args).await.unwrap();
         assert_eq!(scores.len(), 1);
-        assert_eq!(scores[0].score, 1.0);
+        assert_eq!(scores[0].score(), Some(1.0));
 
         let expected = "hello".to_string();
         let args = ScorerArgs {
@@ -297,7 +343,7 @@ mod tests {
         };
 
         let scores = scorer.score(args).await.unwrap();
-        assert_eq!(scores[0].score, 0.0);
+        assert_eq!(scores[0].score(), Some(0.0));
     }
 
     #[tokio::test]
@@ -315,7 +361,7 @@ mod tests {
         let scores = scorer.score(args).await.unwrap();
         assert_eq!(scores.len(), 1);
         // Distance of 1 in a 5-char string = 0.8 similarity
-        assert!((scores[0].score - 0.8).abs() < 0.01);
+        assert!((scores[0].score().unwrap() - 0.8).abs() < 0.01);
     }
 
     #[tokio::test]
@@ -331,6 +377,28 @@ mod tests {
 
         let scores = scorer.score(args).await.unwrap();
         assert_eq!(scores.len(), 1);
-        assert_eq!(scores[0].score, 2.0);
+        // |10 - 8| / (10 + 8) = 1/9 away from a perfect match.
+        assert!((scores[0].score().unwrap() - 8.0 / 9.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn built_in_scorers_skip_cases_without_an_expected_value() {
+        let input = "input".to_string();
+        let text = "text".to_string();
+        let exact = ExactMatch::new()
+            .score(ScorerArgs::builder().input(&input).output(&text).build())
+            .await
+            .unwrap();
+        let levenshtein = LevenshteinScorer::new()
+            .score(ScorerArgs::builder().input(&input).output(&text).build())
+            .await
+            .unwrap();
+        let numeric = NumericDiffScorer::new()
+            .score(ScorerArgs::builder().input(&input).output(&1.0).build())
+            .await
+            .unwrap();
+        for scores in [exact, levenshtein, numeric] {
+            assert!(scores[0].is_skipped(), "{scores:?}");
+        }
     }
 }
