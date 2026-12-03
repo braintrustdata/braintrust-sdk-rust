@@ -257,6 +257,7 @@ async fn registration_failure_is_a_typed_source_error_before_cases_are_consumed(
     let [EvalRunFailure::Source {
         case_index: 0,
         source,
+        ..
     }] = error.failures()
     else {
         panic!("expected source failure")
@@ -317,6 +318,7 @@ async fn malformed_row_keeps_decode_cause_and_preceding_results() {
     let [EvalRunFailure::Source {
         case_index: 1,
         source,
+        ..
     }] = error.failures()
     else {
         panic!("expected row failure")
