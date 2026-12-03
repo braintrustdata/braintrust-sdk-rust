@@ -613,6 +613,45 @@ async fn iterator_errors_preserve_the_cursor_for_retry_and_do_not_masquerade_as_
 }
 
 #[tokio::test]
+async fn live_dataset_reads_include_the_datasets_earlier_writes() {
+    let (_client, dataset, _control, data) = setup(false).await;
+    page(
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"data":[{"id":"written","input":{"value":3}}],"cursor":null})),
+    )
+    .expect(1)
+    .mount(&data)
+    .await;
+    // Not awaited: the source's live read must still see it.
+    drop(
+        dataset.insert(
+            braintrust_sdk_rust::DatasetInsert::builder()
+                .input(json!({"value": 3}))
+                .build(),
+        ),
+    );
+    let source = DatasetCaseSource::new(dataset, None, None).unwrap();
+    let summary = run(options(source)).await.unwrap();
+    assert!(summary.dataset().unwrap().version().is_none());
+    let requests = data.received_requests().await.unwrap();
+    let write = requests
+        .iter()
+        .position(|request| {
+            request.url.path() == "/logs3"
+                && String::from_utf8_lossy(&request.body).contains("dataset-id")
+        })
+        .expect("the insert was delivered");
+    let read = requests
+        .iter()
+        .position(|request| request.url.path() == "/btql")
+        .unwrap();
+    assert!(
+        write < read,
+        "the read started before the write was delivered"
+    );
+}
+
+#[tokio::test]
 async fn an_empty_cursor_ends_the_read() {
     let (_client, dataset, _control, data) = setup(false).await;
     page(
