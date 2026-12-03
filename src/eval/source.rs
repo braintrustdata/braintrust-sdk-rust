@@ -70,8 +70,10 @@ impl DatasetVersionRef {
 /// Preparation resolves dataset identity; pages are fetched only as cases are
 /// requested, through the existing shared request scheduler.
 ///
-/// `version` pins every page to that snapshot. With `None`, the source reads live
-/// data and reports no snapshot version. Input/output deserialization is required
+/// `version` pins every page to that snapshot. With `None`, the source first
+/// flushes the dataset's earlier writes, then reads live data and reports no
+/// snapshot version. A pinned version selects existing data, so it does not
+/// include writes made after that version. Input/output deserialization is required
 /// only at this source boundary; values need not implement Clone or Serialize.
 ///
 /// ```no_run
@@ -115,6 +117,10 @@ impl<I, O> DatasetCaseSource<I, O> {
 impl<I: serde::de::DeserializeOwned, O: serde::de::DeserializeOwned> DatasetCaseSource<I, O> {
     pub async fn prepare(&mut self) -> Result<(), SourceError> {
         if self.records.is_none() {
+            if self.version.is_none() {
+                // A live read reflects this dataset's earlier writes.
+                self.dataset.flush().await?;
+            }
             let id = self.dataset.dataset_id().await?;
             self.records = Some(
                 self.dataset
