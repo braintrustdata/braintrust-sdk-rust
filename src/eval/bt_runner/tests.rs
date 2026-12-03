@@ -366,3 +366,222 @@ async fn recording_failure_has_one_error_ending_and_preserves_computed_results()
         .collect();
     assert_eq!(names, ["event: start", "event: error"]);
 }
+
+fn quiet_options(input: usize) -> EvalOpts<usize, usize> {
+    let mut opts = local_options(false);
+    opts.quiet = true;
+    opts.source = vec![super::super::Case {
+        input,
+        ..Default::default()
+    }]
+    .into();
+    opts
+}
+fn runner_on(terminate: bool) -> BtEvalRunner {
+    let mut config = local_config(terminate);
+    config.jsonl = false;
+    BtEvalRunner {
+        config,
+        sse: None,
+        client: None,
+        session: Session::new(terminate),
+        registered_names: Vec::new(),
+    }
+}
+#[tokio::test]
+async fn eager_runs_keep_call_order_and_finish_joins_discarded_observers() {
+    crate::runtime::handle().unwrap();
+    use crate::eval::{task, EvalDefinition};
+    let mut runner = runner_on(false);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, wait) = futures::channel::oneshot::channel();
+    let wait = Mutex::new(Some(wait));
+    let mut first = quiet_options(1);
+    first.definition = EvalDefinition::new(
+        Box::new(task({
+            let entered = entered.clone();
+            let order = order.clone();
+            move |input: &usize, _| {
+                let wait = wait.lock().unwrap().take().unwrap();
+                let entered = entered.clone();
+                let order = order.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    wait.await?;
+                    order.lock().unwrap().push(*input);
+                    Ok(*input)
+                })
+            }
+        })),
+        vec![],
+    )
+    .unwrap();
+    let mut second = quiet_options(2);
+    second.definition = EvalDefinition::new(
+        Box::new(super::super::SimpleFnTask::new({
+            let order = order.clone();
+            move |input: &usize| {
+                order.lock().unwrap().push(*input);
+                Ok(*input)
+            }
+        })),
+        vec![],
+    )
+    .unwrap();
+    let first = runner.eval("project", first);
+    let second = runner.eval("project", second);
+    assert!(first.is_ok());
+    assert!(second.is_ok());
+    drop(first);
+    drop(second);
+    let finished = runner.finish();
+    assert!(finished.is_ok());
+    entered.notified().await;
+    assert!(order.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    assert!(finished.await.unwrap());
+    assert_eq!(*order.lock().unwrap(), [1, 2]);
+}
+#[tokio::test]
+async fn terminate_on_failure_skips_already_admitted_successors_without_reading_sources() {
+    crate::runtime::handle().unwrap();
+    use crate::eval::{task, CaseSource, EvalDefinition};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut runner = runner_on(true);
+    let (release, wait) = futures::channel::oneshot::channel();
+    let wait = Mutex::new(Some(wait));
+    let mut first = quiet_options(1);
+    first.definition = EvalDefinition::new(
+        Box::new(task(move |_: &usize, _| {
+            let wait = wait.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                wait.await?;
+                anyhow::bail!("case failed")
+            })
+        })),
+        vec![],
+    )
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut second = quiet_options(2);
+    second.source = CaseSource::from_results({
+        let reads = reads.clone();
+        (0..1).map(move |input| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(super::super::Case {
+                input,
+                ..Default::default()
+            })
+        })
+    });
+    let first = runner.eval("project", first);
+    let second = runner.eval("project", second);
+    assert!(first.is_ok());
+    assert!(second.is_ok());
+    release.send(()).unwrap();
+    let BtEvalError::CaseFailures { summary } = first.await.unwrap_err() else {
+        panic!("case failure must retain summary")
+    };
+    assert_eq!(summary.failed_cases, 1);
+    assert!(matches!(second.await, Err(BtEvalError::Stopped)));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let later = runner.eval("project", quiet_options(3));
+    assert!(later.is_err());
+    assert!(matches!(later.await, Err(BtEvalError::Stopped)));
+    assert!(!runner.finish().await.unwrap());
+}
+#[tokio::test]
+async fn source_failure_keeps_its_typed_partial_summary_at_cli_boundary() {
+    crate::runtime::handle().unwrap();
+    use crate::eval::{Case, CaseSource, EvalRunFailure};
+    let mut runner = runner_on(true);
+    let mut opts = quiet_options(1);
+    opts.max_concurrency = 1;
+    opts.source = CaseSource::from_results(vec![
+        Ok(Case {
+            input: 1,
+            ..Default::default()
+        }),
+        Err(anyhow::anyhow!("source failed")),
+    ]);
+    let token = runner.eval("project", opts);
+    assert!(token.is_ok());
+    let BtEvalError::Run(error) = token.await.unwrap_err() else {
+        panic!("expected typed run failure")
+    };
+    assert!(matches!(
+        error.failures.as_slice(),
+        [EvalRunFailure::Source { case_index: 1, .. }]
+    ));
+    assert_eq!(error.partial.unwrap().successful_cases, 1);
+    assert!(!runner.finish().await.unwrap());
+}
+#[tokio::test]
+async fn finish_closes_sse_before_publication_even_when_its_observer_is_dropped() {
+    crate::runtime::handle().unwrap();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Close {
+        output: Buffer,
+        closed: Arc<AtomicBool>,
+        notice: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Write for Close {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.output.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.output.flush()
+        }
+    }
+    impl Drop for Close {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+            let _ = self.notice.take().unwrap().send(());
+        }
+    }
+    for discard in [true, false] {
+        let closed = Arc::new(AtomicBool::new(false));
+        let (notice, closing) = tokio::sync::oneshot::channel();
+        let sse = Arc::new(SseWriter {
+            writer: Mutex::new(Box::new(Close {
+                output: Buffer::default(),
+                closed: closed.clone(),
+                notice: Some(notice),
+            })),
+        });
+        let mut runner = local_reported_runner(local_config(false), sse);
+        drop(runner.eval("project", quiet_options(1)));
+        let finish = runner.finish();
+        assert!(finish.is_ok());
+        if discard {
+            drop(finish);
+            closing.await.unwrap();
+        } else {
+            assert!(finish.await.unwrap());
+        }
+        assert!(closed.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn panic_retires_cli_order_and_finish_still_joins() {
+    use futures::FutureExt;
+    let mut runner = runner_on(true);
+    let mut options = quiet_options(1);
+    options.definition = crate::eval::EvalDefinition::new(
+        Box::new(crate::eval::task(|_: &usize, _| {
+            Box::pin(async { panic!("callback panic") })
+        })),
+        vec![],
+    )
+    .unwrap();
+    let first = runner.eval("project", options);
+    let second = runner.eval("project", quiet_options(2));
+    assert!(std::panic::AssertUnwindSafe(first)
+        .catch_unwind()
+        .await
+        .is_err());
+    assert!(matches!(second.await, Err(BtEvalError::Stopped)));
+    assert!(!runner.finish().await.unwrap());
+}

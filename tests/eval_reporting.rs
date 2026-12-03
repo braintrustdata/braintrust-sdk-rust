@@ -2,6 +2,7 @@
 mod eval_server;
 mod support;
 use braintrust_sdk_rust::{eval::*, BraintrustClient};
+use serde::{Serialize, Serializer};
 use std::{
     cell::Cell,
     io::{self, Write},
@@ -222,7 +223,44 @@ fn jsonl_outputs_one_complete_summary_and_terminal_uses_separate_writers() {
         .unwrap()
         .contains("task-error"));
 }
-
+struct Unserializable;
+impl Serialize for Unserializable {
+    fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("cannot serialize"))
+    }
+}
+#[test]
+fn serialization_errors_preserve_computed_results_without_writing_fake_json() {
+    support::use_dedicated_runtime();
+    let output = Buffer::default();
+    let opts = EvalOpts::builder()
+        .name("serialize".into())
+        .source(vec![Case::builder().input(Unserializable).build()].into())
+        .definition(
+            EvalDefinition::new(
+                Box::new(SimpleFnTask::new(|_: &Unserializable| Ok(7usize))),
+                vec![],
+            )
+            .unwrap(),
+        )
+        .build();
+    let completion = run(opts.with_reporter(JsonlReporter::new(output.clone())));
+    let Err(error) = futures::executor::block_on(completion) else {
+        panic!("reporting must fail");
+    };
+    assert!(matches!(
+        error.failures(),
+        [EvalRunFailure::Reporting {
+            stage: ReportStage::Finished,
+            source: ReportError::Serialization(_),
+            ..
+        }]
+    ));
+    let partial = error.partial().unwrap();
+    assert!(summary_to_value(partial).is_err());
+    assert_eq!(partial.results()[0].output().copied(), Some(7));
+    assert!(output.0.lock().unwrap().is_empty());
+}
 #[tokio::test]
 async fn reporter_failure_preserves_recorded_results_and_does_not_poison_shutdown() {
     support::use_dedicated_runtime();
@@ -272,6 +310,104 @@ async fn reporter_failure_preserves_recorded_results_and_does_not_poison_shutdow
                 && r["metrics"]["end"].is_number()));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+// A subprocess exercises actual environment parsing and stdout without mutating
+// the test runner's process-wide environment or racing other tests.
+#[test]
+fn cli_output_child() {
+    support::use_dedicated_runtime();
+    let Ok(mode) = std::env::var("BT_REPORTING_CHILD") else {
+        return;
+    };
+    futures::executor::block_on(async {
+        let mut runner = BtEvalRunner::from_env().await.unwrap();
+        assert!(runner.no_send_logs());
+        let calls = Arc::new(AtomicUsize::new(0));
+        for name in ["excluded", "selected"] {
+            let opts = EvalOpts::builder()
+                .max_concurrency(1)
+                .source(
+                    (0..4)
+                        .map(|input| Case::builder().input(input).build())
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+                .definition(
+                    EvalDefinition::new(
+                        Box::new(task({
+                            let calls = calls.clone();
+                            move |input: &usize, hooks| {
+                                assert!(hooks.span().is_none());
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Box::pin(async move { Ok(*input) })
+                            }
+                        })),
+                        vec![],
+                    )
+                    .unwrap(),
+                )
+                .name(name.into())
+                .quiet(false)
+                .build();
+            runner.eval("project", opts).await.unwrap();
+        }
+        assert!(runner.finish().await.unwrap());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            if mode == "list" { 0 } else { 4 }
+        );
+    });
+}
+#[test]
+fn cli_local_jsonl_and_list_modes_need_no_credentials_and_keep_stdout_clean() {
+    support::use_dedicated_runtime();
+    for mode in ["jsonl", "no-send", "list"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli_output_child", "--nocapture"])
+            .env("BT_REPORTING_CHILD", mode)
+            .env("BT_EVAL_LOCAL", if mode == "no-send" { "0" } else { "1" })
+            .env(
+                "BT_EVAL_NO_SEND_LOGS",
+                if mode == "no-send" { "1" } else { "0" },
+            )
+            .env("BT_EVAL_LIST", if mode == "list" { "1" } else { "0" })
+            .env("BT_EVAL_JSONL", "1")
+            .env("BT_EVAL_TERMINATE_ON_FAILURE", "0")
+            .env(
+                "BT_EVAL_FILTER_PARSED",
+                r#"[{"path":["name"],"pattern":"^selected$"}]"#,
+            )
+            .env_remove("BT_EVAL_SSE_SOCK")
+            .env_remove("BT_EVAL_SSE_ADDR")
+            .env_remove("BRAINTRUST_API_KEY")
+            .env("BRAINTRUST_APP_URL", "http://127.0.0.1:9")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!stdout.contains("Running evaluation:"));
+        assert!(!stdout.contains("Case 1:"));
+        if mode != "list" {
+            let lines: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.starts_with('{'))
+                .collect();
+            assert_eq!(lines.len(), 1, "{stdout}");
+            let summary: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(summary["name"], "selected");
+            assert_eq!(summary["total_cases"], 4);
+            assert!(summary.get("recording").is_none());
+        } else {
+            assert!(stdout.lines().any(|line| line == "selected"), "{stdout}");
+            assert!(!stdout.contains("excluded"));
+            assert!(!stdout.contains('{'));
+        }
+    }
 }
 
 #[test]
