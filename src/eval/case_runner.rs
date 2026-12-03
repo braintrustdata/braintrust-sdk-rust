@@ -39,12 +39,19 @@ impl CaseRunner {
                 None
             }
         };
+        // Scorers and the result share one view of the case's metadata: the
+        // source metadata plus any task hook changes, captured once the task
+        // has finished and can no longer modify it.
+        let metadata = Arc::new(hooks.get_metadata().filter(|metadata| !metadata.is_empty()));
+        let tags = hooks.get_tags();
+        drop(hooks);
         let mut scores = Vec::new();
         if let Some(output) = &output {
             let mut pending = FuturesOrdered::new();
             for (name, scorer) in definition.scorers() {
                 let case = case.clone();
                 let output = output.clone();
+                let metadata = metadata.clone();
                 let scorer = scorer.clone();
                 pending.push_back(async move {
                     let name = name.clone();
@@ -54,7 +61,7 @@ impl CaseRunner {
                                 input: &case.input,
                                 output: &output,
                                 expected: case.expected.as_ref(),
-                                metadata: case.metadata.as_ref(),
+                                metadata: metadata.as_ref().as_ref(),
                             })
                         })
                         .await
@@ -64,7 +71,7 @@ impl CaseRunner {
                                 input: &case.input,
                                 output: &output,
                                 expected: case.expected.as_ref(),
-                                metadata: case.metadata.as_ref(),
+                                metadata: metadata.as_ref().as_ref(),
                             })
                             .await
                     };
@@ -78,9 +85,6 @@ impl CaseRunner {
                 }
             }
         }
-        let metadata = hooks.get_metadata();
-        let tags = hooks.get_tags();
-        drop(hooks);
         // All owned invocations have joined. Borrowed callback arguments cannot
         // escape, so no input/output clones are required to return ownership.
         let case =
@@ -88,6 +92,7 @@ impl CaseRunner {
         let output = output.map(|output| {
             Arc::try_unwrap(output).unwrap_or_else(|_| unreachable!("scorers joined"))
         });
+        let metadata = Arc::try_unwrap(metadata).unwrap_or_else(|_| unreachable!("scorers joined"));
         EvalResult {
             input: case.input,
             output,
@@ -289,5 +294,54 @@ mod tests {
         let stats = crate::eval::EvalSummary::compute_stats(&[result]);
         assert_eq!(stats[0].name, "good");
         assert_eq!(stats[0].mean, 0.75);
+    }
+
+    fn task_metadata_scorer(args: ScorerArgs<'_, usize, usize>) -> anyhow::Result<Scores> {
+        let metadata = args.metadata.expect("scorers see task metadata");
+        assert_eq!(metadata["source"], true);
+        assert_eq!(metadata["task"], true);
+        Ok(vec![])
+    }
+    #[tokio::test]
+    async fn async_and_blocking_scorers_see_metadata_added_by_the_task() {
+        let scorers: Vec<Box<dyn Scorer<usize, usize>>> = vec![
+            Box::new(crate::eval::scorer(
+                "async",
+                |args: ScorerArgs<'_, usize, usize>| {
+                    let checked = task_metadata_scorer(args);
+                    Box::pin(async move { checked })
+                },
+            )),
+            Box::new(crate::eval::SyncFnScorer::new(
+                "blocking",
+                task_metadata_scorer,
+            )),
+        ];
+        let result = CaseRunner::run(
+            Case {
+                input: 1,
+                metadata: Some(serde_json::from_value(json!({"source":true})).unwrap()),
+                ..Default::default()
+            },
+            &EvalDefinition::new(
+                Box::new(crate::eval::task(|input: &usize, hooks| {
+                    hooks.add_metadata("task", json!(true));
+                    let output = *input;
+                    Box::pin(async move { Ok(output) })
+                })),
+                scorers,
+            )
+            .unwrap(),
+            None,
+        )
+        .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.metadata.unwrap(),
+            serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(
+                json!({"source":true,"task":true})
+            )
+            .unwrap()
+        );
     }
 }
