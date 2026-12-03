@@ -1,5 +1,7 @@
 //! One case's computation, independent of recording and reporting.
-use super::{Case, CaseError, EvalDefinition, EvalResult, ScorerArgs, TaskHooks};
+use super::{
+    Case, CaseError, EvalDefinition, EvalResult, InvalidScore, Score, ScorerArgs, TaskHooks,
+};
 use crate::SpanHandle;
 use futures::{stream::FuturesOrdered, StreamExt};
 use std::sync::Arc;
@@ -75,13 +77,29 @@ impl CaseRunner {
                             })
                             .await
                     };
-                    result.map_err(|source| CaseError::Scorer { name, source })
+                    (name, result)
                 });
             }
-            while let Some(result) = pending.next().await {
+            // Scorers finish in any order but are collected in definition order,
+            // so the first scorer to produce a name keeps it deterministically.
+            let mut names = std::collections::HashSet::new();
+            while let Some((name, result)) = pending.next().await {
                 match result {
-                    Ok(values) => scores.extend(values),
-                    Err(error) => errors.push(error),
+                    Ok(values) => {
+                        for score in values {
+                            match validate(&score, &names) {
+                                Ok(()) => {
+                                    names.insert(score.name.clone());
+                                    scores.push(score);
+                                }
+                                Err(invalid) => errors.push(CaseError::Scorer {
+                                    name: name.clone(),
+                                    source: invalid.into(),
+                                }),
+                            }
+                        }
+                    }
+                    Err(source) => errors.push(CaseError::Scorer { name, source }),
                 }
             }
         }
@@ -107,6 +125,30 @@ impl CaseRunner {
             span_id: None,
         }
     }
+}
+
+/// Check one emitted score before any reporter, statistic or recording sees it.
+fn validate(
+    score: &Score,
+    produced: &std::collections::HashSet<String>,
+) -> Result<(), InvalidScore> {
+    if score.name.trim().is_empty() {
+        return Err(InvalidScore::BlankName);
+    }
+    if let Some(value) = score.score {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(InvalidScore::OutOfRange {
+                name: score.name.clone(),
+                value,
+            });
+        }
+    }
+    if produced.contains(&score.name) {
+        return Err(InvalidScore::Duplicate {
+            name: score.name.clone(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -342,6 +384,136 @@ mod tests {
                 json!({"source":true,"task":true})
             )
             .unwrap()
+        );
+    }
+
+    struct Emits {
+        name: &'static str,
+        delay_ms: u64,
+        scores: Vec<Score>,
+    }
+    #[async_trait]
+    impl Scorer<usize, usize> for Emits {
+        fn name(&self) -> &str {
+            self.name
+        }
+        async fn score(&self, _: ScorerArgs<'_, usize, usize>) -> anyhow::Result<Scores> {
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            Ok(self.scores.clone())
+        }
+    }
+    async fn run_scorers(scorers: Vec<Emits>) -> EvalResult<usize, usize> {
+        let scorers = scorers
+            .into_iter()
+            .map(|scorer| Box::new(scorer) as Box<dyn Scorer<usize, usize>>)
+            .collect();
+        CaseRunner::run(
+            Case {
+                input: 1,
+                ..Default::default()
+            },
+            &EvalDefinition::new(
+                Box::new(crate::eval::task(|input: &usize, _hooks| {
+                    let output = *input;
+                    Box::pin(async move { Ok(output) })
+                })),
+                scorers,
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+    }
+    fn rejected(result: &EvalResult<usize, usize>) -> Vec<(String, InvalidScore)> {
+        result
+            .errors
+            .iter()
+            .map(|error| match error {
+                CaseError::Scorer { name, source } => (
+                    name.clone(),
+                    source.downcast_ref::<InvalidScore>().unwrap().clone(),
+                ),
+                other => panic!("unexpected error {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn duplicate_score_names_keep_the_first_value_in_scorer_order() {
+        let result = run_scorers(vec![
+            Emits {
+                name: "first",
+                delay_ms: 50,
+                scores: vec![Score::new("shared", 0.25), Score::new("shared", 0.5)],
+            },
+            // Finishes first, but was defined later.
+            Emits {
+                name: "second",
+                delay_ms: 0,
+                scores: vec![Score::new("shared", 0.75), Score::new("own", 1.0)],
+            },
+        ])
+        .await;
+        let kept: Vec<_> = result
+            .scores
+            .iter()
+            .map(|score| (score.name(), score.score()))
+            .collect();
+        assert_eq!(kept, [("shared", Some(0.25)), ("own", Some(1.0))]);
+        let duplicate = InvalidScore::Duplicate {
+            name: "shared".into(),
+        };
+        assert_eq!(
+            rejected(&result),
+            [
+                ("first".to_owned(), duplicate.clone()),
+                ("second".to_owned(), duplicate),
+            ]
+        );
+        // Statistics see exactly the values the result reports.
+        let stats = crate::eval::EvalSummary::compute_stats(&[result]);
+        assert_eq!(stats[0].name, "shared");
+        assert_eq!((stats[0].mean, stats[0].count), (0.25, 1));
+    }
+
+    #[tokio::test]
+    async fn invalid_score_values_fail_their_scorer_and_keep_valid_scores() {
+        let result = run_scorers(vec![Emits {
+            name: "mixed",
+            delay_ms: 0,
+            scores: vec![
+                Score::new("too_high", 2.0),
+                Score::new("negative", -0.1),
+                Score::new("not_a_number", f64::NAN),
+                Score::new("infinite", f64::INFINITY),
+                Score::new(" ", 0.5),
+                Score::new("valid", 1.0),
+                Score::skipped("skipped"),
+            ],
+        }])
+        .await;
+        let kept: Vec<_> = result.scores.iter().map(Score::name).collect();
+        assert_eq!(kept, ["valid", "skipped"]);
+        let reasons: Vec<_> = rejected(&result)
+            .into_iter()
+            .map(|(scorer, reason)| {
+                assert_eq!(scorer, "mixed");
+                match reason {
+                    InvalidScore::OutOfRange { name, .. } => name,
+                    InvalidScore::BlankName => "<blank>".to_owned(),
+                    other => panic!("unexpected {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "too_high",
+                "negative",
+                "not_a_number",
+                "infinite",
+                "<blank>"
+            ]
         );
     }
 }

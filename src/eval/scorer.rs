@@ -10,6 +10,11 @@ use super::types::{Score, ScorerArgs, Scores};
 ///
 /// Scorers compare the task output against expected values and produce numeric scores.
 /// Callback errors use `anyhow::Result` to preserve application error causes.
+///
+/// Evaluation runs check every returned score before using it. Values must be
+/// finite and between 0 and 1, names must not be blank, and a name may appear
+/// only once per case. Rejected scores are reported as this scorer's
+/// [`InvalidScore`](super::InvalidScore) failures; the case keeps its other scores.
 #[async_trait]
 pub trait Scorer<I, O>: Send + Sync {
     /// Name of this scorer (used in results)
