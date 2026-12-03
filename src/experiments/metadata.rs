@@ -186,6 +186,7 @@ pub struct GitMetadataSettings {
 
 /// How much git metadata to collect.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum GitMetadataCollect {
     /// Collect all available git metadata.
     #[default]
@@ -198,6 +199,7 @@ pub enum GitMetadataCollect {
 
 /// Individual git metadata fields that can be collected.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum GitMetadataField {
     /// Git commit SHA.
     Commit,

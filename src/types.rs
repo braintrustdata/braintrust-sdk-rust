@@ -13,6 +13,7 @@ pub const LOGS_API_VERSION: u8 = 2;
 /// The type of span object, serialized as its integer representation for wire compatibility.
 #[derive(Debug, Clone, Copy, Serialize_repr, Deserialize_repr, PartialEq, Eq)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum SpanObjectType {
     Experiment = 1,
     ProjectLogs = 2,
@@ -67,6 +68,7 @@ impl TryFrom<u8> for SpanObjectType {
 /// The type of span.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SpanType {
     #[default]
     Llm,
@@ -437,6 +439,7 @@ pub(crate) struct SpanPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ParentSpanInfo {
     Experiment {
         object_id: String,

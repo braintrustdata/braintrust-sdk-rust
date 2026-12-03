@@ -146,21 +146,22 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
         .unwrap();
 
     let accessed = Arc::new(AtomicBool::new(false));
-    for (concurrency, names, expected) in [
-        (0, vec!["one"], EvalConfigError::ZeroConcurrency),
-        (
-            1,
-            vec![" \t"],
-            EvalConfigError::EmptyScorerName { index: 0 },
-        ),
+    // Variants with fields are non-exhaustive, so they are matched, not built.
+    type Expected = fn(&EvalConfigError) -> bool;
+    let cases: [(usize, Vec<&str>, Expected); 3] = [
+        (0, vec!["one"], |error| {
+            matches!(error, EvalConfigError::ZeroConcurrency)
+        }),
+        (1, vec![" \t"], |error| {
+            matches!(error, EvalConfigError::EmptyScorerName { index: 0, .. })
+        }),
         (
             1,
             vec!["same", "same"],
-            EvalConfigError::DuplicateScorerName {
-                name: "same".into(),
-            },
+            |error| matches!(error, EvalConfigError::DuplicateScorerName { name, .. } if name == "same"),
         ),
-    ] {
+    ];
+    for (concurrency, names, expected) in cases {
         let scorers: Vec<Box<dyn Scorer<usize, usize>>> = names
             .into_iter()
             .map(|name| {
@@ -173,7 +174,7 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
             scorers,
         );
         if concurrency != 0 {
-            assert!(matches!(definition, Err(actual) if actual == expected));
+            assert!(matches!(definition, Err(actual) if expected(&actual)));
             continue;
         }
         let opts = EvalOpts::builder()
@@ -189,14 +190,14 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
             .max_concurrency(concurrency)
             .quiet(true)
             .build();
-        assert_eq!(opts.validate(), Err(expected.clone()));
+        assert!(matches!(opts.validate(), Err(actual) if expected(&actual)));
         let completion = client.eval(opts);
         assert!(
             completion.is_err(),
             "configuration must fail before admission"
         );
         assert!(
-            matches!(completion.await, Err(error) if matches!(&error.failures()[0], braintrust_sdk_rust::eval::EvalRunFailure::Config(actual) if actual == &expected) && error.partial().is_none())
+            matches!(completion.await, Err(error) if matches!(&error.failures()[0], braintrust_sdk_rust::eval::EvalRunFailure::Config(actual) if expected(actual)) && error.partial().is_none())
         );
     }
     assert!(!accessed.load(Ordering::SeqCst));
@@ -226,7 +227,7 @@ fn duplicate_names_are_rejected_across_custom_tuple_and_builtin_scorers() {
             vec![Box::new(ExactMatch::new()), callback],
         );
         assert!(
-            matches!(definition, Err(EvalConfigError::DuplicateScorerName { name }) if name == "exact_match")
+            matches!(definition, Err(EvalConfigError::DuplicateScorerName { name, .. }) if name == "exact_match")
         );
     }
 }

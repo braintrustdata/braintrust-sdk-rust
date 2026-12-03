@@ -42,6 +42,7 @@ impl FieldId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProjectLogsIdentifier {
     ObjectId(String),
     ProjectName(String),
@@ -60,6 +61,7 @@ struct ProjectLogsMetadataArgs {
 ///
 /// This supports both V3 and V4 encoding formats for compatibility.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SpanComponents {
     /// The type of object this span belongs to
     pub object_type: SpanObjectType,
