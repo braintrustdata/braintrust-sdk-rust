@@ -25,7 +25,7 @@ async fn test_scorers() {
         .expected(&expected)
         .build();
     let scores = scorer.score(args).await.unwrap();
-    assert_eq!(scores[0].score(), 1.0);
+    assert_eq!(scores[0].score(), Some(1.0));
 
     // Levenshtein
     let scorer = LevenshteinScorer::new();
@@ -38,7 +38,7 @@ async fn test_scorers() {
         .expected(&expected)
         .build();
     let scores = scorer.score(args).await.unwrap();
-    assert!(scores[0].score() > 0.7); // ~0.8 similarity
+    assert!(scores[0].score().unwrap() > 0.7); // ~0.8 similarity
 
     // NumericDiff
     let scorer = NumericDiffScorer::new();
@@ -50,5 +50,6 @@ async fn test_scorers() {
         .expected(&8.0)
         .build();
     let scores = scorer.score(args).await.unwrap();
-    assert_eq!(scores[0].score(), 2.0); // absolute difference
+    // |10 - 8| / (10 + 8) away from a perfect match.
+    assert!((scores[0].score().unwrap() - 8.0 / 9.0).abs() < 1e-9);
 }

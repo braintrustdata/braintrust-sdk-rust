@@ -50,7 +50,7 @@ async fn functions_and_plain_named_tuples_borrow_values_across_await() {
         )
         .await
         .unwrap();
-    assert_eq!(scores[0].score(), 3.0);
+    assert_eq!(scores[0].score(), Some(3.0));
 }
 
 #[tokio::test]

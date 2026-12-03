@@ -46,47 +46,69 @@ where
     }
 }
 
-/// A single score result
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One named score produced by a scorer for a case.
+///
+/// A score is either a number or explicitly skipped. Evaluation runs accept
+/// numbers that are finite and between 0 and 1, and report any other value as
+/// a failure of the scorer that produced it. Skipped scores mean the scorer
+/// chose not to judge this case. They stay in the case result, serialize their
+/// value as `null`, and are left out of summary statistics and recorded scores.
+///
+/// ```
+/// use braintrust_sdk_rust::eval::Score;
+/// let scored = Score::new("accuracy", 0.75);
+/// assert_eq!(scored.score(), Some(0.75));
+/// let skipped = Score::skipped("relevance");
+/// assert!(skipped.is_skipped());
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Score {
     /// Name of the score metric
     pub(crate) name: String,
-    /// Numeric score value
-    pub(crate) score: f64,
+    /// Numeric score value, or `None` for a skipped score.
+    pub(crate) score: Option<f64>,
     /// Additional metadata about the score
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<Map<String, Value>>,
 }
 
 impl Score {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    pub fn score(&self) -> f64 {
-        self.score
-    }
-    pub fn metadata(&self) -> Option<&Map<String, Value>> {
-        self.metadata.as_ref()
-    }
-
+    /// A numeric score.
     pub fn new(name: impl Into<String>, score: f64) -> Self {
         Self {
             name: name.into(),
-            score,
+            score: Some(score),
             metadata: None,
         }
     }
 
-    pub fn with_metadata(
-        name: impl Into<String>,
-        score: f64,
-        metadata: Map<String, Value>,
-    ) -> Self {
+    /// A score the scorer chose not to produce for this case.
+    pub fn skipped(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            score,
-            metadata: Some(metadata),
+            score: None,
+            metadata: None,
         }
+    }
+
+    /// Attach metadata explaining this score.
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// The numeric value, or `None` if the score was skipped.
+    pub fn score(&self) -> Option<f64> {
+        self.score
+    }
+    pub fn is_skipped(&self) -> bool {
+        self.score.is_none()
+    }
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
     }
 }
 
@@ -174,29 +196,28 @@ pub struct EvalSummary<I, O> {
 impl<I, O> EvalSummary<I, O> {
     /// Compute statistics from scores that were actually produced, including
     /// successful scorers in cases where another scorer failed.
+    ///
+    /// Statistics are listed in the order their score names first appear in
+    /// `results`. Skipped scores are not counted, so a name whose scores were
+    /// all skipped has no statistics.
     pub fn compute_stats(results: &[EvalResult<I, O>]) -> Vec<ScoreStats> {
-        use std::collections::HashMap;
-
-        let mut score_map: HashMap<String, Vec<f64>> = HashMap::new();
-
-        for result in results {
-            for score in &result.scores {
-                score_map
-                    .entry(score.name.clone())
-                    .or_default()
-                    .push(score.score);
-            }
+        let mut order: Vec<(String, Vec<f64>)> = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for score in results.iter().flat_map(|result| &result.scores) {
+            let Some(value) = score.score else { continue };
+            let slot = *index.entry(score.name.clone()).or_insert_with(|| {
+                order.push((score.name.clone(), Vec::new()));
+                order.len() - 1
+            });
+            order[slot].1.push(value);
         }
-
-        score_map
+        order
             .into_iter()
             .map(|(name, scores)| {
                 let count = scores.len();
-                let sum: f64 = scores.iter().sum();
-                let mean = if count > 0 { sum / count as f64 } else { 0.0 };
+                let mean = scores.iter().sum::<f64>() / count as f64;
                 let min = scores.iter().copied().fold(f64::INFINITY, f64::min);
                 let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
                 ScoreStats {
                     name,
                     mean,
