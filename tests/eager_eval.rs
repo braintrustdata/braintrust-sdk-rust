@@ -1,11 +1,13 @@
-#[allow(dead_code)]
+#[path = "support/eval_server.rs"]
+mod eval_server;
 mod support;
-use braintrust_sdk_rust::eval::*;
+use braintrust_sdk_rust::{eval::*, BraintrustClient, SpanLog};
 use std::{
     future::IntoFuture,
     sync::{Arc, Mutex},
     time::Duration,
 };
+use support::MockServer;
 
 fn options<I: Send + Sync + 'static, O: Send + Sync + 'static>(
     definition: EvalDefinition<I, O>,
@@ -18,6 +20,19 @@ fn options<I: Send + Sync + 'static, O: Send + Sync + 'static>(
         .source(cases.into())
         .quiet(true)
         .build()
+}
+
+async fn client(server: &MockServer) -> BraintrustClient {
+    eval_server::mount(server, true).await;
+    BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .api_key("token")
+        .default_project("project")
+        .blocking_login(true)
+        .build()
+        .await
+        .unwrap()
 }
 
 #[test]
@@ -86,6 +101,53 @@ fn invalid_options_return_an_immediate_config_error() {
         [EvalRunFailure::Config(EvalConfigError::ZeroConcurrency)]
     ));
     assert!(error.partial().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn synchronous_callbacks_can_wait_for_recording_without_blocking_delivery() {
+    let server = MockServer::start().await;
+    let client = client(&server).await;
+    let worker = std::thread::current().id();
+    let all_started = Arc::new(std::sync::Barrier::new(4));
+    let timer = tokio::runtime::Handle::current();
+    let callback = SyncFnTask::new(move |input: &usize, hooks: &TaskHooks<'_, usize, usize>| {
+        assert_ne!(std::thread::current().id(), worker);
+        all_started.wait();
+        let completion = hooks
+            .span()
+            .unwrap()
+            .log(
+                SpanLog::builder()
+                    .metadata(
+                        serde_json::json!({"sync_write": true})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .build(),
+            )
+            .into_future();
+        // A test-runtime timer releases blocked callbacks on the broken path,
+        // so the regression reports a failure instead of hanging the process.
+        let wait = {
+            let _entered = timer.enter();
+            tokio::time::timeout(Duration::from_secs(2), completion)
+        };
+        futures::executor::block_on(wait)??;
+        Ok(*input)
+    });
+    let token = client.eval(options(
+        EvalDefinition::new(Box::new(callback), vec![]).unwrap(),
+        (0..4).map(|_| Case::builder().input(9).build()).collect(),
+    ));
+    let summary = token.await.unwrap();
+    assert_eq!(summary.total_cases(), 4);
+    assert_eq!(summary.failed_cases(), 0, "{:?}", summary.results());
+    assert!(summary
+        .results()
+        .iter()
+        .all(|result| result.output() == Some(&9)));
+    client.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
 #[test]
