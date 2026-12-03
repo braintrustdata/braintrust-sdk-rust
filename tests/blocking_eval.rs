@@ -132,7 +132,7 @@ async fn synchronous_panics_become_case_errors_and_later_cases_continue() {
     let summary = run(opts).await.unwrap();
     assert_eq!(summary.failed_cases(), 1);
     assert_eq!(summary.successful_cases(), 1);
-    let [CaseError::Task { source }] = summary.results()[0].errors() else {
+    let [CaseError::Task { source, .. }] = summary.results()[0].errors() else {
         panic!("expected task error")
     };
     assert!(source.to_string().contains("synchronous application panic"));
