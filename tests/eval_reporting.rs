@@ -95,6 +95,7 @@ fn reporting_errors_disable_output_without_stopping_cases_or_losing_results() {
             stage: actual,
             case_index,
             source: ReportError::Io(source),
+            ..
         }] = error.failures()
         else {
             panic!("unexpected failures")

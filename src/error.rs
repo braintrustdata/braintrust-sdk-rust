@@ -12,6 +12,7 @@ pub enum BraintrustError {
     #[error("network error: {0}")]
     Network(String),
     #[error("API error ({status}): {message}")]
+    #[non_exhaustive]
     Api { status: u16, message: String },
     #[error("internal channel closed")]
     ChannelClosed,
