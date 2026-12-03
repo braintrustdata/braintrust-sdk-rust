@@ -43,6 +43,8 @@ use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::internal::write_outcome::WriteOutcome;
+use crate::internal::writes::{Write, Writes};
 use crate::log_queue::Credential;
 use crate::span::SpanSubmitter;
 use crate::types::{ParentSpanInfo, SpanPayload};
@@ -512,8 +514,9 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
             description: self.description,
             metadata: self.metadata,
             lazy_metadata: Arc::new(OnceCell::new()),
-            pending_rows: Default::default(),
-            active_flush: Default::default(),
+            writes: Default::default(),
+            deliveries: Default::default(),
+            registered: Default::default(),
         })
     }
 }
@@ -522,15 +525,28 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
 // Dataset
 // ============================================================================
 
-// Only delivered queue outcomes are shared. Each registration keeps its
-// own error, including any original reqwest transport cause.
-type DatasetFlush = futures::future::Shared<
-    futures::future::BoxFuture<'static, Option<std::result::Result<(), crate::FlushError>>>,
->;
-
 /// A dataset for storing test/evaluation data.
 ///
 /// Datasets are lazily registered with the API on first use.
+///
+/// # Writes
+///
+/// [`insert`](Self::insert), [`update`](Self::update) and
+/// [`delete`](Self::delete) reserve delivery capacity when they are called, so
+/// a full delivery queue rejects the write immediately instead of buffering it.
+/// Accepted rows are sent in call order as soon as the dataset is registered,
+/// without waiting for a flush, and dropping the dataset does not discard them.
+/// If registration fails, accepted rows wait for a later call such as `flush`
+/// to register the dataset rather than being lost.
+///
+/// [`flush`](Self::flush) waits for every write made through this dataset (or
+/// its clones) before the call and reports any that failed. A successful flush
+/// means Braintrust accepted those rows; reads may take a moment longer to
+/// include them. [`summarize`](Self::summarize) and
+/// [`DatasetCaseSource`](crate::eval::DatasetCaseSource)'s live reads flush first,
+/// so they reflect earlier writes. To read a fixed snapshot, pass a version to
+/// `DatasetCaseSource`: a pinned version selects existing data and does not
+/// include later writes.
 #[allow(private_bounds)]
 pub struct Dataset<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer> {
     submitter: Arc<S>,
@@ -542,8 +558,12 @@ pub struct Dataset<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + Datase
     description: Option<String>,
     metadata: Option<Map<String, Value>>,
     lazy_metadata: Arc<OnceCell<DatasetMetadata>>,
-    pending_rows: Arc<std::sync::Mutex<PendingDatasetRows>>,
-    active_flush: Arc<std::sync::Mutex<Option<DatasetFlush>>>,
+    /// Writes in call order, so rows are submitted in order and a flush covers
+    /// every write started before it.
+    writes: Arc<Writes>,
+    deliveries: Arc<std::sync::Mutex<Deliveries>>,
+    /// Notified when registration succeeds.
+    registered: Arc<tokio::sync::Notify>,
 }
 
 impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer> Clone
@@ -560,8 +580,9 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer> C
             description: self.description.clone(),
             metadata: self.metadata.clone(),
             lazy_metadata: self.lazy_metadata.clone(),
-            pending_rows: self.pending_rows.clone(),
-            active_flush: self.active_flush.clone(),
+            writes: self.writes.clone(),
+            deliveries: self.deliveries.clone(),
+            registered: self.registered.clone(),
         }
     }
 }
@@ -578,20 +599,74 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer> f
     }
 }
 
-#[derive(Default)]
-struct PendingDatasetRows {
-    next: u64,
-    rows: Vec<(u64, PendingDatasetRow)>,
-}
+/// Failures kept for the next flush before older ones are only counted.
+const MAX_RETAINED_FAILURES: usize = 1024;
 
-impl PendingDatasetRows {
-    fn push(&mut self, row: PendingDatasetRow) {
-        self.rows.push((self.next, row));
-        self.next += 1;
+/// Delivery outcomes of this dataset's writes that no flush has reported yet.
+/// Successful deliveries are dropped once seen, so only writes in flight
+/// (bounded by delivery capacity) and unreported failures are kept.
+#[derive(Default)]
+struct Deliveries {
+    entries: VecDeque<(u64, Delivery)>,
+    /// Failures beyond the retention limit, reported by the next flush.
+    uncounted: u64,
+}
+enum Delivery {
+    Pending(crate::Completion<crate::DeliveryReceipt, crate::WriteError>),
+    Failed(crate::WriteError),
+}
+impl Deliveries {
+    fn push(
+        &mut self,
+        index: u64,
+        delivery: crate::Completion<crate::DeliveryReceipt, crate::WriteError>,
+    ) {
+        self.prune();
+        self.entries.push_back((index, Delivery::Pending(delivery)));
+    }
+    /// Drop delivered writes and keep failures, without waiting.
+    fn prune(&mut self) {
+        let mut failures = 0;
+        let mut uncounted = 0;
+        self.entries.retain_mut(|(_, delivery)| {
+            if let Delivery::Pending(completion) = delivery {
+                match completion.now_or_never() {
+                    None => return true,
+                    Some(Ok(_)) => return false,
+                    Some(Err(error)) => *delivery = Delivery::Failed(error),
+                }
+            }
+            failures += 1;
+            if failures > MAX_RETAINED_FAILURES {
+                uncounted += 1;
+                return false;
+            }
+            true
+        });
+        self.uncounted += uncounted;
+    }
+    /// Take the outcomes of writes started before `cutoff`.
+    fn take_before(
+        &mut self,
+        cutoff: u64,
+    ) -> (
+        Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>>,
+        u64,
+    ) {
+        let count = self.entries.partition_point(|(index, _)| *index < cutoff);
+        let taken = self
+            .entries
+            .drain(..count)
+            .map(|(_, delivery)| match delivery {
+                Delivery::Pending(completion) => completion,
+                Delivery::Failed(error) => crate::Completion::finished(Err(error)),
+            })
+            .collect();
+        (taken, std::mem::take(&mut self.uncounted))
     }
 }
 
-/// A pending dataset row waiting to be submitted.
+/// A dataset row change waiting for registration before it is submitted.
 struct PendingDatasetRow {
     id: String,
     input: Option<Value>,
@@ -606,8 +681,17 @@ struct PendingDatasetRow {
 impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 'static>
     Dataset<S>
 {
-    /// Ensure the dataset is registered, returning cached metadata.
+    /// Ensure the dataset is registered, returning cached metadata. Success wakes
+    /// writes waiting after an earlier failed attempt.
     async fn ensure_registered(&self) -> Result<&DatasetMetadata> {
+        let registered = self.register().await;
+        if registered.is_ok() {
+            self.registered.notify_waiters();
+        }
+        registered
+    }
+
+    async fn register(&self) -> Result<&DatasetMetadata> {
         self.lazy_metadata
             .get_or_try_init(|| async {
                 let mut request = DatasetRegisterRequest::new(
@@ -650,23 +734,26 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
 
     /// Insert a new record into the dataset.
     ///
-    /// Returns the auto-generated record ID.
+    /// Returns the auto-generated record ID once delivery capacity is reserved.
+    /// A full delivery queue rejects the insert immediately; [`Self::flush`]
+    /// reports whether an accepted row was delivered.
     pub fn insert(
         &self,
         record: DatasetInsert,
     ) -> crate::Completion<String, crate::BraintrustError> {
-        // Queued now, so a flush started after this call includes the row.
         let id = Uuid::new_v4().to_string();
-        self.pending_rows.lock().unwrap().push(PendingDatasetRow {
-            id: id.clone(),
-            input: Some(record.input),
-            expected: record.expected,
-            metadata: record.metadata,
-            tags: record.tags,
-            is_merge: false,
-            is_delete: false,
-        });
-        crate::Completion::finished(Ok(id))
+        self.submit_row(
+            PendingDatasetRow {
+                id: id.clone(),
+                input: Some(record.input),
+                expected: record.expected,
+                metadata: record.metadata,
+                tags: record.tags,
+                is_merge: false,
+                is_delete: false,
+            },
+            id,
+        )
     }
 
     /// Update an existing record by ID (merge semantics).
@@ -678,30 +765,167 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
         record: impl Into<DatasetFields>,
     ) -> crate::Completion<(), crate::BraintrustError> {
         let record = record.into();
-        self.pending_rows.lock().unwrap().push(PendingDatasetRow {
-            id: id.to_owned(),
-            input: record.input,
-            expected: record.expected,
-            metadata: record.metadata,
-            tags: record.tags,
-            is_merge: true,
-            is_delete: false,
-        });
-        crate::Completion::finished(Ok(()))
+        self.submit_row(
+            PendingDatasetRow {
+                id: id.to_owned(),
+                input: record.input,
+                expected: record.expected,
+                metadata: record.metadata,
+                tags: record.tags,
+                is_merge: true,
+                is_delete: false,
+            },
+            (),
+        )
     }
 
     /// Delete a record by ID.
     pub fn delete(&self, id: &str) -> crate::Completion<(), crate::BraintrustError> {
-        self.pending_rows.lock().unwrap().push(PendingDatasetRow {
-            id: id.to_owned(),
-            input: None,
-            expected: None,
-            metadata: None,
-            tags: None,
-            is_merge: false,
-            is_delete: true,
-        });
-        crate::Completion::finished(Ok(()))
+        self.submit_row(
+            PendingDatasetRow {
+                id: id.to_owned(),
+                input: None,
+                expected: None,
+                metadata: None,
+                tags: None,
+                is_merge: false,
+                is_delete: true,
+            },
+            (),
+        )
+    }
+
+    /// Reserve delivery capacity now, then submit the row in call order once the
+    /// dataset is registered. The completion resolves once capacity is reserved.
+    fn submit_row<T: Send + 'static>(
+        &self,
+        row: PendingDatasetRow,
+        value: T,
+    ) -> crate::Completion<T, crate::BraintrustError> {
+        let reservation = match self.submitter.reserve_pending() {
+            Ok(reservation) => reservation,
+            Err(error) => return crate::Completion::rejected(error),
+        };
+        let write = self.writes.start();
+        let outcome = WriteOutcome::default();
+        self.deliveries
+            .lock()
+            .unwrap()
+            .push(write.index(), outcome.observe());
+        let dataset = self.clone();
+        // Accepted work continues without an observer; flush reports its outcome.
+        drop(crate::operation::submit(async move {
+            let submitted = dataset
+                .submit_admitted(row, &write, reservation, outcome.clone())
+                .await;
+            if let Err(error) = &submitted {
+                // The row never reached the queue; report why at the next flush.
+                outcome.finish(Err(crate::WriteError::Delivery(Arc::new(
+                    crate::DeliveryError {
+                        source: anyhow::anyhow!(error.to_string()),
+                    },
+                ))));
+            }
+            drop(write);
+            submitted
+        }));
+        crate::Completion::finished(Ok(value))
+    }
+
+    /// Registration for a write. A failed attempt is not the row's failure: the
+    /// row waits until a later call such as [`Self::flush`] registers the
+    /// dataset, so a transient registration error loses no accepted writes.
+    async fn registered_for_write(&self) -> DatasetMetadata {
+        loop {
+            let retried = self.registered.notified();
+            tokio::pin!(retried);
+            retried.as_mut().enable();
+            if let Ok(metadata) = self.ensure_registered().await {
+                return metadata.clone();
+            }
+            retried.await;
+        }
+    }
+
+    async fn submit_admitted(
+        &self,
+        row: PendingDatasetRow,
+        write: &Write,
+        reservation: Option<crate::logger::pending_auth::Reservation>,
+        outcome: WriteOutcome,
+    ) -> Result<()> {
+        let prepare = async {
+            write.wait_for_earlier().await;
+            Ok(self.registered_for_write().await)
+        };
+        let metadata = match &reservation {
+            Some(reservation) => reservation.wait(prepare).await?,
+            None => prepare.await?,
+        };
+        let payload = self.row_payload(row);
+        let parent_info = ParentSpanInfo::Dataset {
+            object_id: metadata.dataset_id,
+        };
+        let credential = Credential::token_value(self.token.clone());
+        match reservation {
+            Some(reservation) => reservation.publish(|capacity| {
+                Ok(vec![self.submitter.submit_reserved(
+                    credential,
+                    payload,
+                    Some(parent_info),
+                    Some(outcome),
+                    capacity.ok_or_else(|| {
+                        crate::BraintrustError::Background("missing pending capacity".into())
+                    })?,
+                )])
+            }),
+            None => {
+                let write =
+                    self.submitter
+                        .submit(credential, payload, Some(parent_info), Some(outcome));
+                match write.submission() {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(error.clone().into()),
+                }
+            }
+        }
+    }
+
+    fn row_payload(&self, row: PendingDatasetRow) -> SpanPayload {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        SpanPayload {
+            row_id: row.id.clone(),
+            span_id: row.id,
+            is_merge: row.is_merge,
+            span_components: None,
+            org_id: self.org_id.clone(),
+            org_name: Some(self.org_name.clone()),
+            project_name: Some(self.project_name.clone()),
+            input: row.input,
+            output: None,
+            expected: row.expected,
+            error: None,
+            scores: None,
+            metadata: row.metadata,
+            metrics: None,
+            tags: row.tags,
+            context: Some(serde_json::json!({
+                "calendar_time": now,
+            })),
+            span_attributes: row.is_delete.then(|| crate::types::SpanAttributes {
+                name: None,
+                span_type: None,
+                purpose: None,
+                extra: std::collections::HashMap::from([(
+                    "_object_delete".to_string(),
+                    Value::Bool(true),
+                )]),
+            }),
+            extra: std::collections::HashMap::new(),
+        }
     }
 
     /// Fetch records with pagination.
@@ -761,112 +985,37 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
         })
     }
 
-    /// Flush this dataset's writes made before this call.
+    /// Wait for this dataset's writes made before this call and report any that
+    /// failed. Writes made after the call belong to a later flush.
     #[must_use = "await or call blocking_wait to observe delivery"]
     pub fn flush(&self) -> crate::Completion<(), crate::BraintrustError> {
-        let mut active = self.active_flush.lock().unwrap();
-        let cutoff = self.pending_rows.lock().unwrap().next;
-        let previous = active
-            .take()
-            .filter(|flush| flush.clone().now_or_never().is_none());
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        *active = Some(async move { receiver.await.ok() }.boxed().shared());
+        let cutoff = self.writes.cutoff();
+        // A client that tracks writes waiting for login captures them now.
+        let barrier = self
+            .submitter
+            .tracks_pending()
+            .then(|| self.submitter.flush());
         let dataset = self.clone();
         crate::operation::submit(async move {
-            let prior = match previous {
-                Some(flush) => flush.await,
-                None => None,
-            };
-            let flush = match dataset.flush_through(cutoff).await {
-                Ok(flush) => flush,
-                Err(error) => {
-                    if let Some(prior) = prior {
-                        let _ = sender.send(prior);
-                    }
-                    return Err(error);
-                }
-            };
-            let result = prior.unwrap_or(Ok(())).and(flush.await.map(|_| ()));
-            let _ = sender.send(result.clone());
-            result.map_err(Into::into)
-        })
-    }
-
-    async fn flush_through(
-        &self,
-        cutoff: u64,
-    ) -> Result<crate::Completion<crate::FlushReport, crate::FlushError>> {
-        let dataset = self;
-        let metadata = dataset.ensure_registered().await?;
-        let (flush, writes) = {
-            let mut pending = dataset.pending_rows.lock().unwrap();
-            let mut writes = Vec::new();
-            let count = pending.rows.partition_point(|(index, _)| *index < cutoff);
-            // Keep draining and submitting in the same critical section
-            // so concurrent flushes cannot reorder dataset rows.
-            for (_, row) in pending.rows.drain(..count) {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs_f64();
-
-                let payload = SpanPayload {
-                    row_id: row.id.clone(),
-                    span_id: row.id,
-                    is_merge: row.is_merge,
-                    span_components: None,
-                    org_id: dataset.org_id.clone(),
-                    org_name: Some(dataset.org_name.clone()),
-                    project_name: Some(dataset.project_name.clone()),
-                    input: row.input,
-                    output: None,
-                    expected: row.expected,
-                    error: None,
-                    scores: None,
-                    metadata: row.metadata,
-                    metrics: None,
-                    tags: row.tags,
-                    context: Some(serde_json::json!({
-                        "calendar_time": now,
-                    })),
-                    span_attributes: if row.is_delete {
-                        Some(crate::types::SpanAttributes {
-                            name: None,
-                            span_type: None,
-                            purpose: None,
-                            extra: {
-                                let mut map = std::collections::HashMap::new();
-                                map.insert("_object_delete".to_string(), Value::Bool(true));
-                                map
-                            },
-                        })
-                    } else {
-                        None
-                    },
-                    extra: std::collections::HashMap::new(),
-                };
-
-                let parent_info = ParentSpanInfo::Dataset {
-                    object_id: metadata.dataset_id.clone(),
-                };
-
-                writes.push(dataset.submitter.submit(
-                    Credential::token_value(dataset.token.clone()),
-                    payload,
-                    Some(parent_info),
-                    None,
-                ));
-            }
-
-            (dataset.submitter.flush(), writes)
-        };
-        Ok(crate::operation::submit(async move {
+            dataset.ensure_registered().await?;
+            dataset.writes.wait(cutoff).await;
+            let (writes, uncounted) = dataset.deliveries.lock().unwrap().take_before(cutoff);
+            let barrier = barrier.unwrap_or_else(|| dataset.submitter.flush());
             let (barrier, writes) =
-                futures::join!(flush, crate::logger::pending_auth::summarize(writes));
-            let report = barrier?;
-            writes?;
-            Ok(report)
-        }))
+                futures::join!(barrier, crate::logger::pending_auth::summarize(writes));
+            barrier?;
+            match writes {
+                Err(crate::FlushError::Delivery(mut failure)) => {
+                    failure.failed += uncounted;
+                    Err(crate::FlushError::Delivery(failure).into())
+                }
+                Err(error) => Err(error.into()),
+                Ok(_) if uncounted > 0 => Err(crate::BraintrustError::Background(format!(
+                    "{uncounted} earlier dataset writes failed"
+                ))),
+                Ok(_) => Ok(()),
+            }
+        })
     }
 }
 
@@ -1018,6 +1167,33 @@ impl DatasetRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deliveries_drop_successes_and_count_failures_beyond_the_retention_limit() {
+        let failure = || {
+            crate::WriteError::Delivery(Arc::new(crate::DeliveryError {
+                source: anyhow::anyhow!("rejected"),
+            }))
+        };
+        let mut deliveries = Deliveries::default();
+        let (sender, pending) = crate::Completion::pair();
+        deliveries.push(0, pending);
+        deliveries.push(
+            1,
+            crate::Completion::finished(Ok(crate::DeliveryReceipt::new())),
+        );
+        for index in 2..(MAX_RETAINED_FAILURES as u64 + 4) {
+            deliveries.push(index, crate::Completion::finished(Err(failure())));
+        }
+        deliveries.prune();
+        // The delivered write is gone; the in-flight one and retained failures stay.
+        assert_eq!(deliveries.entries.len(), MAX_RETAINED_FAILURES + 1);
+        assert_eq!(deliveries.uncounted, 2);
+        drop(sender);
+        let (taken, uncounted) = deliveries.take_before(3);
+        assert_eq!((taken.len(), uncounted), (2, 2));
+        assert_eq!(deliveries.take_before(u64::MAX).1, 0);
+    }
 
     #[test]
     fn test_dataset_insert_accepts_explicit_null_input() {

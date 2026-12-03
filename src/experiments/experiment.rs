@@ -19,6 +19,7 @@ use crate::experiments::metadata::{
 };
 
 use crate::experiments::summary::{ExperimentSummary, MetricSummary, ScoreSummary};
+use crate::internal::writes::{Write, Writes};
 use crate::log_queue::Credential;
 use crate::span::{SpanBuilder, SpanHandle, SpanLog, SpanSubmitter};
 use crate::types::{ParentSpanInfo, SpanAttributes, SpanPayload, SpanType};
@@ -58,54 +59,6 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) called_start_span: Arc<AtomicBool>,
     /// Writes started on this experiment, which its flush waits for.
     pub(crate) writes: Arc<Writes>,
-}
-
-/// Writes still being submitted, so a flush covers every write started before
-/// it, including ones waiting for registration.
-#[derive(Default)]
-pub(crate) struct Writes {
-    state: std::sync::Mutex<(u64, std::collections::BTreeSet<u64>)>,
-    finished: tokio::sync::Notify,
-}
-impl Writes {
-    fn start(self: &Arc<Self>) -> Write {
-        let mut state = self.state.lock().unwrap();
-        let id = state.0;
-        state.0 += 1;
-        state.1.insert(id);
-        Write(self.clone(), id)
-    }
-    /// Identifies the writes started so far.
-    fn cutoff(&self) -> u64 {
-        self.state.lock().unwrap().0
-    }
-    /// Wait until every write started before `cutoff` has been submitted.
-    async fn wait(&self, cutoff: u64) {
-        loop {
-            let finished = self.finished.notified();
-            tokio::pin!(finished);
-            finished.as_mut().enable();
-            if self
-                .state
-                .lock()
-                .unwrap()
-                .1
-                .first()
-                .is_none_or(|id| *id >= cutoff)
-            {
-                return;
-            }
-            finished.await;
-        }
-    }
-}
-/// Held by a write until its row has been submitted, however it ends.
-struct Write(Arc<Writes>, u64);
-impl Drop for Write {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().1.remove(&self.1);
-        self.0.finished.notify_waiters();
-    }
 }
 
 /// The text of a panic payload, for recording on the span the panic ended.
@@ -227,7 +180,7 @@ impl<
         reservation: Option<&crate::logger::pending_auth::Reservation>,
     ) -> Result<ExperimentMetadata, crate::BraintrustError> {
         let prepare = async {
-            write.0.wait(write.1).await;
+            write.wait_for_earlier().await;
             self.ensure_registered().await
         };
         match reservation {
