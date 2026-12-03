@@ -1,11 +1,11 @@
 //! Braintrust serialization and write completions, outside the run engine.
 use super::{
-    executor::{CaseRecording, EvalRecorder},
+    executor::{CaseRecording, EvalRecorder, ScorerOutcome},
     Case, EvalRecording, EvalResult,
 };
 use crate::{
     BraintrustClient, BraintrustError, Completion, DeliveryReceipt, Result, SpanHandle, SpanLog,
-    WriteError,
+    SpanType, WriteError,
 };
 use async_trait::async_trait;
 use serde::Serialize;
@@ -68,8 +68,40 @@ impl BraintrustRecorder {
 
 struct BraintrustCase {
     span: SpanHandle,
+    /// Builds task and scorer spans beneath the case span.
+    operations: Option<crate::SpanBuilder>,
+    input: Option<Value>,
     initial_write: Write,
     failures: Vec<BraintrustError>,
+    /// Operation span writes and failures, observed when the case finishes.
+    pending: std::sync::Mutex<(Vec<Write>, Vec<BraintrustError>)>,
+    /// The task output serialized for the task span, reused for the case span.
+    output: std::sync::OnceLock<Option<Value>>,
+}
+impl BraintrustCase {
+    fn start_operation(&self, name: &str, span_type: SpanType) -> Option<SpanHandle> {
+        let builder = self.operations.clone()?.name(name).span_type(span_type);
+        Some(match span_type {
+            SpanType::Score => builder.purpose("scorer").build(),
+            _ => builder.build(),
+        })
+    }
+    fn finish_operation(&self, span: &SpanHandle, log: SpanLog, end_time: Option<f64>) {
+        let logged = span.log(log);
+        let ended = match end_time {
+            Some(end_time) => span.end_with_time(end_time),
+            None => span.end(),
+        };
+        let mut pending = self.pending.lock().unwrap();
+        pending.0.push(logged);
+        pending.0.push(ended);
+    }
+    fn serialize_late<T: Serialize>(&self, value: &T, field: &str) -> Option<Value> {
+        let mut failures = Vec::new();
+        let value = serialize(value, field, &mut failures);
+        self.pending.lock().unwrap().1.extend(failures);
+        value
+    }
 }
 fn serialize<T: Serialize>(
     value: &T,
@@ -110,7 +142,7 @@ impl<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>
             .and_then(|expected| serialize(expected, "expected", &mut failures));
         let mut log = SpanLog::builder()
             .name(format!("case-{}", index + 1))
-            .maybe_input(input)
+            .maybe_input(input.clone())
             .maybe_expected(expected);
         if let Some(metadata) = &case.metadata {
             log = log.metadata(metadata.clone());
@@ -119,10 +151,24 @@ impl<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>
             log = log.tags(tags.clone());
         }
         let initial_write = span.log(log.build());
+        let operations = match span
+            .export()
+            .and_then(|export| export.to_parent_span_info())
+        {
+            Ok(parent) => Some(ready.template.clone().parent_info(parent)),
+            Err(error) => {
+                failures.push(error);
+                None
+            }
+        };
         Ok(Box::new(BraintrustCase {
             span,
+            operations,
+            input,
             initial_write,
             failures,
+            pending: Default::default(),
+            output: Default::default(),
         }))
     }
     fn target(&self) -> Option<EvalRecording> {
@@ -142,15 +188,74 @@ impl<I: Serialize + Send + Sync, O: Serialize + Send + Sync> CaseRecording<I, O>
     fn span(&self) -> Option<&SpanHandle> {
         Some(&self.span)
     }
+    fn start_task(&self) -> Option<SpanHandle> {
+        let span = self.start_operation("task", SpanType::Task)?;
+        if let Some(input) = &self.input {
+            let write = span.log(SpanLog::builder().input(input.clone()).build());
+            self.pending.lock().unwrap().0.push(write);
+        }
+        Some(span)
+    }
+    fn finish_task(&self, span: &SpanHandle, outcome: std::result::Result<&O, &anyhow::Error>) {
+        let (output, error) = match outcome {
+            Ok(output) => (
+                self.output
+                    .get_or_init(|| self.serialize_late(output, "output"))
+                    .clone(),
+                None,
+            ),
+            Err(error) => (None, Some(Value::String(error.to_string()))),
+        };
+        let log = SpanLog::builder()
+            .maybe_output(output)
+            .maybe_error(error)
+            .build();
+        self.finish_operation(span, log, None);
+    }
+    fn start_scorer(&self, name: &str) -> Option<SpanHandle> {
+        self.start_operation(name, SpanType::Score)
+    }
+    fn finish_scorer(&self, span: &SpanHandle, outcome: ScorerOutcome<'_>) {
+        // Scores are aggregated from the case span only; the scorer span shows
+        // the values it contributed, with null for skipped scores.
+        let output: Map<String, Value> = outcome
+            .scores
+            .iter()
+            .map(|score| (score.name.clone(), score.score.into()))
+            .collect();
+        let metadata: Map<String, Value> = outcome
+            .scores
+            .iter()
+            .filter_map(|score| {
+                let metadata = score.metadata.clone()?;
+                Some((score.name.clone(), Value::Object(metadata)))
+            })
+            .collect();
+        let error = if outcome.errors.is_empty() {
+            None
+        } else {
+            self.serialize_late(&outcome.errors, "scorer errors")
+        };
+        let mut log = SpanLog::builder()
+            .output(Value::Object(output))
+            .maybe_error(error);
+        if !metadata.is_empty() {
+            log = log.metadata(metadata);
+        }
+        self.finish_operation(span, log.build(), Some(outcome.end_time));
+    }
     async fn finish(mut self: Box<Self>, result: &mut EvalResult<I, O>) -> Vec<BraintrustError> {
         match self.span.export() {
             Ok(export) => result.span_id = export.span_id,
             Err(error) => self.failures.push(error),
         }
-        let output = result
-            .output
-            .as_ref()
-            .and_then(|output| serialize(output, "output", &mut self.failures));
+        let output = match self.output.take() {
+            Some(output) => output,
+            None => result
+                .output
+                .as_ref()
+                .and_then(|output| serialize(output, "output", &mut self.failures)),
+        };
         let error = if result.errors.is_empty() {
             None
         } else {
@@ -177,7 +282,12 @@ impl<I: Serialize + Send + Sync, O: Serialize + Send + Sync> CaseRecording<I, O>
         let end = self.span.end();
         // Observe every completion, even if serialization or an earlier write
         // failed. The owned computation result is never discarded here.
-        for outcome in [self.initial_write.await, final_write.await, end.await] {
+        let (operations, failures) = std::mem::take(&mut *self.pending.lock().unwrap());
+        self.failures.extend(failures);
+        let writes = [self.initial_write, final_write, end]
+            .into_iter()
+            .chain(operations);
+        for outcome in futures::future::join_all(writes).await {
             if let Err(error) = outcome {
                 self.failures.push(error.into());
             }

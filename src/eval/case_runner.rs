@@ -1,19 +1,25 @@
 //! One case's computation, independent of recording and reporting.
+use super::executor::{CaseRecording, ScorerOutcome};
 use super::{
     Case, CaseError, EvalDefinition, EvalResult, InvalidScore, Score, ScorerArgs, TaskHooks,
 };
-use crate::SpanHandle;
 use futures::{stream::FuturesOrdered, StreamExt};
 use std::sync::Arc;
 
 pub(crate) struct CaseRunner;
 impl CaseRunner {
+    /// Compute one case. With a recording, the task and each scorer get their own
+    /// span beneath the case span, and tasks see the task span in their hooks.
     pub async fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
         case: Case<I, O>,
         definition: &EvalDefinition<I, O>,
-        span: Option<&SpanHandle>,
+        recording: Option<&dyn CaseRecording<I, O>>,
     ) -> EvalResult<I, O> {
         let case = Arc::new(case);
+        let task_span = recording.and_then(|recording| recording.start_task());
+        let span = task_span
+            .as_ref()
+            .or_else(|| recording.and_then(|recording| recording.span()));
         let hooks = TaskHooks::for_case(
             span,
             case.expected.as_ref(),
@@ -33,6 +39,9 @@ impl CaseRunner {
         } else {
             task.run(&case.input, &hooks).await
         };
+        if let (Some(recording), Some(span)) = (recording, &task_span) {
+            recording.finish_task(span, computed.as_ref());
+        }
         let mut errors = Vec::new();
         let output = match computed {
             Ok(output) => Some(Arc::new(output)),
@@ -55,15 +64,18 @@ impl CaseRunner {
                 let output = output.clone();
                 let metadata = metadata.clone();
                 let scorer = scorer.clone();
+                let span = recording.and_then(|recording| recording.start_scorer(name));
                 pending.push_back(async move {
                     let name = name.clone();
                     let result = if scorer.is_blocking() {
+                        let span = span.clone();
                         super::blocking::invoke(move || {
                             scorer.score_blocking(ScorerArgs {
                                 input: &case.input,
                                 output: &output,
                                 expected: case.expected.as_ref(),
                                 metadata: metadata.as_ref().as_ref(),
+                                span: span.as_ref(),
                             })
                         })
                         .await
@@ -74,16 +86,19 @@ impl CaseRunner {
                                 output: &output,
                                 expected: case.expected.as_ref(),
                                 metadata: metadata.as_ref().as_ref(),
+                                span: span.as_ref(),
                             })
                             .await
                     };
-                    (name, result)
+                    (name, result, span, crate::span::epoch_secs())
                 });
             }
             // Scorers finish in any order but are collected in definition order,
             // so the first scorer to produce a name keeps it deterministically.
             let mut names = std::collections::HashSet::new();
-            while let Some((name, result)) = pending.next().await {
+            while let Some((name, result, span, end_time)) = pending.next().await {
+                let accepted = scores.len();
+                let mut failed = Vec::new();
                 match result {
                     Ok(values) => {
                         for score in values {
@@ -92,15 +107,26 @@ impl CaseRunner {
                                     names.insert(score.name.clone());
                                     scores.push(score);
                                 }
-                                Err(invalid) => errors.push(CaseError::Scorer {
+                                Err(invalid) => failed.push(CaseError::Scorer {
                                     name: name.clone(),
                                     source: invalid.into(),
                                 }),
                             }
                         }
                     }
-                    Err(source) => errors.push(CaseError::Scorer { name, source }),
+                    Err(source) => failed.push(CaseError::Scorer { name, source }),
                 }
+                if let (Some(recording), Some(span)) = (recording, &span) {
+                    recording.finish_scorer(
+                        span,
+                        ScorerOutcome {
+                            scores: &scores[accepted..],
+                            errors: &failed,
+                            end_time,
+                        },
+                    );
+                }
+                errors.extend(failed);
             }
         }
         // All owned invocations have joined. Borrowed callback arguments cannot

@@ -70,10 +70,31 @@ pub(crate) trait EvalRecorder<I, O>: Send + Sync {
     async fn finish(&self) -> Vec<BraintrustError>;
 }
 
+/// One case's recording. Operation spans default to none, so local and test
+/// recordings only provide the case span.
 #[async_trait]
-pub(crate) trait CaseRecording<I, O>: Send {
+pub(crate) trait CaseRecording<I, O>: Send + Sync {
     fn span(&self) -> Option<&SpanHandle>;
+    /// Start the span for this case's task, beneath the case span.
+    fn start_task(&self) -> Option<SpanHandle> {
+        None
+    }
+    /// Log the task's outcome on its span and end it.
+    fn finish_task(&self, _span: &SpanHandle, _outcome: std::result::Result<&O, &anyhow::Error>) {}
+    /// Start the span for one scorer, beneath the case span.
+    fn start_scorer(&self, _name: &str) -> Option<SpanHandle> {
+        None
+    }
+    /// Log what one scorer contributed to the case and end its span at `end_time`.
+    fn finish_scorer(&self, _span: &SpanHandle, _outcome: ScorerOutcome<'_>) {}
     async fn finish(self: Box<Self>, result: &mut EvalResult<I, O>) -> Vec<BraintrustError>;
+}
+
+/// The scores a scorer contributed after validation, and its failures.
+pub(crate) struct ScorerOutcome<'a> {
+    pub scores: &'a [super::Score],
+    pub errors: &'a [super::CaseError],
+    pub end_time: f64,
 }
 
 struct CaseOutcome<I, O> {
@@ -232,8 +253,7 @@ impl EvalExecutor {
         } else {
             None
         };
-        let span = recording.as_ref().and_then(|recording| recording.span());
-        let mut result = CaseRunner::run(case, definition, span).await;
+        let mut result = CaseRunner::run(case, definition, recording.as_deref()).await;
         if let Some(recording) = recording {
             failures.extend(recording.finish(&mut result).await);
         }

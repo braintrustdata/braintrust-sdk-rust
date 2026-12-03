@@ -360,7 +360,7 @@ async fn source_failure_drains_active_cases_and_finishes_recording() {
     let rows = rows(&server.received_requests().await.unwrap());
     let ended: std::collections::HashSet<_> = rows
         .iter()
-        .filter(|row| row["metrics"]["end"].is_number())
+        .filter(|row| row["metrics"]["end"].is_number() && row["span_id"] == row["root_span_id"])
         .map(|row| row["span_id"].as_str().unwrap())
         .collect();
     assert_eq!(
@@ -613,7 +613,7 @@ async fn serialization_failures_keep_outputs_and_finalize_recording() {
         .filter(|row| row["metrics"]["end"].is_number())
         .map(|row| row["id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(ended.len(), 1, "case recording must finalize");
+    assert_eq!(ended.len(), 2, "the case and task spans must finalize");
 }
 
 #[tokio::test]
@@ -750,11 +750,18 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
             .unwrap();
         assert_eq!(root["root_span_id"], *id);
         roots.insert(id);
+        // Task hooks expose the task span, so nested traces attach beneath it.
+        let task = rows
+            .iter()
+            .find(|row| row["span_attributes"]["name"] == "task" && row["root_span_id"] == *id)
+            .unwrap();
+        assert_eq!(task["span_attributes"]["type"], "task");
+        assert_eq!(task["span_parents"][0], *id);
         let child = rows
             .iter()
             .find(|row| row["span_attributes"]["name"] == "nested" && row["root_span_id"] == *id)
             .unwrap();
-        assert_eq!(child["span_parents"][0], *id);
+        assert_eq!(child["span_parents"][0], task["span_id"]);
     }
     assert_eq!(roots.len(), 2);
 }
@@ -846,4 +853,94 @@ fn rows(requests: &[wiremock::Request]) -> Vec<serde_json::Value> {
                 .clone()
         })
         .collect()
+}
+
+/// Each span's rows merged in upload order, keyed by span ID.
+fn spans(requests: &[wiremock::Request]) -> std::collections::HashMap<String, serde_json::Value> {
+    let mut spans = std::collections::HashMap::<String, serde_json::Value>::new();
+    for row in rows(requests) {
+        let id = row["span_id"].as_str().unwrap().to_owned();
+        let merged = spans.entry(id).or_insert_with(|| serde_json::json!({}));
+        for (key, value) in row.as_object().unwrap() {
+            merged[key] = value.clone();
+        }
+    }
+    spans
+}
+
+#[tokio::test]
+async fn recorded_scorers_get_their_own_spans_beneath_the_case() {
+    use serde_json::json;
+    let (client, server) = recording_client().await;
+    let judge_client = client.clone();
+    let judge = scorer("judge", move |args: ScorerArgs<'_, usize, usize>| {
+        let judge_client = judge_client.clone();
+        let parent = args.span().map(|span| span.export());
+        Box::pin(async move {
+            let call = judge_client
+                .span_builder()
+                .await?
+                .parent_info(parent.unwrap()?.to_parent_span_info()?)
+                .name("judge-call")
+                .build();
+            call.end().await?;
+            let reason = json!({"reason": "close enough"});
+            Ok(vec![
+                Score::new("quality", 0.5).with_metadata(reason.as_object().unwrap().clone()),
+                Score::skipped("relevance"),
+            ])
+        })
+    });
+    let failing = scorer("failing", |_: ScorerArgs<'_, usize, usize>| {
+        Box::pin(async { anyhow::bail!("judge unavailable") })
+    });
+    let summary = client
+        .eval(
+            EvalOpts::builder()
+                .name("scorer-spans".into())
+                .source(vec![Case::builder().input(1).expected(2).build()].into())
+                .definition(
+                    EvalDefinition::new(
+                        Box::new(task(|input: &usize, _hooks| {
+                            let output = *input * 2;
+                            Box::pin(async move { Ok(output) })
+                        })),
+                        vec![Box::new(judge), Box::new(failing)],
+                    )
+                    .unwrap(),
+                )
+                .quiet(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+    let case_id = summary.results()[0].span_id().unwrap().to_owned();
+    let spans = spans(&server.received_requests().await.unwrap());
+    let named = |name: &str| {
+        spans
+            .values()
+            .find(|span| span["span_attributes"]["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} span in {spans:?}"))
+    };
+    let root = &spans[&case_id];
+    assert_eq!(root["scores"], json!({"quality": 0.5}));
+    let task = named("task");
+    assert_eq!(task["span_parents"][0], case_id.as_str());
+    assert_eq!(
+        (task["input"].clone(), task["output"].clone()),
+        (json!(1), json!(2))
+    );
+    let judge = named("judge");
+    assert_eq!(judge["span_parents"][0], case_id.as_str());
+    assert_eq!(judge["span_attributes"]["type"], "score");
+    assert_eq!(judge["span_attributes"]["purpose"], "scorer");
+    assert_eq!(judge["output"], json!({"quality": 0.5, "relevance": null}));
+    assert_eq!(judge["metadata"]["quality"]["reason"], "close enough");
+    // Only the case span carries scores, so Braintrust aggregates each once.
+    assert!(judge.get("scores").is_none(), "{judge:?}");
+    assert!(judge["metrics"]["end"].is_number());
+    let failing = named("failing");
+    assert_eq!(failing["output"], json!({}));
+    assert!(failing["error"].to_string().contains("judge unavailable"));
+    assert_eq!(named("judge-call")["span_parents"][0], judge["span_id"]);
 }
