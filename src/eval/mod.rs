@@ -7,12 +7,18 @@
 //! - Score outputs using built-in or custom scorers
 //! - Aggregate results and track experiments
 
+mod blocking;
+// The local run executor in the next change is the first caller.
+#[allow(dead_code)]
+mod case_runner;
+mod definition;
 mod error;
 mod scorer;
 mod task;
 mod types;
 
-pub use error::CaseError;
+pub use definition::EvalDefinition;
+pub use error::{CaseError, EvalConfigError, InvalidScore};
 
 // Re-export public API
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
