@@ -43,6 +43,8 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) project_name: String,
     pub(crate) experiment_name: Option<String>,
     pub(crate) description: Option<String>,
+    pub(crate) dataset_id: Option<String>,
+    pub(crate) dataset_version: Option<String>,
     pub(crate) base_experiment: Option<String>,
     pub(crate) metadata: Option<Map<String, Value>>,
     pub(crate) public: Option<bool>,
@@ -128,6 +130,8 @@ impl<S: SpanSubmitter> Clone for Experiment<S> {
             project_name: self.project_name.clone(),
             experiment_name: self.experiment_name.clone(),
             description: self.description.clone(),
+            dataset_id: self.dataset_id.clone(),
+            dataset_version: self.dataset_version.clone(),
             base_experiment: self.base_experiment.clone(),
             update: self.update,
             repo_info: self.repo_info.clone(),
@@ -689,6 +693,8 @@ impl<
                     ExperimentRegisterRequest::new(self.project_name.clone(), self.org_id.clone());
                 request.experiment_name = self.experiment_name.clone();
                 request.description = self.description.clone();
+                request.dataset_id = self.dataset_id.clone();
+                request.dataset_version = self.dataset_version.clone();
                 request.base_experiment = self.base_experiment.clone();
                 request.metadata = self.metadata.clone();
                 request.public = self.public;
