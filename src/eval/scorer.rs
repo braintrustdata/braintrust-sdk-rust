@@ -150,41 +150,33 @@ where
     }
 
     fn score_blocking(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+        // Without an expected value there is nothing to compare against.
         let score = match args.expected {
-            Some(expected) if expected == args.output => 1.0,
-            Some(_) => 0.0,
-            None => 0.0, // No expected value means we can't score
+            Some(expected) if expected == args.output => Score::new(self.name.clone(), 1.0),
+            Some(_) => Score::new(self.name.clone(), 0.0),
+            None => Score::skipped(self.name.clone()),
         };
-
-        Ok(vec![Score::new(self.name.clone(), score)])
+        Ok(vec![score])
     }
 }
 
-/// Built-in scorer: Levenshtein distance for string comparison
+/// Built-in scorer: Levenshtein similarity for string comparison.
+///
+/// Scores `1 - distance / max(len(output), len(expected))`, so identical
+/// strings score 1. Cases without an expected value are skipped.
 pub struct LevenshteinScorer {
     name: String,
-    /// If true, normalize score to 0-1 range (default: true)
-    normalize: bool,
 }
 
 impl LevenshteinScorer {
     pub fn new() -> Self {
         Self {
             name: "levenshtein".to_string(),
-            normalize: true,
         }
     }
 
     pub fn with_name(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            normalize: true,
-        }
-    }
-
-    pub fn normalized(mut self, normalize: bool) -> Self {
-        self.normalize = normalize;
-        self
+        Self { name: name.into() }
     }
 
     /// Calculate Levenshtein distance between two strings.
@@ -247,24 +239,16 @@ where
     }
 
     fn score_blocking(&self, args: ScorerArgs<'_, I, String>) -> Result<Scores> {
-        let expected = match args.expected {
-            Some(e) => e,
-            None => return Ok(vec![Score::new(self.name.clone(), 0.0)]),
+        let Some(expected) = args.expected else {
+            return Ok(vec![Score::skipped(self.name.clone())]);
         };
-
         let distance = Self::levenshtein_distance(args.output, expected);
-
-        let score = if self.normalize {
-            let max_len = std::cmp::max(args.output.chars().count(), expected.chars().count());
-            if max_len == 0 {
-                1.0
-            } else {
-                1.0 - (distance as f64 / max_len as f64)
-            }
+        let max_len = std::cmp::max(args.output.chars().count(), expected.chars().count());
+        let score = if max_len == 0 {
+            1.0
         } else {
-            distance as f64
+            1.0 - (distance as f64 / max_len as f64)
         };
-
         Ok(vec![Score::new(self.name.clone(), score)])
     }
 }
@@ -273,30 +257,23 @@ where
 // due to lifetime complexity with async_trait
 
 /// Built-in scorer: Numeric difference for numeric outputs
+///
+/// Scores `1 - |output - expected| / (|output| + |expected|)`, so equal values
+/// score 1 and values of opposite sign score 0. Cases without an expected value
+/// are skipped.
 pub struct NumericDiffScorer {
     name: String,
-    /// If true, return absolute difference; if false, return relative error
-    absolute: bool,
 }
 
 impl NumericDiffScorer {
     pub fn new() -> Self {
         Self {
             name: "numeric_diff".to_string(),
-            absolute: true,
         }
     }
 
     pub fn with_name(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            absolute: true,
-        }
-    }
-
-    pub fn absolute(mut self, absolute: bool) -> Self {
-        self.absolute = absolute;
-        self
+        Self { name: name.into() }
     }
 }
 
@@ -324,19 +301,18 @@ where
     }
 
     fn score_blocking(&self, args: ScorerArgs<'_, I, f64>) -> Result<Scores> {
-        let expected = match args.expected {
-            Some(e) => e,
-            None => return Ok(vec![Score::new(self.name.clone(), 0.0)]),
+        let Some(expected) = args.expected else {
+            return Ok(vec![Score::skipped(self.name.clone())]);
         };
-
-        let score = if self.absolute {
-            (args.output - expected).abs()
-        } else if *expected != 0.0 {
-            ((args.output - expected) / expected).abs()
+        // Divide by the larger magnitude first, so values near f64::MAX
+        // cannot overflow the sum or the difference.
+        let largest = args.output.abs().max(expected.abs());
+        let score = if largest == 0.0 {
+            1.0
         } else {
-            args.output.abs()
+            let (output, expected) = (args.output / largest, expected / largest);
+            1.0 - (output - expected).abs() / (output.abs() + expected.abs())
         };
-
         Ok(vec![Score::new(self.name.clone(), score)])
     }
 }
@@ -359,7 +335,7 @@ mod tests {
 
         let scores = scorer.score(args).await.unwrap();
         assert_eq!(scores.len(), 1);
-        assert_eq!(scores[0].score, 1.0);
+        assert_eq!(scores[0].score(), Some(1.0));
 
         let expected = "hello".to_string();
         let args = ScorerArgs {
@@ -370,7 +346,7 @@ mod tests {
         };
 
         let scores = scorer.score(args).await.unwrap();
-        assert_eq!(scores[0].score, 0.0);
+        assert_eq!(scores[0].score(), Some(0.0));
     }
 
     #[tokio::test]
@@ -388,7 +364,7 @@ mod tests {
         let scores = scorer.score(args).await.unwrap();
         assert_eq!(scores.len(), 1);
         // Distance of 1 in a 5-char string = 0.8 similarity
-        assert!((scores[0].score - 0.8).abs() < 0.01);
+        assert!((scores[0].score().unwrap() - 0.8).abs() < 0.01);
     }
 
     #[tokio::test]
@@ -404,6 +380,46 @@ mod tests {
 
         let scores = scorer.score(args).await.unwrap();
         assert_eq!(scores.len(), 1);
-        assert_eq!(scores[0].score, 2.0);
+        // |10 - 8| / (10 + 8) = 1/9 away from a perfect match.
+        assert!((scores[0].score().unwrap() - 8.0 / 9.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn numeric_diff_does_not_overflow_for_large_values() {
+        let scorer = NumericDiffScorer::new();
+        let input = "test".to_string();
+        let score = |output: f64, expected: f64| {
+            let args = ScorerArgs::builder()
+                .input(&input)
+                .output(&output)
+                .expected(&expected)
+                .build();
+            scorer.score_blocking(args).unwrap()[0].score().unwrap()
+        };
+        // |1.6 - 0.8| / (1.6 + 0.8) = 1/3 away from a perfect match.
+        assert!((score(1.6e308, 8e307) - 2.0 / 3.0).abs() < 1e-9);
+        assert!((score(-f64::MAX, f64::MAX)).abs() < 1e-9);
+        assert_eq!(score(f64::MAX, f64::MAX), 1.0);
+    }
+
+    #[tokio::test]
+    async fn built_in_scorers_skip_cases_without_an_expected_value() {
+        let input = "input".to_string();
+        let text = "text".to_string();
+        let exact = ExactMatch::new()
+            .score(ScorerArgs::builder().input(&input).output(&text).build())
+            .await
+            .unwrap();
+        let levenshtein = LevenshteinScorer::new()
+            .score(ScorerArgs::builder().input(&input).output(&text).build())
+            .await
+            .unwrap();
+        let numeric = NumericDiffScorer::new()
+            .score(ScorerArgs::builder().input(&input).output(&1.0).build())
+            .await
+            .unwrap();
+        for scores in [exact, levenshtein, numeric] {
+            assert!(scores[0].is_skipped(), "{scores:?}");
+        }
     }
 }

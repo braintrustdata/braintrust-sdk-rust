@@ -193,7 +193,7 @@ async fn extension_traits_preserve_borrowed_async_implementations() {
         .await
         .unwrap();
     assert_eq!(scores[0].name(), "borrowed");
-    assert_eq!(scores[0].score(), 1.0);
+    assert_eq!(scores[0].score(), Some(1.0));
     let text = "case".to_owned();
     let provider = BorrowedProvider(&text);
     assert_eq!(provider.token().await.unwrap(), "case");
