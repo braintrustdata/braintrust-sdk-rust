@@ -519,6 +519,27 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
     }
 }
 
+/// A live span. Clones share one span: logging through any clone merges into the
+/// same row, and ending any clone ends it for all of them.
+///
+/// # Lifecycle
+///
+/// - A span ends only when [`SpanHandle::end`] is called. Dropping handles neither
+///   ends the span nor cancels writes it has already submitted, so a span whose
+///   handles are all dropped without `end` keeps its last logged data and has no
+///   end time.
+/// - `end` is idempotent. The first call fixes the end time and submits the final
+///   snapshot. Later calls observe that same write. Logging after `end` is ignored
+///   with a warning, and finishing a parent does not finish its children.
+/// - Each returned [`Completion`](crate::Completion) only observes an outcome.
+///   Dropping it does not cancel the accepted write.
+/// - Delivery failures reach whoever awaits the write's completion or a later
+///   `flush`. If the SDK runtime stops, pending completions report
+///   [`ExecutionError::WorkerLost`](crate::ExecutionError::WorkerLost) instead of
+///   waiting forever.
+///
+/// For a scope that always ends its root span, including when the callback
+/// panics, use [`Experiment::traced`](crate::Experiment::traced).
 #[allow(private_bounds)]
 pub struct SpanHandle<S: SpanSubmitter> {
     submitter: Arc<S>,

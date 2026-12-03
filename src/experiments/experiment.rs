@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::FutureExt;
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
@@ -102,6 +103,18 @@ impl Drop for Write {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().1.remove(&self.1);
         self.0.finished.notify_waiters();
+    }
+}
+
+/// The text of a panic payload, for recording on the span the panic ended.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    match (
+        payload.downcast_ref::<&str>(),
+        payload.downcast_ref::<String>(),
+    ) {
+        (Some(message), _) => format!("callback panicked: {message}"),
+        (_, Some(message)) => format!("callback panicked: {message}"),
+        _ => "callback panicked".to_owned(),
     }
 }
 
@@ -493,6 +506,19 @@ impl<
     /// Start a traced callback immediately. Awaiting observes its result and waits
     /// for this experiment's writes accepted through the callback's completion.
     ///
+    /// The callback receives a root span that `traced` always ends:
+    ///
+    /// - The callback's return value is passed through unchanged. An application
+    ///   error inside it is not inspected, so log it on the span if it should be
+    ///   recorded as the span's error.
+    /// - If the callback panics, the root span records the panic message as its
+    ///   error and ends, the experiment's writes are flushed, and then the panic
+    ///   resumes in whoever awaits the completion.
+    /// - Dropping the completion does not cancel the callback or its writes.
+    /// - If the SDK runtime stops before the callback finishes, the completion
+    ///   reports [`ExecutionError::WorkerLost`](crate::ExecutionError::WorkerLost)
+    ///   and the root span is left without an end time.
+    ///
     /// ```no_run
     /// use braintrust_sdk_rust::{Experiment, SpanLog};
     /// use serde_json::json;
@@ -518,11 +544,27 @@ impl<
                 .await?
                 .name("root")
                 .build();
-            let result = callback(span.clone()).await;
+            let root = span.clone();
+            let result = std::panic::AssertUnwindSafe(async move { callback(root).await })
+                .catch_unwind()
+                .await;
+            if let Err(payload) = &result {
+                span.log(
+                    SpanLog::builder()
+                        .error(serde_json::json!(panic_message(payload.as_ref())))
+                        .build(),
+                );
+            }
             let end = span.end();
             // Capture all accepted experiment writes before awaiting delivery, and
             // drain them even if the root's final write fails.
             let flushed = experiment.flush().await;
+            let result = match result {
+                Ok(result) => result,
+                // The span and its writes are finished; the operation re-raises
+                // the panic for whoever awaits this completion.
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
             end.await?;
             flushed?;
             Ok(result)
