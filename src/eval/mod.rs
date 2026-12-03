@@ -18,7 +18,7 @@ mod task;
 mod types;
 
 pub use definition::EvalDefinition;
-pub use error::{CaseError, EvalConfigError};
+pub use error::{CaseError, EvalConfigError, InvalidScore};
 
 // Re-export public API
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
