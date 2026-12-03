@@ -43,9 +43,8 @@
 //! ```
 
 mod blocking;
+mod bt_runner;
 mod case_runner;
-// The bt eval runner in the next change is the first caller of the session.
-#[allow(dead_code)]
 mod cli_session;
 mod definition;
 mod error;
@@ -65,6 +64,7 @@ pub use definition::EvalDefinition;
 pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure, InvalidScore};
 
 // Re-export public API
+pub use bt_runner::{summary_to_value, BtEvalRunner};
 pub use options::{EvalOpts, EvalOptsBuilder};
 pub use reporter::{
     EvalReporter, JsonlReporter, ReportError, ReportStage, SilentReporter, TerminalReporter,
