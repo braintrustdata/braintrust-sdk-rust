@@ -1139,3 +1139,42 @@ impl std::fmt::Display for AsyncQueryState {
         })
     }
 }
+
+impl BackendClient {
+    /// Create a project-scoped AI provider. The generic OpenAPI request does
+    /// not expose the category that distinguishes providers from env vars.
+    pub async fn create_project_ai_provider(
+        &self,
+        project_id: uuid::Uuid,
+        name: &str,
+        provider_type: &str,
+        secret: &str,
+        metadata: Option<&std::collections::BTreeMap<String, Value>>,
+    ) -> Result<types::EnvVar> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            object_id: uuid::Uuid,
+            object_type: &'static str,
+            secret_category: &'static str,
+            name: &'a str,
+            secret_type: &'a str,
+            value: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metadata: Option<&'a std::collections::BTreeMap<String, Value>>,
+        }
+
+        self.post(
+            "/v1/env_var",
+            &Request {
+                object_id: project_id,
+                object_type: "project",
+                secret_category: "ai_provider",
+                name,
+                secret_type: provider_type,
+                value: secret,
+                metadata,
+            },
+        )
+        .await
+    }
+}
