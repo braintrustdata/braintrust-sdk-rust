@@ -63,6 +63,9 @@ pub(crate) trait EvalRecorder<I, O>: Send + Sync {
     async fn prepare(&mut self) -> Result<()> {
         Ok(())
     }
+    fn target(&self) -> Option<super::EvalRecording> {
+        None
+    }
     async fn start(&self, index: usize, case: &Case<I, O>) -> Result<Box<dyn CaseRecording<I, O>>>;
     async fn finish(&self) -> Vec<BraintrustError>;
 }
@@ -196,6 +199,7 @@ impl EvalExecutor {
             total_cases: case_count,
             successful_cases,
             failed_cases: case_count - successful_cases,
+            recording: recorder.and_then(|recorder| recorder.target()),
         };
         if let Some(failure) = reporter.finished(&summary) {
             failures.push(failure);
