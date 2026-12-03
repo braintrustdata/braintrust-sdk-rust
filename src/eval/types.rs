@@ -126,6 +126,8 @@ pub struct ScorerArgs<'a, I, O> {
     pub(crate) expected: Option<&'a O>,
     /// Metadata from the case
     pub(crate) metadata: Option<&'a Map<String, Value>>,
+    /// The scorer's own span when the run is recorded.
+    pub(crate) span: Option<&'a SpanHandle>,
 }
 
 /// Result of evaluating a single case
@@ -361,6 +363,11 @@ impl<'a, I, O> ScorerArgs<'a, I, O> {
     }
     pub fn metadata(&self) -> Option<&'a Map<String, Value>> {
         self.metadata
+    }
+    /// This scorer's span in a recorded run, for attaching nested traces such
+    /// as an LLM judge's calls. `None` for local runs and direct calls.
+    pub fn span(&self) -> Option<&'a SpanHandle> {
+        self.span
     }
 }
 impl<I, O> EvalResult<I, O> {
