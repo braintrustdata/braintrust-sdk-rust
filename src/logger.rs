@@ -1004,6 +1004,10 @@ impl SpanSubmitter for BraintrustClient {
         true
     }
 
+    fn watch_failures(&self) -> Option<Arc<crate::log_queue::observation::FailureWatch>> {
+        Some(self.inner.queue.core.observation.watch())
+    }
+
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
         (
             self.inner.settings.environment.clone(),
