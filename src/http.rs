@@ -250,7 +250,7 @@ pub(crate) async fn api_result<T>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::{Arc, Once};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use rcgen::generate_simple_self_signed;
@@ -282,7 +282,6 @@ pub(crate) mod tests {
         );
         true
     }
-    static CRYPTO_PROVIDER: Once = Once::new();
 
     pub(crate) const VALID_TEST_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIICpDCCAYwCCQDtlc4RX+IuODANBgkqhkiG9w0BAQsFADAUMRIwEAYDVQQDDAls
@@ -323,11 +322,6 @@ cb0bfZ7fHHs=
     }
 
     async fn start_tls_server(expected_connections: usize) -> (String, String, JoinHandle<()>) {
-        CRYPTO_PROVIDER.call_once(|| {
-            tokio_rustls::rustls::crypto::ring::default_provider()
-                .install_default()
-                .expect("install ring crypto provider");
-        });
         let certificate = generate_simple_self_signed(vec!["127.0.0.1".to_string()])
             .expect("generate test certificate");
         let certificate_pem = certificate.cert.pem();
