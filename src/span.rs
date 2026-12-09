@@ -374,7 +374,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
-    /// Supply a caller-chosen `span_id` for a NEW span instead of a random UUIDv4.
+    /// Supply a caller-chosen `span_id` for a NEW span instead of a generated one.
     ///
     /// Use this to deterministically re-create a span (e.g. when replaying a
     /// journal) so the re-emit references the same span. For a root span (no
@@ -466,13 +466,20 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
 
         // Generate both IDs ONCE at span creation - reused for all flushes.
         // Caller-supplied ids (for deterministic re-creation / journal replay) take
-        // precedence; otherwise fall back to fresh UUIDv4s (the historical default).
+        // precedence. Otherwise a root span's id, which also becomes the trace's
+        // root_span_id, is an undashed UUIDv7 so traces sort by creation time, and
+        // other ids are fresh UUIDv4s.
+        let is_root = !matches!(self.parent_info, Some(ParentSpanInfo::FullSpan { .. }));
         let row_id = self
             .row_id_override
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let span_id = self
-            .span_id_override
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let span_id = self.span_id_override.unwrap_or_else(|| {
+            if is_root {
+                Uuid::now_v7().simple().to_string()
+            } else {
+                Uuid::new_v4().to_string()
+            }
+        });
         let start_time = self.start_time_override.or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1491,6 +1498,18 @@ mod tests {
         let (span, _collector) = build_test_span();
         // No override → row_id is a valid v4 UUID (historical behavior preserved).
         assert!(Uuid::parse_str(span.row_id()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn root_span_id_defaults_to_undashed_uuidv7() {
+        // A root span's id becomes the trace's root_span_id, so it must be an
+        // undashed UUIDv7 that sorts by creation time.
+        let (span, _collector) = build_test_span();
+        let components = span.export().unwrap();
+        let root_span_id = components.root_span_id.unwrap();
+        assert_eq!(components.span_id.as_deref(), Some(root_span_id.as_str()));
+        assert_eq!(root_span_id.len(), 32);
+        assert_eq!(Uuid::parse_str(&root_span_id).unwrap().get_version_num(), 7);
     }
 
     #[tokio::test]
