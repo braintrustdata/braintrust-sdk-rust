@@ -467,15 +467,15 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         // Generate both IDs ONCE at span creation - reused for all flushes.
         // Caller-supplied ids (for deterministic re-creation / journal replay) take
         // precedence. Otherwise a root span's id, which also becomes the trace's
-        // root_span_id, is time-ordered so traces sort by creation time, and other
-        // ids are fresh UUIDv4s.
+        // root_span_id, is an undashed UUIDv7 so traces sort by creation time, and
+        // other ids are fresh UUIDv4s.
         let is_root = !matches!(self.parent_info, Some(ParentSpanInfo::FullSpan { .. }));
         let row_id = self
             .row_id_override
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let span_id = self.span_id_override.unwrap_or_else(|| {
             if is_root {
-                time_ordered_root_span_id()
+                Uuid::now_v7().simple().to_string()
             } else {
                 Uuid::new_v4().to_string()
             }
@@ -761,26 +761,6 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             propagated_event: inner.propagated_event.clone(),
         })
     }
-}
-
-/// A 32-hex-character root span ID that sorts by creation time and matches the
-/// other Braintrust SDKs. The high 64 bits are a 48-bit Unix millisecond
-/// timestamp, the version nibble 7, the marker bits `10` and 10 random bits, so
-/// the hex form matches `^[0-9a-f]{12}7[89ab]`. The low 64 bits are fully random
-/// and omit the UUID variant bits, so the ID stays safe to use as an
-/// OpenTelemetry trace ID under ratio sampling.
-fn time_ordered_root_span_id() -> String {
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    // A UUIDv4 has 122 random bits: bits 0..62 and 80..128 are all random.
-    let random = Uuid::new_v4().as_u128();
-    let low = (random & ((1 << 62) - 1)) | (((random >> 80) & 0b11) << 62);
-    let rand_a = (random >> 82) & 0x3ff;
-    let value =
-        ((unix_ms & 0xffff_ffff_ffff) << 80) | (0x7 << 76) | (0b10 << 74) | (rand_a << 64) | low;
-    format!("{value:032x}")
 }
 
 fn apply_span_log_to_data(inner: &mut SpanData, event: SpanLog) {
@@ -1521,19 +1501,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_span_id_defaults_to_time_ordered_id() {
-        // A root span's id becomes the trace's root_span_id, so it must start with
-        // the creation time, the version nibble 7 and the [89ab] marker.
+    async fn root_span_id_defaults_to_undashed_uuidv7() {
+        // A root span's id becomes the trace's root_span_id, so it must be an
+        // undashed UUIDv7 that sorts by creation time.
         let (span, _collector) = build_test_span();
         let components = span.export().unwrap();
         let root_span_id = components.root_span_id.unwrap();
         assert_eq!(components.span_id.as_deref(), Some(root_span_id.as_str()));
         assert_eq!(root_span_id.len(), 32);
-        assert_eq!(&root_span_id[12..13], "7");
-        assert!("89ab".contains(&root_span_id[13..14]), "{root_span_id}");
-        assert!(root_span_id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(Uuid::parse_str(&root_span_id).unwrap().get_version_num(), 7);
     }
 
     #[tokio::test]
