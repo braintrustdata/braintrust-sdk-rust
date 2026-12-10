@@ -20,6 +20,14 @@ pub enum BraintrustError {
     ChannelClosed,
     #[error("background task failed: {0}")]
     Background(String),
+    /// Top-level `Experiment::log` was called after
+    /// spans were started on the experiment, and was rejected before queuing.
+    #[error(
+        "cannot log at the top level of an experiment that has started spans; \
+         log on a span from traced() or start_span(), or allow concurrent spans \
+         with ExperimentLogOptions"
+    )]
+    LogMixedWithSpans,
     /// The call carried an invalid score and was rejected before queuing.
     #[error(transparent)]
     InvalidScore(#[from] crate::InvalidScore),

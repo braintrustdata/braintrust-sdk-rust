@@ -79,6 +79,7 @@ mod cli_session;
 mod definition;
 mod error;
 mod executor;
+mod into_scores;
 mod options;
 mod recorder;
 mod reporter;
@@ -96,6 +97,7 @@ pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure};
 
 // Re-export public API
 pub use bt_runner::{summary_to_value, BtEvalRunner};
+pub use into_scores::IntoScores;
 pub use options::{EvalOpts, EvalOptsBuilder};
 pub use reporter::{
     EvalReporter, JsonlReporter, ReportError, ReportStage, SilentReporter, TerminalReporter,

@@ -46,12 +46,8 @@ async fn main() -> anyhow::Result<()> {
             Box::new(scorer(
                 "nonempty",
                 |args: ScorerArgs<'_, String, String>| {
-                    Box::pin(async move {
-                        Ok(vec![Score::new(
-                            "nonempty",
-                            if args.output().is_empty() { 0.0 } else { 1.0 },
-                        )])
-                    })
+                    // A bare number is recorded under the scorer's name.
+                    Box::pin(async move { Ok(if args.output().is_empty() { 0.0 } else { 1.0 }) })
                 },
             )),
         ],

@@ -25,7 +25,17 @@ fn main() -> anyhow::Result<()> {
     let task = SyncFnTask::new(|input: &String, _hooks| Ok(input.to_uppercase()));
 
     // Define scorers (they work in both sync and async contexts)
-    let scorers: Vec<Box<dyn Scorer<String, String>>> = vec![Box::new(ExactMatch::new())];
+    let scorers: Vec<Box<dyn Scorer<String, String>>> = vec![
+        Box::new(ExactMatch::new()),
+        // Return `None` to skip a case; `Some(value)` is named after the scorer.
+        Box::new(SyncFnScorer::new(
+            "short_input",
+            |args: ScorerArgs<'_, String, String>| {
+                let length = args.input().len();
+                Ok((length > 0).then_some(if length <= 5 { 1.0 } else { 0.0 }))
+            },
+        )),
+    ];
 
     // Run evaluation synchronously
     println!("Starting synchronous evaluation...\n");
