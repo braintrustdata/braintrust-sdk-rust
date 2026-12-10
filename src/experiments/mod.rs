@@ -42,7 +42,7 @@ mod summary;
 
 // Public re-exports
 pub use builder::{ExperimentBuilder, ExperimentBuilderError};
-pub use experiment::Experiment;
+pub use experiment::{Experiment, ExperimentLogOptions};
 pub use metadata::{
     BaseExperimentInfo, ExportedExperiment, GitMetadataCollect, GitMetadataField,
     GitMetadataSettings, ProjectMetadata, RepoInfo, RepoInfoBuilder,

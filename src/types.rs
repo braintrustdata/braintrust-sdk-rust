@@ -95,10 +95,9 @@ impl TryFrom<u8> for SpanObjectType {
 /// assert_eq!(custom.as_str(), "my_category");
 /// assert_eq!(serde_json::to_value(&custom).unwrap(), "my_category");
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SpanType {
-    #[default]
     Llm,
     Score,
     Function,
@@ -1669,7 +1668,6 @@ mod tests {
             assert_eq!(SpanType::from(name), span_type);
         }
         assert_eq!(SpanType::from("tool"), SpanType::Tool);
-        assert_eq!(SpanType::default(), SpanType::Llm);
     }
 
     #[test]

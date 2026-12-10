@@ -144,13 +144,17 @@ where
     }
     async fn start(
         &self,
-        index: usize,
+        _index: usize,
         case: &Case<I, E>,
     ) -> Result<Box<dyn CaseRecording<I, O, E>>> {
         let ready = self.ready.as_ref().ok_or_else(|| {
             BraintrustError::Background("evaluation recorder is not initialized".into())
         })?;
-        let mut builder = ready.template.clone().name(format!("case-{}", index + 1));
+        let mut builder = ready
+            .template
+            .clone()
+            .name("eval")
+            .span_type(SpanType::Eval);
         // Match the dataset object-reference contract: both row identity and row
         // transaction are required. The selected dataset version is run metadata,
         // not a substitute for a particular record's transaction.
@@ -174,7 +178,6 @@ where
             .as_ref()
             .and_then(|expected| serialize(expected, "expected", &mut failures));
         let mut log = SpanLog::builder()
-            .name(format!("case-{}", index + 1))
             .maybe_input(input.clone())
             .maybe_expected(expected.clone());
         if let Some(metadata) = &case.metadata {

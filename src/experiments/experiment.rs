@@ -62,6 +62,23 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) writes: Arc<Writes>,
 }
 
+/// Options for `Experiment::log_with_options`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExperimentLogOptions {
+    allow_concurrent_with_spans: bool,
+}
+
+impl ExperimentLogOptions {
+    /// Allow top-level `log` on an experiment that has also started spans.
+    ///
+    /// Rarely needed: it lets separate code paths log rows directly while
+    /// others trace spans on the same experiment.
+    pub fn allow_concurrent_with_spans(mut self, allow: bool) -> Self {
+        self.allow_concurrent_with_spans = allow;
+        self
+    }
+}
+
 /// The text of a panic payload, for recording on the span the panic ended.
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     match (
@@ -108,25 +125,33 @@ impl<
             + 'static,
     > Experiment<S>
 {
-    /// Log an event to the experiment, creating and ending a span internally.
+    /// Log an event to the experiment as its own `eval` root span, which is
+    /// created and ended internally.
     ///
     /// Returns the logged row's ID, for use with `log_feedback()` and
     /// `update_span()`.
     ///
-    /// An event with an invalid score is rejected when this is called with
-    /// [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore);
-    /// no span is created and nothing is queued.
+    /// An event is rejected when this is called, with nothing queued, if:
     ///
-    /// # Panics
-    ///
-    /// Panics if `start_span()` has already been called on this experiment,
-    /// as mixing `log()` and `start_span()` is not supported.
+    /// - it has an invalid score, with
+    ///   [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore);
+    /// - [`start_span`](Self::start_span) or [`traced`](Self::traced) was
+    ///   already called on this experiment, with
+    ///   [`BraintrustError::LogMixedWithSpans`](crate::BraintrustError::LogMixedWithSpans).
+    ///   Log on the span instead, or see [`Self::log_with_options`].
     pub fn log(&self, event: SpanLog) -> crate::Completion<RowId, crate::BraintrustError> {
-        if self.called_start_span.load(Ordering::Acquire) {
-            panic!(
-                "Cannot use log() after start_span() has been called. \
-                 Use start_span() consistently or log() consistently, but not both."
-            );
+        self.log_with_options(event, ExperimentLogOptions::default())
+    }
+
+    /// [`Self::log`] with options, such as
+    /// [`ExperimentLogOptions::allow_concurrent_with_spans`].
+    pub fn log_with_options(
+        &self,
+        event: SpanLog,
+        options: ExperimentLogOptions,
+    ) -> crate::Completion<RowId, crate::BraintrustError> {
+        if self.called_start_span.load(Ordering::Acquire) && !options.allow_concurrent_with_spans {
+            return crate::Completion::rejected(crate::BraintrustError::LogMixedWithSpans);
         }
         if let Err(invalid) = event.check_scores() {
             let error = crate::WriteError::InvalidScore(invalid);
@@ -202,13 +227,16 @@ impl<
 
     /// Start a new root span for this experiment.
     ///
-    /// The builder starts with this experiment as its parent. Explicitly replacing
+    /// The builder starts with this experiment as its parent. A span built from
+    /// it without a parent span is typed `eval` unless
+    /// [`SpanBuilder::span_type`] chooses otherwise; one given a parent span
+    /// has no type by default. Explicitly replacing
     /// `parent_info` selects another destination under the same credentials.
     /// IDs are fresh by default; explicit IDs follow [`SpanBuilder::row_id`]'s
     /// new-span write semantics.
     ///
-    /// Use this for more control over span lifecycle. Once called,
-    /// you cannot use `log()` on this experiment.
+    /// Use this for more control over span lifecycle. Once called, `log()` on
+    /// this experiment is rejected unless it allows concurrent spans.
     #[must_use = "await or call blocking_wait to obtain the result"]
     pub fn start_span(&self) -> crate::Completion<SpanBuilder<S>, crate::BraintrustError> {
         self.called_start_span.store(true, Ordering::Release);
@@ -227,7 +255,7 @@ impl<
                 self.org_id.clone(),
             )
             .parent_info(ParentSpanInfo::experiment(metadata.experiment_id.clone()))
-            .span_type(SpanType::Eval);
+            .default_root_type(SpanType::Eval);
             if let Some(org) = &self.org_name {
                 builder = builder.org_name(org.clone());
             }
@@ -427,10 +455,15 @@ impl<
         })
     }
 
-    /// Start a traced callback immediately. Awaiting observes its result and waits
-    /// for this experiment's writes accepted through the callback's completion.
-    /// It fails if any write made while the callback ran failed, even one whose
-    /// completion the callback dropped or that failed before the callback ended.
+    /// Start a traced callback immediately, in a root span named `root`. Use
+    /// [`Self::traced_with`] to name or otherwise configure the span.
+    ///
+    /// Awaiting observes the callback's result once its writes are delivered:
+    /// after the callback, `traced` flushes as [`Self::flush`] does, so the
+    /// root span, its children and this experiment's other writes have been
+    /// sent. It fails if any write made while the callback ran failed, even
+    /// one whose completion the callback dropped or that failed before the
+    /// callback ended.
     ///
     /// The callback receives a root span that `traced` always ends:
     ///
@@ -464,13 +497,41 @@ impl<
         Fut: std::future::Future<Output = R> + Send,
         R: Send + 'static,
     {
+        self.traced_with(|span| span, callback)
+    }
+
+    /// [`Self::traced`], with the root span configured by `configure` before
+    /// it starts. The builder is the one [`Self::start_span`] returns, already
+    /// named `root`.
+    ///
+    /// ```no_run
+    /// use braintrust_sdk_rust::{Experiment, SpanType};
+    /// # async fn example(experiment: &Experiment) -> anyhow::Result<()> {
+    /// let result = experiment
+    ///     .traced_with(
+    ///         |span| span.name("checkout").span_type(SpanType::Task),
+    ///         |_span| async move { 1 },
+    ///     )
+    ///     .await?;
+    /// assert_eq!(result, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn traced_with<C, F, Fut, R>(
+        &self,
+        configure: C,
+        callback: F,
+    ) -> crate::Completion<R, crate::BraintrustError>
+    where
+        C: FnOnce(SpanBuilder<S>) -> SpanBuilder<S> + Send + 'static,
+        F: FnOnce(SpanHandle<S>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = R> + Send,
+        R: Send + 'static,
+    {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let span = experiment
-                .registered_span_builder()
-                .await?
-                .name("root")
-                .build();
+            let builder = experiment.registered_span_builder().await?.name("root");
+            let span = configure(builder).build();
             let root = span.clone();
             // Keep failures of writes that finish before the flush below starts.
             let failures = experiment.submitter.watch_failures();
@@ -679,7 +740,7 @@ impl<
             self.org_id.clone(),
         )
         .parent_info(parent_info)
-        .span_type(SpanType::Eval)
+        .default_root_type(SpanType::Eval)
         .start_time(start_time);
 
         if let Some(org_name) = &self.org_name {

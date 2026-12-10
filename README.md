@@ -44,6 +44,11 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+A root span is typed `task` by default, or `eval` when it comes from an
+experiment. A child span, built with a parent span's `ParentSpanInfo`, has no
+type unless you set one, as in `.span_type(SpanType::Llm)`; `.span_type(None)`
+leaves any span untyped.
+
 Writes are submitted when called. A flush covers every accepted write still
 pending when `flush()` is called, and fails if any of them fails. A batch that
 fails before the flush starts has already retired: its own write completions
@@ -94,7 +99,8 @@ or call `BtEvalRunner::finish()` before shutting down their recording client.
 ## Evaluations
 
 Use `eval::run(options)` for local computation or `client.eval(options)` to record
-cases as root spans in a Braintrust experiment. Recorded inputs, outputs and
+each case in a Braintrust experiment as an `eval` root span, with a `task` span
+and one `score` span per scorer beneath it. Recorded inputs, outputs and
 expected values require `Serialize`; local values do not.
 
 ```rust,no_run

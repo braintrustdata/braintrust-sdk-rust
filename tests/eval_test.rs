@@ -769,6 +769,8 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
             .iter()
             .find(|row| row["span_attributes"]["name"] == "nested" && row["root_span_id"] == trace)
             .unwrap();
+        // A span created beneath another has no type unless one is chosen.
+        assert!(child["span_attributes"].get("type").is_none(), "{child:?}");
         assert_eq!(child["span_parents"][0], task["span_id"]);
     }
     assert_eq!(roots.len(), 2);
@@ -937,8 +939,19 @@ async fn recorded_scorers_get_their_own_spans_beneath_the_case() {
     };
     let root = &spans[&case_id];
     assert_eq!(root["scores"], json!({"quality": 0.5}));
+    assert_eq!(
+        root["span_attributes"],
+        json!({"name": "eval", "type": "eval"})
+    );
+    assert_eq!(root["expected"], json!(2));
     let task = named("task");
     assert_eq!(task["span_parents"][0], case_id.as_str());
+    assert_eq!(
+        task["span_attributes"],
+        json!({"name": "task", "type": "task"})
+    );
+    // As in the TypeScript SDK, the expected value is recorded on the case span only.
+    assert!(task.get("expected").is_none(), "{task:?}");
     assert_eq!(
         (task["input"].clone(), task["output"].clone()),
         (json!(1), json!(2))

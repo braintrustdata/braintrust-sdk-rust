@@ -41,9 +41,9 @@ pub use delivery::{
 };
 pub use error::{BraintrustError, HttpError, Result};
 pub use experiments::{
-    BaseExperimentInfo, ExperimentBuilderError, ExperimentSummary, ExportedExperiment,
-    GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary, ProjectMetadata,
-    RepoInfo, RepoInfoBuilder, ScoreSummary,
+    BaseExperimentInfo, ExperimentBuilderError, ExperimentLogOptions, ExperimentSummary,
+    ExportedExperiment, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
+    ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
 pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};

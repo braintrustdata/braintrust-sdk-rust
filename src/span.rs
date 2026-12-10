@@ -272,7 +272,9 @@ pub struct SpanBuilder<S: SpanSubmitter> {
     org_name: Option<String>,
     project_name: Option<String>,
     parent_info: Option<ParentSpanInfo>,
-    span_type: SpanType,
+    span_type: SpanTypeChoice,
+    /// The category a root span gets when its type is not chosen explicitly.
+    default_root_type: SpanType,
     purpose: Option<String>,
     start_time_override: Option<f64>,
     environment: Option<SpanOriginEnvironment>,
@@ -295,6 +297,7 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
             project_name: self.project_name.clone(),
             parent_info: self.parent_info.clone(),
             span_type: self.span_type.clone(),
+            default_root_type: self.default_root_type.clone(),
             purpose: self.purpose.clone(),
             start_time_override: self.start_time_override,
             environment: self.environment.clone(),
@@ -305,6 +308,15 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
             span_attributes_extra: self.span_attributes_extra.clone(),
         }
     }
+}
+
+/// How a [`SpanBuilder`] chooses its span's category.
+#[derive(Debug, Clone)]
+enum SpanTypeChoice {
+    /// A root span gets the builder's default root type; a child gets none.
+    Default,
+    /// Exactly this category, or none.
+    Explicit(Option<SpanType>),
 }
 
 /// Small options bag identifying the environment that produced a span.
@@ -450,7 +462,8 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             org_name: None,
             project_name: None,
             parent_info: None,
-            span_type: SpanType::default(),
+            span_type: SpanTypeChoice::Default,
+            default_root_type: SpanType::Task,
             purpose: None,
             start_time_override: None,
             environment: environment.or_else(detected_environment),
@@ -547,9 +560,29 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
-    /// Set the span's category. Defaults to [`SpanType::Llm`].
-    pub fn span_type(mut self, span_type: SpanType) -> Self {
-        self.span_type = span_type;
+    /// Set the span's category, written as `span_attributes.type`, or pass
+    /// `None` to write no category.
+    ///
+    /// Without this call a root span gets its factory's default: `task` for
+    /// spans from a [`BraintrustClient`](crate::BraintrustClient) and `eval`
+    /// for spans from an [`Experiment`](crate::Experiment). A span with a
+    /// span parent ([`ParentSpanInfo::span`]) has no category by default.
+    ///
+    /// ```
+    /// # fn example(builder: braintrust_sdk_rust::SpanBuilder) {
+    /// use braintrust_sdk_rust::SpanType;
+    /// let tool = builder.clone().span_type(SpanType::Tool).build();
+    /// let untyped = builder.span_type(None).build();
+    /// # }
+    /// ```
+    pub fn span_type(mut self, span_type: impl Into<Option<SpanType>>) -> Self {
+        self.span_type = SpanTypeChoice::Explicit(span_type.into());
+        self
+    }
+
+    /// Set the category a root span gets when [`Self::span_type`] is not called.
+    pub(crate) fn default_root_type(mut self, span_type: SpanType) -> Self {
+        self.default_root_type = span_type;
         self
     }
 
@@ -597,6 +630,13 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
                 span_parents: None,
             },
         };
+        let span_type = match self.span_type {
+            SpanTypeChoice::Explicit(span_type) => span_type,
+            SpanTypeChoice::Default => position
+                .span_parents
+                .is_none()
+                .then_some(self.default_root_type),
+        };
         let start_time = self.start_time_override.or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -625,7 +665,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
                 org_name: self.org_name,
                 project_name: self.project_name,
                 start_time,
-                span_type: self.span_type,
+                span_type,
                 purpose: self.purpose,
                 name: self.name,
                 dataset_record_origin: self.dataset_record_origin,
@@ -1122,7 +1162,7 @@ struct SpanData {
     org_name: Option<String>,
     project_name: Option<String>,
     name: Option<String>,
-    span_type: SpanType,
+    span_type: Option<SpanType>,
     purpose: Option<String>,
     input: Option<Value>,
     output: Option<Value>,
@@ -1152,7 +1192,7 @@ impl From<SpanData> for SpanPayload {
     fn from(data: SpanData) -> Self {
         let span_attributes = SpanAttributes {
             name: data.name,
-            span_type: Some(data.span_type),
+            span_type: data.span_type,
             purpose: data.purpose,
             extra: data.span_attributes_extra,
         };
@@ -1971,6 +2011,43 @@ mod tests {
             attrs.span_type.as_ref().map(SpanType::as_str),
             Some("future_category")
         );
+    }
+
+    #[tokio::test]
+    async fn only_root_spans_get_the_default_span_type() {
+        let parent = ParentSpanInfo::span(
+            SpanObjectType::ProjectLogs,
+            SpanId::generate(),
+            TraceId::generate(),
+        )
+        .object_id("project")
+        .build();
+        let (builder, collector) = mock_span_builder();
+        let builder = builder.name("span");
+        let spans = [
+            builder.clone().build(),
+            builder.clone().default_root_type(SpanType::Eval).build(),
+            builder.clone().span_type(None).build(),
+            builder.clone().parent_info(parent.clone()).build(),
+            builder
+                .parent_info(parent)
+                .span_type(SpanType::Tool)
+                .build(),
+        ];
+        for span in &spans {
+            span.end().await.expect("end");
+        }
+
+        let types: Vec<_> = collector
+            .spans()
+            .into_iter()
+            .map(|captured| {
+                let attrs = captured.payload.span_attributes.expect("span_attributes");
+                attrs.span_type.map(|span_type| span_type.to_string())
+            })
+            .collect();
+        let expected = [Some("task"), Some("eval"), None, None, Some("tool")];
+        assert_eq!(types, expected.map(|name| name.map(str::to_owned)));
     }
 
     #[tokio::test]
