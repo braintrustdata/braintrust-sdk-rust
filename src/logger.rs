@@ -465,7 +465,8 @@ impl BraintrustClient {
             }
         }
 
-        let span_id = components.span_id.clone().unwrap_or_else(|| row_id.clone());
+        // Without exported span ids the update leaves the row's trace identity alone.
+        let span_id = components.span_id.clone();
         let mut event_data = SpanEventData {
             input: event.input,
             output: event.output,
@@ -507,6 +508,7 @@ impl BraintrustClient {
             row_id,
             span_id,
             is_merge: true,
+            feedback: None,
             span_components: Some(components),
             org_id,
             org_name,
@@ -1120,14 +1122,16 @@ impl SpanSubmitter for BraintrustClient {
         self.submit_payload(credential, payload, parent_info, outcome)
     }
 
-    fn reserve_pending(&self) -> Result<Option<pending_auth::Reservation>> {
+    fn reserve_pending(&self, rows: usize) -> Result<Option<pending_auth::Reservation>> {
         let mut capacity = self
             .inner
             .queue
             .pending_capacity(self.inner.resource_org.as_deref());
-        if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
-            self.inner.queue.account_rejected(1, error);
-            return Err(BraintrustError::Background(error.to_string()));
+        for _ in 0..rows {
+            if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
+                self.inner.queue.account_rejected(rows, error);
+                return Err(BraintrustError::Background(error.to_string()));
+            }
         }
         let mut reservation = self.inner.pending_auth.reserve()?;
         reservation.set_capacity(capacity);
@@ -1145,6 +1149,18 @@ impl SpanSubmitter for BraintrustClient {
         self.inner
             .queue
             .submit_reserved(credential, payload, parent_info, outcome, capacity)
+    }
+
+    fn submit_group(
+        &self,
+        credential: Credential,
+        payloads: Vec<SpanPayload>,
+        parent_info: Option<ParentSpanInfo>,
+        capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        self.inner
+            .queue
+            .submit_group(credential, payloads, parent_info, capacity)
     }
 
     fn tracks_pending(&self) -> bool {

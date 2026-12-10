@@ -179,7 +179,11 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         outcome: Option<WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError>;
 
-    fn reserve_pending(&self) -> Result<Option<crate::logger::pending_auth::Reservation>> {
+    /// Reserve capacity for `rows` rows that are published together.
+    fn reserve_pending(
+        &self,
+        _rows: usize,
+    ) -> Result<Option<crate::logger::pending_auth::Reservation>> {
         Ok(None)
     }
 
@@ -192,6 +196,30 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         _capacity: &mut crate::log_queue::engine::PendingCapacity,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         self.submit(credential, payload, parent_info, outcome)
+    }
+
+    /// Submit related rows, such as one feedback call's, so they are admitted
+    /// together. Submitters without a shared queue submit them in order.
+    fn submit_group(
+        &self,
+        credential: Credential,
+        payloads: Vec<SpanPayload>,
+        parent_info: Option<ParentSpanInfo>,
+        mut capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        payloads
+            .into_iter()
+            .map(|payload| match capacity.as_deref_mut() {
+                Some(capacity) => self.submit_reserved(
+                    credential.clone(),
+                    payload,
+                    parent_info.clone(),
+                    None,
+                    capacity,
+                ),
+                None => self.submit(credential.clone(), payload, parent_info.clone(), None),
+            })
+            .collect()
     }
 
     fn tracks_pending(&self) -> bool {
@@ -995,8 +1023,9 @@ impl From<SpanData> for SpanPayload {
 
         Self {
             row_id: data.row_id,
-            span_id: data.span_id,
+            span_id: Some(data.span_id),
             is_merge: data.has_flushed, // First flush = false (replace), subsequent = true (merge)
+            feedback: None,
             span_components: None,
             org_id: data.org_id,
             org_name: data.org_name,
@@ -1599,7 +1628,10 @@ mod tests {
             !captured.payload.is_merge,
             "custom IDs do not imply a merge"
         );
-        assert_eq!(captured.payload.span_id, "0123456789abcdef");
+        assert_eq!(
+            captured.payload.span_id.as_deref(),
+            Some("0123456789abcdef")
+        );
         assert_eq!(
             captured.payload.row_id,
             "11111111-2222-3333-4444-555555555555"
