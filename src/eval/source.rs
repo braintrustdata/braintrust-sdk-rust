@@ -7,30 +7,32 @@ use serde::Serialize;
 pub type SourceError = anyhow::Error;
 
 /// Cases owned by one evaluation run, read sequentially.
-pub struct CaseSource<I, O>(Source<I, O>);
+///
+/// `E` is the cases' expected value type, which need not match the task's output.
+pub struct CaseSource<I, E>(Source<I, E>);
 
-pub(crate) type CaseStream<I, O> = stream::BoxStream<'static, Result<Case<I, O>, SourceError>>;
-type Prepared<I, O> = (CaseStream<I, O>, Option<DatasetVersionRef>);
+pub(crate) type CaseStream<I, E> = stream::BoxStream<'static, Result<Case<I, E>, SourceError>>;
+type Prepared<I, E> = (CaseStream<I, E>, Option<DatasetVersionRef>);
 
-enum Source<I, O> {
-    Stream(CaseStream<I, O>),
-    Dataset(BoxFuture<'static, Result<Prepared<I, O>, SourceError>>),
+enum Source<I, E> {
+    Stream(CaseStream<I, E>),
+    Dataset(BoxFuture<'static, Result<Prepared<I, E>, SourceError>>),
 }
 
-impl<I, O> CaseSource<I, O> {
+impl<I, E> CaseSource<I, E> {
     pub fn from_stream(
-        cases: impl Stream<Item = Result<Case<I, O>, SourceError>> + Send + 'static,
+        cases: impl Stream<Item = Result<Case<I, E>, SourceError>> + Send + 'static,
     ) -> Self {
         Self(Source::Stream(cases.boxed()))
     }
 
     pub fn from_results(
-        cases: impl IntoIterator<Item = Result<Case<I, O>, SourceError>, IntoIter: Send + 'static>,
+        cases: impl IntoIterator<Item = Result<Case<I, E>, SourceError>, IntoIter: Send + 'static>,
     ) -> Self {
         Self::from_stream(stream::iter(cases))
     }
 
-    pub(crate) async fn prepare(self) -> Result<Prepared<I, O>, SourceError> {
+    pub(crate) async fn prepare(self) -> Result<Prepared<I, E>, SourceError> {
         match self.0 {
             Source::Stream(cases) => Ok((cases, None)),
             Source::Dataset(prepare) => prepare.await,
@@ -38,8 +40,8 @@ impl<I, O> CaseSource<I, O> {
     }
 }
 
-impl<I: Send + 'static, O: Send + 'static> From<Vec<Case<I, O>>> for CaseSource<I, O> {
-    fn from(cases: Vec<Case<I, O>>) -> Self {
+impl<I: Send + 'static, E: Send + 'static> From<Vec<Case<I, E>>> for CaseSource<I, E> {
+    fn from(cases: Vec<Case<I, E>>) -> Self {
         Self::from_results(cases.into_iter().map(Ok))
     }
 }
@@ -73,8 +75,10 @@ impl DatasetVersionRef {
 /// `version` pins every page to that snapshot. With `None`, the source first
 /// flushes the dataset's earlier writes, then reads live data and reports no
 /// snapshot version. A pinned version selects existing data, so it does not
-/// include writes made after that version. Input/output deserialization is required
-/// only at this source boundary; values need not implement Clone or Serialize.
+/// include writes made after that version. Each record's `input` deserializes
+/// as `I` and its `expected` as `E`, independently of the task's output type.
+/// Deserialization is required only at this source boundary; values need not
+/// implement Clone or Serialize.
 ///
 /// ```no_run
 /// use braintrust_sdk_rust::{Dataset, eval::DatasetCaseSource};
@@ -87,15 +91,15 @@ impl DatasetVersionRef {
 /// # Ok(())
 /// # }
 /// ```
-pub struct DatasetCaseSource<I, O> {
+pub struct DatasetCaseSource<I, E> {
     dataset: crate::Dataset,
     records: Option<crate::DatasetIterator>,
     batch_size: Option<usize>,
     provenance: Option<DatasetVersionRef>,
     version: Option<String>,
-    marker: std::marker::PhantomData<fn() -> (I, O)>,
+    marker: std::marker::PhantomData<fn() -> (I, E)>,
 }
-impl<I, O> DatasetCaseSource<I, O> {
+impl<I, E> DatasetCaseSource<I, E> {
     pub fn new(
         dataset: crate::Dataset,
         version: Option<String>,
@@ -114,7 +118,7 @@ impl<I, O> DatasetCaseSource<I, O> {
         })
     }
 }
-impl<I: serde::de::DeserializeOwned, O: serde::de::DeserializeOwned> DatasetCaseSource<I, O> {
+impl<I: serde::de::DeserializeOwned, E: serde::de::DeserializeOwned> DatasetCaseSource<I, E> {
     pub async fn prepare(&mut self) -> Result<(), SourceError> {
         if self.records.is_none() {
             if self.version.is_none() {
@@ -137,7 +141,7 @@ impl<I: serde::de::DeserializeOwned, O: serde::de::DeserializeOwned> DatasetCase
     pub fn provenance(&self) -> Option<DatasetVersionRef> {
         self.provenance.clone()
     }
-    pub async fn next(&mut self) -> Result<Option<Case<I, O>>, SourceError> {
+    pub async fn next(&mut self) -> Result<Option<Case<I, E>>, SourceError> {
         self.prepare().await?;
         let Some(record) = self
             .records
@@ -171,12 +175,12 @@ impl<I: serde::de::DeserializeOwned, O: serde::de::DeserializeOwned> DatasetCase
     }
 }
 
-impl<I, O> From<DatasetCaseSource<I, O>> for CaseSource<I, O>
+impl<I, E> From<DatasetCaseSource<I, E>> for CaseSource<I, E>
 where
     I: serde::de::DeserializeOwned + Send + 'static,
-    O: serde::de::DeserializeOwned + Send + 'static,
+    E: serde::de::DeserializeOwned + Send + 'static,
 {
-    fn from(mut source: DatasetCaseSource<I, O>) -> Self {
+    fn from(mut source: DatasetCaseSource<I, E>) -> Self {
         Self(Source::Dataset(Box::pin(async move {
             source.prepare().await?;
             let provenance = source.provenance();

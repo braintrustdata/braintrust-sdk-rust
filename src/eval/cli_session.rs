@@ -41,16 +41,16 @@ pub enum BtInitError {
 
 /// CLI run failure. Detailed computation/recording results remain available.
 #[non_exhaustive]
-pub enum BtEvalError<I, O> {
-    Run(EvalRunError<I, O>),
+pub enum BtEvalError<I, O, E = O> {
+    Run(EvalRunError<I, O, E>),
     #[non_exhaustive]
     CaseFailures {
-        summary: Box<EvalSummary<I, O>>,
+        summary: Box<EvalSummary<I, O, E>>,
     },
     /// A previous evaluation failed with terminate-on-failure enabled.
     Stopped,
 }
-impl<I, O> fmt::Debug for BtEvalError<I, O> {
+impl<I, O, E> fmt::Debug for BtEvalError<I, O, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Run(error) => f.debug_tuple("Run").field(error).finish(),
@@ -62,7 +62,7 @@ impl<I, O> fmt::Debug for BtEvalError<I, O> {
         }
     }
 }
-impl<I, O> fmt::Display for BtEvalError<I, O> {
+impl<I, O, E> fmt::Display for BtEvalError<I, O, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Run(error) => error.fmt(f),
@@ -75,7 +75,7 @@ impl<I, O> fmt::Display for BtEvalError<I, O> {
         }
     }
 }
-impl<I: 'static, O: 'static> std::error::Error for BtEvalError<I, O> {
+impl<I: 'static, O: 'static, E: 'static> std::error::Error for BtEvalError<I, O, E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Run(error) => Some(error),
@@ -83,17 +83,17 @@ impl<I: 'static, O: 'static> std::error::Error for BtEvalError<I, O> {
         }
     }
 }
-impl<I, O> From<EvalRunError<I, O>> for BtEvalError<I, O> {
-    fn from(error: EvalRunError<I, O>) -> Self {
+impl<I, O, E> From<EvalRunError<I, O, E>> for BtEvalError<I, O, E> {
+    fn from(error: EvalRunError<I, O, E>) -> Self {
         Self::Run(error)
     }
 }
-impl<I, O> From<ExecutionError> for BtEvalError<I, O> {
+impl<I, O, E> From<ExecutionError> for BtEvalError<I, O, E> {
     fn from(error: ExecutionError) -> Self {
         Self::Run(error.into())
     }
 }
-impl<I, O> From<EnqueueError> for BtEvalError<I, O> {
+impl<I, O, E> From<EnqueueError> for BtEvalError<I, O, E> {
     fn from(error: EnqueueError) -> Self {
         Self::Run(error.into())
     }
@@ -167,7 +167,7 @@ impl Session {
         }
     }
     /// Reserve call order before dispatching a CLI run.
-    pub fn reserve<I, O>(&self) -> Result<(Barrier, Ticket), BtEvalError<I, O>> {
+    pub fn reserve<I, O, E>(&self) -> Result<(Barrier, Ticket), BtEvalError<I, O, E>> {
         let mut state = self.state();
         if state.stopped_after.is_some() {
             return Err(BtEvalError::Stopped);
@@ -252,8 +252,8 @@ mod tests {
     #[tokio::test]
     async fn retiring_a_successor_cannot_bypass_an_unfinished_predecessor() {
         let session = Session::new(false);
-        let (_, first) = session.reserve::<(), ()>().unwrap();
-        let (_, second) = session.reserve::<(), ()>().unwrap();
+        let (_, first) = session.reserve::<(), (), ()>().unwrap();
+        let (_, second) = session.reserve::<(), (), ()>().unwrap();
         drop(second);
         let mut tail = session.tail();
         assert!(futures::poll!(&mut tail).is_pending());
@@ -265,11 +265,11 @@ mod tests {
     fn pending_tickets_are_bounded_and_release_capacity() {
         let session = Session::new(false);
         let mut tickets: Vec<_> = (0..1024)
-            .map(|_| session.reserve::<(), ()>().unwrap().1)
+            .map(|_| session.reserve::<(), (), ()>().unwrap().1)
             .collect();
-        assert!(session.reserve::<(), ()>().is_err());
+        assert!(session.reserve::<(), (), ()>().is_err());
         tickets.pop().unwrap().complete(false);
-        session.reserve::<(), ()>().unwrap().1.complete(false);
+        session.reserve::<(), (), ()>().unwrap().1.complete(false);
         for ticket in tickets {
             ticket.complete(false);
         }

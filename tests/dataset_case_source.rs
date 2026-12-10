@@ -653,6 +653,128 @@ async fn live_dataset_reads_include_the_datasets_earlier_writes() {
     );
 }
 
+/// A structured parity answer scored against a string label from the dataset.
+#[derive(serde::Serialize)]
+struct Parity {
+    even: bool,
+    half: Option<usize>,
+}
+
+#[tokio::test]
+async fn dataset_labels_deserialize_and_record_as_their_own_type() {
+    let (client, dataset, _control, data) = setup(true).await;
+    page(ResponseTemplate::new(200).set_body_json(json!({"data":[
+        {"id":"one","input":4,"expected":"even"},
+        {"id":"two","input":3,"expected":"even"}
+    ],"cursor":null})))
+    .mount(&data)
+    .await;
+    let source = DatasetCaseSource::<usize, String>::new(dataset, None, None).unwrap();
+    let definition = EvalDefinition::with_expected(
+        Box::new(SimpleFnTask::new(|input: &usize| {
+            let even = input.is_multiple_of(2);
+            Ok(Parity {
+                even,
+                half: even.then_some(input / 2),
+            })
+        })),
+        vec![Box::new(SyncFnScorer::new(
+            "parity",
+            |args: ScorerArgs<'_, usize, Parity, String>| {
+                let label = if args.output().even { "even" } else { "odd" };
+                let matched = args.expected().is_some_and(|expected| expected == label);
+                Ok(vec![Score::new("parity", if matched { 1.0 } else { 0.0 })])
+            },
+        ))],
+    )
+    .unwrap();
+    let opts = EvalOpts::builder()
+        .name("dataset-labels".into())
+        .source(source.into())
+        .definition(definition)
+        .quiet(true)
+        .build();
+    let summary = client.clone().eval(opts).await.unwrap();
+    client.flush().await.unwrap();
+    let results = summary.results();
+    assert_eq!(results[0].expected().map(String::as_str), Some("even"));
+    assert_eq!(results[0].output().unwrap().half, Some(2));
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.scores()[0].score())
+            .collect::<Vec<_>>(),
+        [Some(1.0), Some(0.0)]
+    );
+    let rows: Vec<serde_json::Value> = data
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/logs3")
+        .flat_map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let case = |span_id: &str, field: &str| {
+        rows.iter()
+            .filter(|row| row["span_id"] == span_id)
+            .find_map(|row| row.get(field).cloned())
+    };
+    let first = results[0].span_id().unwrap();
+    assert_eq!(case(first, "expected"), Some(json!("even")));
+    assert_eq!(
+        case(first, "output"),
+        Some(json!({"even": true, "half": 2}))
+    );
+    let second = results[1].span_id().unwrap();
+    assert_eq!(
+        case(second, "output"),
+        Some(json!({"even": false, "half": null}))
+    );
+}
+
+#[tokio::test]
+async fn expected_values_that_do_not_match_the_expected_type_fail_the_source() {
+    let (client, dataset, _control, data) = setup(false).await;
+    // Expected values decode as the label type, not as the task's output type.
+    page(ResponseTemplate::new(200).set_body_json(
+        json!({"data":[{"id":"structured","input":1,"expected":{"even":false}}],"cursor":null}),
+    ))
+    .mount(&data)
+    .await;
+    let source = DatasetCaseSource::<usize, String>::new(dataset, None, None).unwrap();
+    let definition = EvalDefinition::with_expected(
+        Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
+        vec![],
+    )
+    .unwrap();
+    let error = run(EvalOpts::builder()
+        .name("dataset-labels".into())
+        .source(source.into())
+        .definition(definition)
+        .quiet(true)
+        .build())
+    .await
+    .expect_err("label decode should fail");
+    let [EvalRunFailure::Source {
+        case_index: 0,
+        source,
+        ..
+    }] = error.failures()
+    else {
+        panic!("expected row failure")
+    };
+    assert!(
+        source.to_string().contains("structured expected"),
+        "{source}"
+    );
+    client.flush().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_empty_cursor_ends_the_read() {
     let (_client, dataset, _control, data) = setup(false).await;

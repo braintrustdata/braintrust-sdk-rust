@@ -13,16 +13,16 @@ use super::{reporter::ReporterSession, EvalReporter};
 use crate::{BraintrustError, Result, SpanHandle};
 
 /// An invocation owns its source and options; only the definition is shared.
-pub(crate) struct EvalPlan<I, O> {
+pub(crate) struct EvalPlan<I, O, E> {
     name: String,
-    source: super::CaseSource<I, O>,
-    definition: EvalDefinition<I, O>,
+    source: super::CaseSource<I, E>,
+    definition: EvalDefinition<I, O, E>,
     concurrency: usize,
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
     tags: Option<Vec<String>>,
 }
-impl<I, O> EvalPlan<I, O> {
-    pub fn new(opts: EvalOpts<I, O>) -> std::result::Result<Self, super::EvalConfigError> {
+impl<I, O, E> EvalPlan<I, O, E> {
+    pub fn new(opts: EvalOpts<I, O, E>) -> std::result::Result<Self, super::EvalConfigError> {
         opts.validate()?;
         Ok(Self {
             name: opts.name,
@@ -36,7 +36,7 @@ impl<I, O> EvalPlan<I, O> {
     fn apply_context(
         metadata: &Option<serde_json::Map<String, serde_json::Value>>,
         tags: &Option<Vec<String>>,
-        case: &mut Case<I, O>,
+        case: &mut Case<I, E>,
     ) {
         if let Some(defaults) = metadata {
             let mut metadata = defaults.clone();
@@ -58,7 +58,7 @@ impl<I, O> EvalPlan<I, O> {
 }
 
 #[async_trait]
-pub(crate) trait EvalRecorder<I, O>: Send + Sync {
+pub(crate) trait EvalRecorder<I, O, E = O>: Send + Sync {
     /// Initialize recording only after source identity is frozen, before reading cases.
     async fn prepare(&mut self, _dataset: Option<&super::DatasetVersionRef>) -> Result<()> {
         Ok(())
@@ -66,14 +66,18 @@ pub(crate) trait EvalRecorder<I, O>: Send + Sync {
     fn target(&self) -> Option<super::EvalRecording> {
         None
     }
-    async fn start(&self, index: usize, case: &Case<I, O>) -> Result<Box<dyn CaseRecording<I, O>>>;
+    async fn start(
+        &self,
+        index: usize,
+        case: &Case<I, E>,
+    ) -> Result<Box<dyn CaseRecording<I, O, E>>>;
     async fn finish(&self) -> Vec<BraintrustError>;
 }
 
 /// One case's recording. Operation spans default to none, so local and test
 /// recordings only provide the case span.
 #[async_trait]
-pub(crate) trait CaseRecording<I, O>: Send + Sync {
+pub(crate) trait CaseRecording<I, O, E = O>: Send + Sync {
     fn span(&self) -> Option<&SpanHandle>;
     /// Start the span for this case's task, beneath the case span.
     fn start_task(&self) -> Option<SpanHandle> {
@@ -87,7 +91,7 @@ pub(crate) trait CaseRecording<I, O>: Send + Sync {
     }
     /// Log what one scorer contributed to the case and end its span at `end_time`.
     fn finish_scorer(&self, _span: &SpanHandle, _outcome: ScorerOutcome<'_>) {}
-    async fn finish(self: Box<Self>, result: &mut EvalResult<I, O>) -> Vec<BraintrustError>;
+    async fn finish(self: Box<Self>, result: &mut EvalResult<I, O, E>) -> Vec<BraintrustError>;
 }
 
 /// The scores a scorer contributed after validation, and its failures.
@@ -97,18 +101,23 @@ pub(crate) struct ScorerOutcome<'a> {
     pub end_time: f64,
 }
 
-struct CaseOutcome<I, O> {
-    result: EvalResult<I, O>,
+struct CaseOutcome<I, O, E> {
+    result: EvalResult<I, O, E>,
     failures: Vec<BraintrustError>,
 }
 
 pub(crate) struct EvalExecutor;
 impl EvalExecutor {
-    pub async fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-        plan: EvalPlan<I, O>,
-        mut recorder: Option<&mut dyn EvalRecorder<I, O>>,
-        reporter: &mut dyn EvalReporter<I, O>,
-    ) -> std::result::Result<EvalSummary<I, O>, EvalRunError<I, O>> {
+    pub async fn run<I, O, E>(
+        plan: EvalPlan<I, O, E>,
+        mut recorder: Option<&mut dyn EvalRecorder<I, O, E>>,
+        reporter: &mut dyn EvalReporter<I, O, E>,
+    ) -> std::result::Result<EvalSummary<I, O, E>, EvalRunError<I, O, E>>
+    where
+        I: Send + Sync + 'static,
+        O: Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
         let mut reporter = ReporterSession::new(reporter);
         reporter.started(&plan.name);
 
@@ -175,7 +184,7 @@ impl EvalExecutor {
                     break;
                 }
             };
-            EvalPlan::apply_context(&plan.metadata, &plan.tags, &mut case);
+            EvalPlan::<I, O, E>::apply_context(&plan.metadata, &plan.tags, &mut case);
             let index = case_count;
             case_count += 1;
             let definition = &plan.definition;
@@ -208,7 +217,7 @@ impl EvalExecutor {
         }
         results.sort_unstable_by_key(|(index, _)| *index);
         let results: Vec<_> = results.into_iter().map(|(_, result)| result).collect();
-        let score_stats = EvalSummary::<I, O>::compute_stats(&results);
+        let score_stats = EvalSummary::<I, O, E>::compute_stats(&results);
         let successful_cases = results
             .iter()
             .filter(|result| result.errors.is_empty())
@@ -236,12 +245,17 @@ impl EvalExecutor {
         }
     }
 
-    async fn run_case<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-        case: Case<I, O>,
-        definition: &EvalDefinition<I, O>,
-        recorder: Option<&dyn EvalRecorder<I, O>>,
+    async fn run_case<I, O, E>(
+        case: Case<I, E>,
+        definition: &EvalDefinition<I, O, E>,
+        recorder: Option<&dyn EvalRecorder<I, O, E>>,
         index: usize,
-    ) -> CaseOutcome<I, O> {
+    ) -> CaseOutcome<I, O, E>
+    where
+        I: Send + Sync + 'static,
+        O: Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
         let mut failures = Vec::new();
         let recording = if let Some(recorder) = recorder {
             match recorder.start(index, &case).await {
@@ -261,12 +275,12 @@ impl EvalExecutor {
         CaseOutcome { result, failures }
     }
 
-    fn collect<I, O>(
+    fn collect<I, O, E>(
         index: usize,
-        outcome: CaseOutcome<I, O>,
-        results: &mut Vec<(usize, EvalResult<I, O>)>,
+        outcome: CaseOutcome<I, O, E>,
+        results: &mut Vec<(usize, EvalResult<I, O, E>)>,
         failures: &mut Vec<EvalRunFailure>,
-        reporter: &mut ReporterSession<'_, I, O>,
+        reporter: &mut ReporterSession<'_, I, O, E>,
     ) {
         failures.extend(
             outcome

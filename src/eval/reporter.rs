@@ -37,25 +37,27 @@ pub enum ReportStage {
 /// Computation and recording continue; the completion reports a `Reporting`
 /// failure with the computed summary in `EvalRunError::partial`. Reporter panics
 /// are re-raised when the completion is awaited.
-pub trait EvalReporter<I, O>: Send {
+///
+/// `E` is the expected value's type, which defaults to the output type.
+pub trait EvalReporter<I, O, E = O>: Send {
     fn started(&mut self, _name: &str) -> Result<(), ReportError> {
         Ok(())
     }
     fn case_finished(
         &mut self,
         _index: usize,
-        _result: &EvalResult<I, O>,
+        _result: &EvalResult<I, O, E>,
     ) -> Result<(), ReportError> {
         Ok(())
     }
-    fn finished(&mut self, _summary: &EvalSummary<I, O>) -> Result<(), ReportError> {
+    fn finished(&mut self, _summary: &EvalSummary<I, O, E>) -> Result<(), ReportError> {
         Ok(())
     }
 }
 
 /// Suppress all progress and result output.
 pub struct SilentReporter;
-impl<I, O> EvalReporter<I, O> for SilentReporter {}
+impl<I, O, E> EvalReporter<I, O, E> for SilentReporter {}
 
 /// Human-readable progress on stdout and case errors on stderr.
 pub struct TerminalReporter {
@@ -78,7 +80,7 @@ impl TerminalReporter {
         }
     }
 }
-impl<I, O> EvalReporter<I, O> for TerminalReporter {
+impl<I, O, E> EvalReporter<I, O, E> for TerminalReporter {
     fn started(&mut self, name: &str) -> Result<(), ReportError> {
         writeln!(self.output, "Running evaluation: {name}")?;
         Ok(())
@@ -86,7 +88,7 @@ impl<I, O> EvalReporter<I, O> for TerminalReporter {
     fn case_finished(
         &mut self,
         index: usize,
-        result: &EvalResult<I, O>,
+        result: &EvalResult<I, O, E>,
     ) -> Result<(), ReportError> {
         let scores = result
             .scores
@@ -103,7 +105,7 @@ impl<I, O> EvalReporter<I, O> for TerminalReporter {
         }
         Ok(())
     }
-    fn finished(&mut self, summary: &EvalSummary<I, O>) -> Result<(), ReportError> {
+    fn finished(&mut self, summary: &EvalSummary<I, O, E>) -> Result<(), ReportError> {
         writeln!(self.output, "\nEvaluation results:")?;
         writeln!(self.output, "Total cases: {}", summary.total_cases)?;
         writeln!(self.output, "Successful: {}", summary.successful_cases)?;
@@ -142,8 +144,10 @@ impl<W> JsonlReporter<W> {
         Self { writer }
     }
 }
-impl<I: Serialize, O: Serialize, W: Write + Send> EvalReporter<I, O> for JsonlReporter<W> {
-    fn finished(&mut self, summary: &EvalSummary<I, O>) -> Result<(), ReportError> {
+impl<I: Serialize, O: Serialize, E: Serialize, W: Write + Send> EvalReporter<I, O, E>
+    for JsonlReporter<W>
+{
+    fn finished(&mut self, summary: &EvalSummary<I, O, E>) -> Result<(), ReportError> {
         // One write per record, so a locked writer such as stdout never
         // interleaves another run's output inside a line.
         let mut line = serde_json::to_vec(summary)?;
@@ -156,12 +160,12 @@ impl<I: Serialize, O: Serialize, W: Write + Send> EvalReporter<I, O> for JsonlRe
 
 /// Keep reporting failures out of the scheduler's stop-reading condition.
 /// Disable after the first error so broken output cannot accumulate errors per case.
-pub(crate) struct ReporterSession<'a, I, O> {
-    reporter: Option<&'a mut dyn EvalReporter<I, O>>,
+pub(crate) struct ReporterSession<'a, I, O, E> {
+    reporter: Option<&'a mut dyn EvalReporter<I, O, E>>,
     failure: Option<EvalRunFailure>,
 }
-impl<'a, I, O> ReporterSession<'a, I, O> {
-    pub fn new(reporter: &'a mut dyn EvalReporter<I, O>) -> Self {
+impl<'a, I, O, E> ReporterSession<'a, I, O, E> {
+    pub fn new(reporter: &'a mut dyn EvalReporter<I, O, E>) -> Self {
         Self {
             reporter: Some(reporter),
             failure: None,
@@ -188,13 +192,13 @@ impl<'a, I, O> ReporterSession<'a, I, O> {
             self.observe(outcome, ReportStage::Started, None);
         }
     }
-    pub fn case_finished(&mut self, index: usize, result: &EvalResult<I, O>) {
+    pub fn case_finished(&mut self, index: usize, result: &EvalResult<I, O, E>) {
         if let Some(reporter) = self.reporter.as_mut() {
             let outcome = reporter.case_finished(index, result);
             self.observe(outcome, ReportStage::CaseFinished, Some(index));
         }
     }
-    pub fn finished(&mut self, summary: &EvalSummary<I, O>) -> Option<EvalRunFailure> {
+    pub fn finished(&mut self, summary: &EvalSummary<I, O, E>) -> Option<EvalRunFailure> {
         if let Some(reporter) = self.reporter.as_mut() {
             let outcome = reporter.finished(summary);
             self.observe(outcome, ReportStage::Finished, None);
