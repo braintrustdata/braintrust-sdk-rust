@@ -4,12 +4,17 @@ use std::marker::PhantomData;
 
 use anyhow::Result;
 
+use super::into_scores::IntoScores;
 use super::types::{Score, ScorerArgs, Scores};
 
 /// Scorer trait for evaluating task outputs
 ///
 /// Scorers compare the task output against expected values and produce numeric scores.
 /// Callback errors use `anyhow::Result` to preserve application error causes.
+///
+/// Implementations return normalized [`Scores`]. Closures passed to
+/// [`scorer`] or [`SyncFnScorer`] may instead return any [`IntoScores`] value,
+/// such as a bare `f64` named after the scorer.
 ///
 /// Evaluation runs check every returned score before using it. Values must be
 /// finite and between 0 and 1, names must not be blank, and a name may appear
@@ -41,19 +46,36 @@ pub trait Scorer<I, O, E = O>: Send + Sync {
 
 /// Supply type context for a named async scoring closure. The returned tuple
 /// directly implements [`Scorer`]; names may be borrowed or owned strings.
-pub fn scorer<I, O, E, N, F>(name: N, callback: F) -> (N, F)
+///
+/// The closure's future resolves to `anyhow::Result<T>` for any
+/// [`IntoScores`] value `T`, so it can return a bare number named after the
+/// scorer, an optional number where `None` records no score, or named
+/// [`Score`]s.
+///
+/// ```
+/// use braintrust_sdk_rust::eval::{scorer, Scorer, ScorerArgs};
+/// let length: Box<dyn Scorer<String, String>> = Box::new(scorer(
+///     "length",
+///     |args: ScorerArgs<'_, String, String>| {
+///         Box::pin(async move { Ok(if args.output().len() < 10 { 1.0 } else { 0.0 }) })
+///     },
+/// ));
+/// ```
+pub fn scorer<I, O, E, N, F, T>(name: N, callback: F) -> (N, F)
 where
     N: AsRef<str> + Send + Sync,
-    F: for<'a> Fn(ScorerArgs<'a, I, O, E>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
+    F: for<'a> Fn(ScorerArgs<'a, I, O, E>) -> BoxFuture<'a, Result<T>> + Send + Sync,
+    T: IntoScores,
 {
     (name, callback)
 }
 
 #[async_trait]
-impl<I, O, E, N, F> Scorer<I, O, E> for (N, F)
+impl<I, O, E, N, F, T> Scorer<I, O, E> for (N, F)
 where
     N: AsRef<str> + Send + Sync,
-    F: for<'a> Fn(ScorerArgs<'a, I, O, E>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
+    F: for<'a> Fn(ScorerArgs<'a, I, O, E>) -> BoxFuture<'a, Result<T>> + Send + Sync,
+    T: IntoScores,
     I: Send + Sync,
     O: Send + Sync,
     E: Send + Sync,
@@ -63,28 +85,30 @@ where
     }
 
     async fn score(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
-        (self.1)(args).await
+        let value = (self.1)(args).await?;
+        Ok(value.into_scores(self.name()))
     }
 }
 
 /// Wrapper for sync scoring functions
 ///
+/// The function returns `anyhow::Result<T>` for any [`IntoScores`] value `T`,
+/// such as a bare number named after the scorer or a list of named scores.
+///
 /// Evaluation runs isolate this callback from the delivery runtime's blocking pool.
 /// Direct calls to `Scorer::score` execute the callback on the calling thread.
-pub struct SyncFnScorer<I, O, F, E = O>
-where
-    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<Scores> + Send + Sync,
-{
+pub struct SyncFnScorer<I, O, F, E = O> {
     name: String,
     func: F,
     _phantom: PhantomData<(I, O, E)>,
 }
 
-impl<I, O, F, E> SyncFnScorer<I, O, F, E>
-where
-    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<Scores> + Send + Sync,
-{
-    pub fn new(name: impl Into<String>, func: F) -> Self {
+impl<I, O, F, E> SyncFnScorer<I, O, F, E> {
+    pub fn new<T>(name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(ScorerArgs<'_, I, O, E>) -> Result<T> + Send + Sync,
+        T: IntoScores,
+    {
         Self {
             name: name.into(),
             func,
@@ -94,9 +118,10 @@ where
 }
 
 #[async_trait]
-impl<I, O, E, F> Scorer<I, O, E> for SyncFnScorer<I, O, F, E>
+impl<I, O, E, F, T> Scorer<I, O, E> for SyncFnScorer<I, O, F, E>
 where
-    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<Scores> + Send + Sync,
+    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<T> + Send + Sync,
+    T: IntoScores,
     I: Send + Sync,
     O: Send + Sync,
     E: Send + Sync,
@@ -114,7 +139,7 @@ where
     }
 
     fn score_blocking(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
-        (self.func)(args)
+        Ok((self.func)(args)?.into_scores(&self.name))
     }
 }
 

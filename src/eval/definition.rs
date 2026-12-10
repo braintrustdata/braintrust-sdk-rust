@@ -72,11 +72,8 @@ where
     ///     vec![Box::new(SyncFnScorer::new(
     ///         "label",
     ///         |args: ScorerArgs<'_, String, Answer, String>| {
-    ///             Ok(vec![match args.expected() {
-    ///                 Some(label) if *label == args.output().label => Score::new("label", 1.0),
-    ///                 Some(_) => Score::new("label", 0.0),
-    ///                 None => Score::skipped("label"),
-    ///             }])
+    ///             // A number is named after the scorer; `None` skips the case.
+    ///             Ok(args.expected().map(|label| f64::from(*label == args.output().label)))
     ///         },
     ///     ))],
     /// )?;

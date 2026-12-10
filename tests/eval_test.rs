@@ -189,7 +189,7 @@ async fn recorded_scorer_failure_keeps_valid_scores_and_finishes_the_case() {
     let execute = |options| client.clone().eval(options);
     let scorers: Vec<Box<dyn Scorer<String, String>>> = vec![
         Box::new(ExactMatch::new()),
-        Box::new(SyncFnScorer::new("broken", |_| {
+        Box::new(SyncFnScorer::new("broken", |_| -> anyhow::Result<f64> {
             anyhow::bail!("scoring failed")
         })),
     ];
@@ -905,7 +905,7 @@ async fn recorded_scorers_get_their_own_spans_beneath_the_case() {
         })
     });
     let failing = scorer("failing", |_: ScorerArgs<'_, usize, usize>| {
-        Box::pin(async { anyhow::bail!("judge unavailable") })
+        Box::pin(async { Err::<f64, _>(anyhow::anyhow!("judge unavailable")) })
     });
     let summary = client
         .eval(

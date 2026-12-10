@@ -115,6 +115,26 @@ assert_eq!(summary.results()[0].output(), Some(&6));
 # }
 ```
 
+Scoring closures passed to `scorer` or `SyncFnScorer` may return a bare `f64`
+(named after the scorer), an `Option<f64>` where `None` records no score, a
+`Score`, or a list of named scores. Any type implementing `eval::IntoScores`
+works, and every value must be finite and between 0 and 1.
+
+```rust,no_run
+use braintrust_sdk_rust::eval::{Score, ScorerArgs, SyncFnScorer};
+
+let exact = SyncFnScorer::new("exact", |args: ScorerArgs<'_, String, String>| {
+    Ok(args.expected().map(|expected| f64::from(expected == args.output())))
+});
+let detailed = SyncFnScorer::new("detailed", |args: ScorerArgs<'_, String, String>| {
+    let length = args.output().len();
+    Ok(vec![
+        Score::new("short", f64::from(length < 20)),
+        Score::new("nonempty", f64::from(length > 0)),
+    ])
+});
+```
+
 Expected values have the output's type by default. `EvalDefinition::with_expected`
 accepts a different expected type, such as a string label scored against a
 structured answer; it carries through cases, task hooks, scorers, results and
