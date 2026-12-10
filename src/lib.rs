@@ -16,6 +16,7 @@ mod project;
 mod resolution;
 mod runtime;
 mod scheduler;
+mod score;
 mod service;
 mod span;
 mod span_components;
@@ -49,6 +50,7 @@ pub use logger::{
     DEFAULT_APP_URL,
 };
 pub use logs3::{Logs3BatchUploader, Logs3UploadResult};
+pub use score::InvalidScore;
 pub use span::{SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginBuilder, SpanOriginEnvironment};
 pub use span_components::{project_logs_identifier, ProjectLogsIdentifier, SpanComponents};
 pub use stream::{

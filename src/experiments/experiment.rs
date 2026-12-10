@@ -111,6 +111,10 @@ impl<
     ///
     /// Returns the span ID which can be used with `log_feedback()`.
     ///
+    /// An event with an invalid score is rejected when this is called with
+    /// [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore);
+    /// no span is created and nothing is queued.
+    ///
     /// # Panics
     ///
     /// Panics if `start_span()` has already been called on this experiment,
@@ -121,6 +125,11 @@ impl<
                 "Cannot use log() after start_span() has been called. \
                  Use start_span() consistently or log() consistently, but not both."
             );
+        }
+        if let Err(invalid) = event.check_scores() {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            return crate::Completion::rejected(error.into());
         }
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
@@ -229,11 +238,19 @@ impl<
     /// Log feedback on an existing span/record.
     ///
     /// Use this to add scores, comments, or other feedback after the initial log.
+    /// Feedback with an invalid score is rejected when this is called with
+    /// [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore),
+    /// and nothing from it is queued.
     pub fn log_feedback(
         &self,
         id: &str,
         feedback: Feedback,
     ) -> crate::Completion<(), crate::BraintrustError> {
+        if let Err(invalid) = feedback.check_scores() {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            return crate::Completion::rejected(error.into());
+        }
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
@@ -539,12 +556,20 @@ impl<
     /// Update an existing span by ID, merging new data with existing data.
     ///
     /// This is useful for adding information to a span after it has been created,
-    /// such as adding scores or metadata computed later.
+    /// such as adding scores or metadata computed later. An update with an
+    /// invalid score is rejected when this is called with
+    /// [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore),
+    /// and nothing from it is queued.
     pub fn update_span(
         &self,
         id: &str,
         event: SpanLog,
     ) -> crate::Completion<(), crate::BraintrustError> {
+        if let Err(invalid) = event.check_scores() {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            return crate::Completion::rejected(error.into());
+        }
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),

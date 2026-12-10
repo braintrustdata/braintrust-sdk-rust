@@ -84,9 +84,10 @@ mod submission;
 mod task;
 mod types;
 
+pub use crate::score::InvalidScore;
 pub use cli_session::{BtEvalError, BtFinishError, BtInitError};
 pub use definition::EvalDefinition;
-pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure, InvalidScore};
+pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure};
 
 // Re-export public API
 pub use bt_runner::{summary_to_value, BtEvalRunner};
