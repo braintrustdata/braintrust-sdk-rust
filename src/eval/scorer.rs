@@ -15,8 +15,11 @@ use super::types::{Score, ScorerArgs, Scores};
 /// finite and between 0 and 1, names must not be blank, and a name may appear
 /// only once per case. Rejected scores are reported as this scorer's
 /// [`InvalidScore`](super::InvalidScore) failures; the case keeps its other scores.
+///
+/// `E` is the expected value's type. It defaults to the output type, and may
+/// differ from it, for example a string label compared with a structured answer.
 #[async_trait]
-pub trait Scorer<I, O>: Send + Sync {
+pub trait Scorer<I, O, E = O>: Send + Sync {
     /// Name of this scorer (used in results)
     fn name(&self) -> &str;
 
@@ -28,37 +31,38 @@ pub trait Scorer<I, O>: Send + Sync {
 
     /// Synchronous callback body used when `is_blocking()` returns true.
     /// The evaluation runner calls this on an isolated blocking pool.
-    fn score_blocking(&self, _args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+    fn score_blocking(&self, _args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
         anyhow::bail!("scorer has no synchronous callback")
     }
 
     /// Score the output
-    async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores>;
+    async fn score(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores>;
 }
 
 /// Supply type context for a named async scoring closure. The returned tuple
 /// directly implements [`Scorer`]; names may be borrowed or owned strings.
-pub fn scorer<I, O, N, F>(name: N, callback: F) -> (N, F)
+pub fn scorer<I, O, E, N, F>(name: N, callback: F) -> (N, F)
 where
     N: AsRef<str> + Send + Sync,
-    F: for<'a> Fn(ScorerArgs<'a, I, O>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
+    F: for<'a> Fn(ScorerArgs<'a, I, O, E>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
 {
     (name, callback)
 }
 
 #[async_trait]
-impl<I, O, N, F> Scorer<I, O> for (N, F)
+impl<I, O, E, N, F> Scorer<I, O, E> for (N, F)
 where
     N: AsRef<str> + Send + Sync,
-    F: for<'a> Fn(ScorerArgs<'a, I, O>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
+    F: for<'a> Fn(ScorerArgs<'a, I, O, E>) -> BoxFuture<'a, Result<Scores>> + Send + Sync,
     I: Send + Sync,
     O: Send + Sync,
+    E: Send + Sync,
 {
     fn name(&self) -> &str {
         self.0.as_ref()
     }
 
-    async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+    async fn score(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
         (self.1)(args).await
     }
 }
@@ -67,18 +71,18 @@ where
 ///
 /// Evaluation runs isolate this callback from the delivery runtime's blocking pool.
 /// Direct calls to `Scorer::score` execute the callback on the calling thread.
-pub struct SyncFnScorer<I, O, F>
+pub struct SyncFnScorer<I, O, F, E = O>
 where
-    F: Fn(ScorerArgs<'_, I, O>) -> Result<Scores> + Send + Sync,
+    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<Scores> + Send + Sync,
 {
     name: String,
     func: F,
-    _phantom: PhantomData<(I, O)>,
+    _phantom: PhantomData<(I, O, E)>,
 }
 
-impl<I, O, F> SyncFnScorer<I, O, F>
+impl<I, O, F, E> SyncFnScorer<I, O, F, E>
 where
-    F: Fn(ScorerArgs<'_, I, O>) -> Result<Scores> + Send + Sync,
+    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<Scores> + Send + Sync,
 {
     pub fn new(name: impl Into<String>, func: F) -> Self {
         Self {
@@ -90,11 +94,12 @@ where
 }
 
 #[async_trait]
-impl<I, O, F> Scorer<I, O> for SyncFnScorer<I, O, F>
+impl<I, O, E, F> Scorer<I, O, E> for SyncFnScorer<I, O, F, E>
 where
-    F: Fn(ScorerArgs<'_, I, O>) -> Result<Scores> + Send + Sync,
+    F: Fn(ScorerArgs<'_, I, O, E>) -> Result<Scores> + Send + Sync,
     I: Send + Sync,
     O: Send + Sync,
+    E: Send + Sync,
 {
     fn is_blocking(&self) -> bool {
         true
@@ -104,16 +109,21 @@ where
         &self.name
     }
 
-    async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+    async fn score(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
         self.score_blocking(args)
     }
 
-    fn score_blocking(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+    fn score_blocking(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
         (self.func)(args)
     }
 }
 
-/// Built-in scorer: Exact match between output and expected
+/// Built-in scorer: Exact match between output and expected.
+///
+/// Scores 1 when `expected == output` and 0 otherwise. The expected type may
+/// differ from the output type when it implements `PartialEq<O>`, such as a
+/// [`serde_json::Value`] compared with a `String`. Cases without an expected
+/// value are skipped.
 pub struct ExactMatch {
     name: String,
 }
@@ -137,9 +147,10 @@ impl Default for ExactMatch {
 }
 
 #[async_trait]
-impl<I, O> Scorer<I, O> for ExactMatch
+impl<I, O, E> Scorer<I, O, E> for ExactMatch
 where
-    O: PartialEq + Send + Sync,
+    E: PartialEq<O> + Send + Sync,
+    O: Send + Sync,
     I: Send + Sync,
 {
     fn is_blocking(&self) -> bool {
@@ -150,11 +161,11 @@ where
         &self.name
     }
 
-    async fn score(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+    async fn score(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
         self.score_blocking(args)
     }
 
-    fn score_blocking(&self, args: ScorerArgs<'_, I, O>) -> Result<Scores> {
+    fn score_blocking(&self, args: ScorerArgs<'_, I, O, E>) -> Result<Scores> {
         // Without an expected value there is nothing to compare against.
         let score = match args.expected {
             Some(expected) if expected == args.output => Score::new(self.name.clone(), 1.0),
@@ -168,7 +179,8 @@ where
 /// Built-in scorer: Levenshtein similarity for string comparison.
 ///
 /// Scores `1 - distance / max(len(output), len(expected))`, so identical
-/// strings score 1. Cases without an expected value are skipped.
+/// strings score 1. Output and expected values are both `String`. Cases
+/// without an expected value are skipped.
 pub struct LevenshteinScorer {
     name: String,
 }
@@ -264,8 +276,8 @@ where
 /// Built-in scorer: Numeric difference for numeric outputs
 ///
 /// Scores `1 - |output - expected| / (|output| + |expected|)`, so equal values
-/// score 1 and values of opposite sign score 0. Cases without an expected value
-/// are skipped.
+/// score 1 and values of opposite sign score 0. Output and expected values are
+/// both `f64`. Cases without an expected value are skipped.
 pub struct NumericDiffScorer {
     name: String,
 }
@@ -415,8 +427,14 @@ mod tests {
     async fn built_in_scorers_skip_cases_without_an_expected_value() {
         let input = "input".to_string();
         let text = "text".to_string();
+        // ExactMatch accepts any comparable expected type, so name it when absent.
         let exact = ExactMatch::new()
-            .score(ScorerArgs::builder().input(&input).output(&text).build())
+            .score(
+                ScorerArgs::<String, String>::builder()
+                    .input(&input)
+                    .output(&text)
+                    .build(),
+            )
             .await
             .unwrap();
         let levenshtein = LevenshteinScorer::new()

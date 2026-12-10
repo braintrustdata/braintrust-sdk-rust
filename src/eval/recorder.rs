@@ -131,13 +131,20 @@ fn serialize<T: Serialize>(
     }
 }
 #[async_trait]
-impl<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static> EvalRecorder<I, O>
-    for BraintrustRecorder
+impl<I, O, E> EvalRecorder<I, O, E> for BraintrustRecorder
+where
+    I: Serialize + Send + Sync + 'static,
+    O: Serialize + Send + Sync + 'static,
+    E: Serialize + Send + Sync + 'static,
 {
     async fn prepare(&mut self, dataset: Option<&DatasetVersionRef>) -> Result<()> {
         self.initialize(dataset).await
     }
-    async fn start(&self, index: usize, case: &Case<I, O>) -> Result<Box<dyn CaseRecording<I, O>>> {
+    async fn start(
+        &self,
+        index: usize,
+        case: &Case<I, E>,
+    ) -> Result<Box<dyn CaseRecording<I, O, E>>> {
         let ready = self.ready.as_ref().ok_or_else(|| {
             BraintrustError::Background("evaluation recorder is not initialized".into())
         })?;
@@ -207,8 +214,11 @@ impl<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>
     }
 }
 #[async_trait]
-impl<I: Serialize + Send + Sync, O: Serialize + Send + Sync> CaseRecording<I, O>
-    for BraintrustCase
+impl<I, O, E> CaseRecording<I, O, E> for BraintrustCase
+where
+    I: Serialize + Send + Sync,
+    O: Serialize + Send + Sync,
+    E: Serialize + Send + Sync,
 {
     fn span(&self) -> Option<&SpanHandle> {
         Some(&self.span)
@@ -282,7 +292,7 @@ impl<I: Serialize + Send + Sync, O: Serialize + Send + Sync> CaseRecording<I, O>
         }
         self.finish_operation(span, log.build(), Some(outcome.end_time));
     }
-    async fn finish(mut self: Box<Self>, result: &mut EvalResult<I, O>) -> Vec<BraintrustError> {
+    async fn finish(mut self: Box<Self>, result: &mut EvalResult<I, O, E>) -> Vec<BraintrustError> {
         match self.span.export() {
             Ok(export) => result.span_id = export.span_id,
             Err(error) => self.failures.push(error),

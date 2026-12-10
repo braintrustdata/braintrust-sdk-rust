@@ -22,9 +22,14 @@ use serde::Serialize;
 /// # Ok(())
 /// # }
 /// ```
-pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-    mut options: EvalOpts<I, O>,
-) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
+pub fn run<I, O, E>(
+    mut options: EvalOpts<I, O, E>,
+) -> Completion<EvalSummary<I, O, E>, EvalRunError<I, O, E>>
+where
+    I: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
     let reporter = options.take_reporter();
     let plan = match EvalPlan::new(options) {
         Ok(plan) => plan,
@@ -37,10 +42,16 @@ pub fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
 
 impl BraintrustClient {
     /// Submit a recorded evaluation through this client's shared reporting service.
-    pub fn eval<I: Serialize + Send + Sync + 'static, O: Serialize + Send + Sync + 'static>(
+    /// Inputs, outputs and expected values are serialized as their own types.
+    pub fn eval<I, O, E>(
         &self,
-        mut options: EvalOpts<I, O>,
-    ) -> Completion<EvalSummary<I, O>, EvalRunError<I, O>> {
+        mut options: EvalOpts<I, O, E>,
+    ) -> Completion<EvalSummary<I, O, E>, EvalRunError<I, O, E>>
+    where
+        I: Serialize + Send + Sync + 'static,
+        O: Serialize + Send + Sync + 'static,
+        E: Serialize + Send + Sync + 'static,
+    {
         let reporter = options.take_reporter();
         submission::recorded(self.clone(), options, reporter, || {
             Ok((std::future::ready(Ok(())), std::future::ready, |_| {}))

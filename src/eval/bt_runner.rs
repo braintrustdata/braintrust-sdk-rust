@@ -180,7 +180,7 @@ struct SseReporter {
 }
 // The runner emits the closing event after it knows the complete run outcome.
 // A failed start write is reported then, with the start stage.
-impl<I, O> EvalReporter<I, O> for SseReporter {
+impl<I, O, E> EvalReporter<I, O, E> for SseReporter {
     fn started(&mut self, name: &str) -> std::result::Result<(), ReportError> {
         self.sse.queue("start", &json!({"name": name}));
         self.started.store(true, SeqCst);
@@ -367,14 +367,15 @@ impl BtEvalRunner {
     /// results, and queued/later evaluations are skipped. Otherwise failures mark
     /// `all_passed()` false and the session continues, as with the CLI protocol.
     /// Admission/configuration errors are still reported synchronously on the token.
-    pub fn eval<I, O>(
+    pub fn eval<I, O, E>(
         &mut self,
         project: &str,
-        mut opts: EvalOpts<I, O>,
-    ) -> Completion<(), BtEvalError<I, O>>
+        mut opts: EvalOpts<I, O, E>,
+    ) -> Completion<(), BtEvalError<I, O, E>>
     where
         I: Serialize + Send + Sync + 'static,
         O: Serialize + Send + Sync + 'static,
+        E: Serialize + Send + Sync + 'static,
     {
         if !self.passes_filter(&opts.name) {
             return ready(());
@@ -394,7 +395,7 @@ impl BtEvalRunner {
         // Set once the start event is queued, so a run that never publishes
         // still closes its SSE entry.
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reporter: RunReporter<I, O> = if let Some(sse) = &self.sse {
+        let reporter: RunReporter<I, O, E> = if let Some(sse) = &self.sse {
             Box::new(SseReporter {
                 sse: sse.clone(),
                 started: started.clone(),
@@ -408,7 +409,7 @@ impl BtEvalRunner {
         let sse = self.sse.clone();
         let terminate = self.config.terminate_on_failure;
         let make = || {
-            let (previous, ticket) = session.reserve::<I, O>()?;
+            let (previous, ticket) = session.reserve::<I, O, E>()?;
             let sequence = ticket.sequence();
             let before = async move {
                 previous.await;
@@ -421,8 +422,8 @@ impl BtEvalRunner {
             let outcome_session = self.session.clone();
             let closing = sse.clone();
             let after = move |outcome: std::result::Result<
-                EvalSummary<I, O>,
-                BtEvalError<I, O>,
+                EvalSummary<I, O, E>,
+                BtEvalError<I, O, E>,
             >| async move {
                 let outcome = match (outcome, &sse) {
                     (Ok(summary), Some(sse)) => {
@@ -564,10 +565,11 @@ impl BtEvalRunner {
 /// Serialize an [`EvalSummary`] in a way compatible with the SSE summary event.
 ///
 /// Serialization failures are returned with their cause; no null placeholder is emitted.
-pub fn summary_to_value<I, O>(summary: &EvalSummary<I, O>) -> serde_json::Result<Value>
+pub fn summary_to_value<I, O, E>(summary: &EvalSummary<I, O, E>) -> serde_json::Result<Value>
 where
     I: Serialize,
     O: Serialize,
+    E: Serialize,
 {
     serde_json::to_value(summary)
 }
