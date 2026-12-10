@@ -756,6 +756,101 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         completion
     }
 
+    /// Log feedback on this span's row, including after the span has ended.
+    ///
+    /// Scores, expected and tags are merged into the row without changing its
+    /// span, root span or parents, and a comment is recorded as a comment on
+    /// it; see [`Feedback`](crate::Feedback). Feedback with an invalid score
+    /// or nothing to record is rejected when this is called, and nothing from
+    /// it is queued. Otherwise its rows are admitted together, after writes
+    /// reserved earlier on the same client such as an update still waiting
+    /// for login, and the completion resolves once they are admitted. The
+    /// span keeps the feedback's scores, expected and tags, so a later
+    /// [`log`](Self::log) or [`end`](Self::end) does not undo them. Use
+    /// [`flush`](Self::flush) to wait for delivery.
+    pub fn log_feedback(
+        &self,
+        feedback: crate::Feedback,
+    ) -> crate::Completion<(), crate::BraintrustError>
+    where
+        S: 'static,
+    {
+        if let Err(error) = feedback.validate() {
+            if let crate::BraintrustError::InvalidScore(invalid) = &error {
+                self.submitter
+                    .report_rejected(&crate::WriteError::InvalidScore(invalid.clone()));
+            }
+            return crate::Completion::rejected(error);
+        }
+        let reservation = match self.submitter.reserve_pending(feedback.row_count()) {
+            Ok(reservation) => reservation,
+            Err(error) => return crate::Completion::rejected(error),
+        };
+        let Some(reservation) = reservation else {
+            return match self.publish_feedback(None, feedback) {
+                Ok(()) => crate::Completion::finished(Ok(())),
+                Err(error) => crate::Completion::rejected(error),
+            };
+        };
+        let span = self.clone();
+        crate::operation::submit(async move {
+            // Queue after writes reserved before this call, so an earlier
+            // update cannot land after this feedback and overwrite it.
+            reservation.wait_turn().await?;
+            span.publish_feedback(Some(reservation), feedback)
+        })
+    }
+
+    fn publish_feedback(
+        &self,
+        reservation: Option<crate::logger::pending_auth::Reservation>,
+        feedback: crate::Feedback,
+    ) -> std::result::Result<(), crate::BraintrustError> {
+        let scores = feedback.scores.clone();
+        let expected = feedback.expected.clone().filter(|value| !value.is_null());
+        let tags = feedback.tags.clone();
+        // Hold the span until the rows are admitted, so a snapshot from `log`
+        // or `end` cannot be queued between them and the span taking the
+        // feedback's values. Lock it before the reservation publishes, the
+        // same order `log` and `end` take the span and the pending writes.
+        let inner = self
+            .inner
+            .lock()
+            .expect("span mutex should not be poisoned");
+        crate::feedback::publish_with(
+            &*self.submitter,
+            reservation,
+            move || {
+                let target = crate::feedback::FeedbackTarget {
+                    row_id: self.row_id.clone(),
+                    org_id: inner.org_id.clone(),
+                    org_name: inner.org_name.clone(),
+                    project_name: inner.project_name.clone(),
+                    span_components: None,
+                };
+                Ok((
+                    self.credential.clone(),
+                    self.parent_info.clone(),
+                    feedback.into_payloads(target),
+                    inner,
+                ))
+            },
+            |mut inner| {
+                if let Some(scores) = scores {
+                    inner.feedback_scores.extend(scores.clone());
+                    inner.scores.extend(scores);
+                }
+                if let Some(expected) = expected {
+                    inner.feedback_expected = Some(expected.clone());
+                    inner.expected = Some(expected);
+                }
+                if let Some(tags) = tags {
+                    inner.tags.extend(tags);
+                }
+            },
+        )
+    }
+
     /// Flush all queued span data through to Braintrust.
     ///
     /// This does not create a new queued span update. Call [`SpanHandle::log`] or
@@ -898,6 +993,16 @@ impl<S: SpanSubmitter> SpanHandle<S> {
 }
 
 fn apply_span_log_to_data(inner: &mut SpanData, event: SpanLog) {
+    // A later log of a field supersedes feedback on it.
+    if let Some(scores) = &event.scores {
+        for name in scores.keys() {
+            inner.feedback_scores.remove(name);
+        }
+    }
+    if event.expected.is_some() {
+        inner.feedback_expected = None;
+    }
+
     macro_rules! replace_if_some {
         ($($field:ident),* $(,)?) => {
             $(
@@ -974,6 +1079,11 @@ struct SpanData {
     start_time: Option<f64>,
     end_time: Option<f64>,
     propagated_event: Option<Map<String, Value>>,
+    /// Scores and expected set by feedback and not logged on the span since.
+    /// They are newer than the parent's propagated event, so every snapshot
+    /// applies them after it.
+    feedback_scores: HashMap<String, f64>,
+    feedback_expected: Option<Value>,
     dataset_record_origin: Option<crate::types::DatasetRecordOrigin>,
 }
 
@@ -1013,6 +1123,15 @@ impl From<SpanData> for SpanPayload {
 
         if let Some(propagated_event) = data.propagated_event {
             event_data.apply_propagated_event(&propagated_event);
+        }
+        if !data.feedback_scores.is_empty() {
+            event_data
+                .scores
+                .get_or_insert_with(HashMap::new)
+                .extend(data.feedback_scores);
+        }
+        if let Some(expected) = data.feedback_expected {
+            event_data.expected = Some(expected);
         }
 
         if let Some(origin) = data.dataset_record_origin {
