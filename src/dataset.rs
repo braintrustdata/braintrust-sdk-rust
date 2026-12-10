@@ -933,8 +933,8 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
             .unwrap_or_default()
             .as_secs_f64();
         SpanPayload {
-            row_id: row.id.clone(),
-            span_id: Some(row.id),
+            row_id: row.id,
+            position: None,
             is_merge: row.is_merge,
             feedback: None,
             span_components: None,

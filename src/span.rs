@@ -6,14 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use uuid::Uuid;
 
 use crate::error::Result;
+use crate::ids::{RowId, SpanId, TraceId};
 use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
 use crate::span_components::SpanComponents;
 use crate::types::{
-    ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType, SpanPayload, SpanType,
+    accepts_custom_span_attribute, ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType,
+    SpanPayload, SpanPosition, SpanType,
 };
 
 /// Event data for span and experiment logging. All fields are optional.
@@ -152,18 +153,28 @@ impl<S: span_log_builder::State> SpanLogBuilder<S> {
         self
     }
 
-    /// Set the full `span_attributes` passthrough map (the `extra` fields alongside
-    /// name/type/purpose). Replaces any extras set by prior calls.
-    pub fn span_attributes(mut self, extra: HashMap<String, Value>) -> Self {
+    /// Set the full custom `span_attributes` map (the fields alongside
+    /// name/type/purpose). Replaces any custom attributes set by prior calls.
+    ///
+    /// Keys `name`, `type` and `purpose` are ignored with a warning: they belong
+    /// to the span's canonical fields. Use [`SpanLogBuilder::name`] to rename a
+    /// span.
+    pub fn span_attributes(mut self, mut extra: HashMap<String, Value>) -> Self {
+        extra.retain(|key, _| accepts_custom_span_attribute(key));
         self.span_attributes_extra = Some(extra);
         self
     }
 
-    /// Add a single arbitrary passthrough key/value to `span_attributes`.
+    /// Add a single custom key/value to `span_attributes`.
+    ///
+    /// Keys `name`, `type` and `purpose` are ignored with a warning, as for
+    /// [`SpanLogBuilder::span_attributes`].
     pub fn span_attribute(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.span_attributes_extra
-            .get_or_insert_with(HashMap::new)
-            .insert(key.into(), value.into());
+        let key = key.into();
+        let extra = self.span_attributes_extra.get_or_insert_with(HashMap::new);
+        if accepts_custom_span_attribute(&key) {
+            extra.insert(key, value.into());
+        }
         self
     }
 }
@@ -265,8 +276,9 @@ pub struct SpanBuilder<S: SpanSubmitter> {
     purpose: Option<String>,
     start_time_override: Option<f64>,
     environment: Option<SpanOriginEnvironment>,
-    span_id_override: Option<String>,
-    row_id_override: Option<String>,
+    span_id_override: Option<SpanId>,
+    root_span_id_override: Option<TraceId>,
+    row_id_override: Option<RowId>,
     span_origin: Option<SpanOrigin>,
     span_attributes_extra: HashMap<String, Value>,
 }
@@ -282,11 +294,12 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
             org_name: self.org_name.clone(),
             project_name: self.project_name.clone(),
             parent_info: self.parent_info.clone(),
-            span_type: self.span_type,
+            span_type: self.span_type.clone(),
             purpose: self.purpose.clone(),
             start_time_override: self.start_time_override,
             environment: self.environment.clone(),
             span_id_override: self.span_id_override.clone(),
+            root_span_id_override: self.root_span_id_override.clone(),
             row_id_override: self.row_id_override.clone(),
             span_origin: self.span_origin.clone(),
             span_attributes_extra: self.span_attributes_extra.clone(),
@@ -431,6 +444,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             start_time_override: None,
             environment: environment.or_else(detected_environment),
             span_id_override: None,
+            root_span_id_override: None,
             row_id_override: None,
             span_origin,
             span_attributes_extra: HashMap::new(),
@@ -442,29 +456,36 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
-    /// Supply a caller-chosen `span_id` for a NEW span instead of a generated one.
+    /// Use a caller-chosen span ID for a NEW span instead of a generated one.
     ///
     /// Use this to deterministically re-create a span (e.g. when replaying a
-    /// journal) so the re-emit references the same span. For a root span (no
-    /// parent), this value also becomes the span's `root_span_id`.
-    ///
-    /// The value is used verbatim. For the most compact base64 `SpanComponents`
-    /// export, use a 16-hex-character (8-byte) string; other strings still
-    /// round-trip correctly via the JSON remainder.
-    pub fn span_id(mut self, span_id: impl Into<String>) -> Self {
-        self.span_id_override = Some(span_id.into());
+    /// journal) so the re-emit references the same span. Generated IDs are
+    /// W3C-form; a legacy ID is written verbatim but cannot be carried in W3C
+    /// trace context.
+    pub fn span_id(mut self, span_id: SpanId) -> Self {
+        self.span_id_override = Some(span_id);
         self
     }
 
-    /// Supply a caller-chosen `row_id` for a NEW span instead of a random UUIDv4.
+    /// Use a caller-chosen trace ID, written as `root_span_id`, for a NEW root
+    /// span instead of a generated one.
+    ///
+    /// This applies only to a root span. A span built with a
+    /// [`ParentSpanInfo::FullSpan`] parent always joins the parent's trace, and
+    /// this value is ignored with a warning.
+    pub fn root_span_id(mut self, root_span_id: TraceId) -> Self {
+        self.root_span_id_override = Some(root_span_id);
+        self
+    }
+
+    /// Use a caller-chosen row ID for a NEW span instead of a random UUIDv4.
     ///
     /// The ID identifies a row within its destination and organization. A new
     /// span's initial write is not a merge and can replace an existing row with
     /// that ID. To merge into an existing row, use
     /// [`BraintrustClient::update_span`](crate::BraintrustClient::update_span).
-    /// Any stable string works; UUIDs encode compactly in `SpanComponents` exports.
-    pub fn row_id(mut self, row_id: impl Into<String>) -> Self {
-        self.row_id_override = Some(row_id.into());
+    pub fn row_id(mut self, row_id: RowId) -> Self {
+        self.row_id_override = Some(row_id);
         self
     }
 
@@ -477,15 +498,25 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
-    /// Add a single arbitrary passthrough key/value to `span_attributes` for spans
-    /// built by this builder. Passthrough values from [`SpanLog`] are merged on top.
+    /// Add a single custom key/value to `span_attributes` for spans built by this
+    /// builder. Custom attributes from [`SpanLog`] are merged on top.
+    ///
+    /// Keys `name`, `type` and `purpose` are ignored with a warning: they belong
+    /// to the span's canonical fields. Use [`SpanBuilder::name`],
+    /// [`SpanBuilder::span_type`] and [`SpanBuilder::purpose`] instead.
     pub fn span_attribute(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.span_attributes_extra.insert(key.into(), value.into());
+        let key = key.into();
+        if accepts_custom_span_attribute(&key) {
+            self.span_attributes_extra.insert(key, value.into());
+        }
         self
     }
 
-    /// Set the full `span_attributes` passthrough map for spans built by this builder.
-    pub fn span_attributes(mut self, extra: HashMap<String, Value>) -> Self {
+    /// Set the full custom `span_attributes` map for spans built by this builder.
+    ///
+    /// Canonical keys are ignored, as for [`SpanBuilder::span_attribute`].
+    pub fn span_attributes(mut self, mut extra: HashMap<String, Value>) -> Self {
+        extra.retain(|key, _| accepts_custom_span_attribute(key));
         self.span_attributes_extra = extra;
         self
     }
@@ -505,6 +536,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
+    /// Set the span's category. Defaults to [`SpanType::Llm`].
     pub fn span_type(mut self, span_type: SpanType) -> Self {
         self.span_type = span_type;
         self
@@ -527,22 +559,33 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
     pub fn build(self) -> SpanHandle<S> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        // Generate both IDs ONCE at span creation - reused for all flushes.
-        // Caller-supplied ids (for deterministic re-creation / journal replay) take
-        // precedence. Otherwise a root span's id, which also becomes the trace's
-        // root_span_id, is an undashed UUIDv7 so traces sort by creation time, and
-        // other ids are fresh UUIDv4s.
-        let is_root = !matches!(self.parent_info, Some(ParentSpanInfo::FullSpan { .. }));
-        let row_id = self
-            .row_id_override
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let span_id = self.span_id_override.unwrap_or_else(|| {
-            if is_root {
-                Uuid::now_v7().simple().to_string()
-            } else {
-                Uuid::new_v4().to_string()
+        // Identities are fixed at creation and reused for every write. A root
+        // span starts a new trace whose ID is distinct from the span's own ID.
+        let row_id = self.row_id_override.unwrap_or_else(RowId::generate);
+        let span_id = self.span_id_override.unwrap_or_else(SpanId::generate);
+        let position = match &self.parent_info {
+            Some(ParentSpanInfo::FullSpan {
+                span_id: parent_span_id,
+                root_span_id,
+                ..
+            }) => {
+                if self.root_span_id_override.is_some() {
+                    tracing::warn!(
+                        "ignoring root_span_id override for a span with a parent span; it joins the parent's trace"
+                    );
+                }
+                SpanPosition {
+                    span_id,
+                    root_span_id: root_span_id.clone(),
+                    span_parents: Some(vec![parent_span_id.clone()]),
+                }
             }
-        });
+            _ => SpanPosition {
+                span_id,
+                root_span_id: self.root_span_id_override.unwrap_or_else(TraceId::generate),
+                span_parents: None,
+            },
+        };
         let start_time = self.start_time_override.or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -567,9 +610,10 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             credential: self.credential,
             parent_info: self.parent_info,
             row_id: row_id.clone(),
+            position: position.clone(),
             inner: Arc::new(Mutex::new(SpanData {
-                row_id,
-                span_id,
+                row_id: row_id.into(),
+                position: Some(position),
                 has_flushed: false,
                 org_id: self.org_id,
                 org_name: self.org_name,
@@ -615,8 +659,9 @@ pub struct SpanHandle<S: SpanSubmitter> {
     submitter: Arc<S>,
     credential: Credential,
     parent_info: Option<ParentSpanInfo>,
-    /// Stable identifier set at creation, accessible without locking.
-    row_id: String,
+    /// Identities fixed at creation, accessible without locking.
+    row_id: RowId,
+    position: SpanPosition,
     inner: Arc<Mutex<SpanData>>,
 }
 
@@ -635,6 +680,7 @@ impl<S: SpanSubmitter> Clone for SpanHandle<S> {
             credential: self.credential.clone(),
             parent_info: self.parent_info.clone(),
             row_id: self.row_id.clone(),
+            position: self.position.clone(),
             inner: Arc::clone(&self.inner),
         }
     }
@@ -642,9 +688,20 @@ impl<S: SpanSubmitter> Clone for SpanHandle<S> {
 
 #[allow(private_bounds)]
 impl<S: SpanSubmitter> SpanHandle<S> {
-    /// Return the stable row ID for this span, usable with `log_feedback()` and `update_span()`.
-    pub fn row_id(&self) -> &str {
+    /// The stored row's ID, targeted by feedback and updates.
+    pub fn row_id(&self) -> &RowId {
         &self.row_id
+    }
+
+    /// This span's ID within its trace.
+    pub fn span_id(&self) -> &SpanId {
+        &self.position.span_id
+    }
+
+    /// The trace's ID, written as `root_span_id`. For a root span it differs
+    /// from [`Self::span_id`] unless the span was given legacy IDs.
+    pub fn root_span_id(&self) -> &TraceId {
+        &self.position.root_span_id
     }
 
     /// Check the scores a snapshot would record: the event's own and any the
@@ -916,8 +973,10 @@ impl<S: SpanSubmitter> SpanHandle<S> {
     /// This creates a serializable representation that can be used as a parent span
     /// in another context (e.g., across service boundaries via HTTP headers).
     ///
-    /// The exported SpanComponents includes the span's IDs and any propagated_event
-    /// data that should flow to child spans.
+    /// The export carries the span's row, span and trace IDs, its parents, and any
+    /// propagated_event data that should flow to child spans. Its
+    /// [`to_str`](SpanComponents::to_str) form is readable by the other
+    /// Braintrust SDKs.
     pub fn export(&self) -> Result<SpanComponents> {
         let inner = self
             .inner
@@ -953,17 +1012,6 @@ impl<S: SpanSubmitter> SpanHandle<S> {
                 _ => (SpanObjectType::ProjectLogs, None, None),
             };
 
-        // Use root_span_id from parent_info (FullSpan) if available, otherwise
-        // fall back to this span's own span_id (it is the root).
-        let root_span_id = match &self.parent_info {
-            Some(ParentSpanInfo::FullSpan { root_span_id, .. }) => Some(root_span_id.clone()),
-            _ => Some(inner.span_id.clone()),
-        };
-        let span_parents = match &self.parent_info {
-            Some(ParentSpanInfo::FullSpan { span_id, .. }) => Some(vec![span_id.clone()]),
-            _ => None,
-        };
-
         let compute_object_metadata_args = if object_id.is_none() {
             inherited_compute_object_metadata_args.or_else(|| {
                 inner.project_name.as_ref().map(|project_name| {
@@ -983,10 +1031,10 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             object_type,
             object_id,
             compute_object_metadata_args,
-            row_id: Some(inner.row_id.clone()),
-            span_id: Some(inner.span_id.clone()),
-            root_span_id,
-            span_parents,
+            row_id: Some(self.row_id.clone()),
+            span_id: Some(self.position.span_id.clone()),
+            root_span_id: Some(self.position.root_span_id.clone()),
+            span_parents: self.position.span_parents.clone(),
             propagated_event: inner.propagated_event.clone(),
         })
     }
@@ -1054,7 +1102,7 @@ fn current_span_payload(inner: &mut SpanData) -> SpanPayload {
 #[derive(Clone, Default)]
 struct SpanData {
     row_id: String,
-    span_id: String,
+    position: Option<SpanPosition>,
     has_flushed: bool,
     end_outcome: Option<WriteOutcome>,
     org_id: String,
@@ -1142,7 +1190,7 @@ impl From<SpanData> for SpanPayload {
 
         Self {
             row_id: data.row_id,
-            span_id: Some(data.span_id),
+            position: data.position,
             is_merge: data.has_flushed, // First flush = false (replace), subsequent = true (merge)
             feedback: None,
             span_components: None,
@@ -1651,8 +1699,8 @@ mod tests {
         let parent_info = ParentSpanInfo::FullSpan {
             object_type: SpanObjectType::ProjectLogs,
             object_id: Some("project-123".to_string()),
-            span_id: "parent-span-id".to_string(),
-            root_span_id: "root-span-id".to_string(),
+            span_id: "parent-span-id".parse().unwrap(),
+            root_span_id: "root-span-id".parse().unwrap(),
             compute_object_metadata_args: None,
             span_parents: None,
             propagated_event: Some(parent_propagated),
@@ -1705,8 +1753,8 @@ mod tests {
         let parent_info = ParentSpanInfo::FullSpan {
             object_type: SpanObjectType::Experiment,
             object_id: Some("exp-123".to_string()),
-            span_id: "span-456".to_string(),
-            root_span_id: "root-789".to_string(),
+            span_id: "span-456".parse().unwrap(),
+            root_span_id: "root-789".parse().unwrap(),
             compute_object_metadata_args: None,
             span_parents: None,
             propagated_event: Some(propagated),
@@ -1725,19 +1773,32 @@ mod tests {
             event.get("test_key").and_then(|v| v.as_str()),
             Some("test_value")
         );
-        assert_eq!(exported.span_parents, Some(vec!["span-456".to_string()]));
+        assert_eq!(
+            exported.span_parents,
+            Some(vec!["span-456".parse().unwrap()])
+        );
+    }
+
+    fn id<T: std::str::FromStr>(id: &str) -> T
+    where
+        T::Err: std::fmt::Debug,
+    {
+        id.parse().unwrap()
     }
 
     #[tokio::test]
     async fn caller_supplied_ids_flow_through_to_payload() {
         let (builder, collector) = mock_span_builder();
         let span = builder
-            .span_id("0123456789abcdef")
-            .row_id("11111111-2222-3333-4444-555555555555")
+            .span_id(id("0123456789abcdef"))
+            .root_span_id(id("fedcba9876543210fedcba9876543210"))
+            .row_id(id("11111111-2222-3333-4444-555555555555"))
             .project_name("demo")
             .build();
-        // row_id() accessor reflects the caller-supplied id immediately.
+        // Accessors reflect the caller-supplied ids immediately.
         assert_eq!(span.row_id(), "11111111-2222-3333-4444-555555555555");
+        assert_eq!(span.span_id(), "0123456789abcdef");
+        assert_eq!(span.root_span_id(), "fedcba9876543210fedcba9876543210");
 
         span.log(SpanLog::builder().input(json!("x")).build());
         span.flush().await.expect("flush");
@@ -1747,10 +1808,10 @@ mod tests {
             !captured.payload.is_merge,
             "custom IDs do not imply a merge"
         );
-        assert_eq!(
-            captured.payload.span_id.as_deref(),
-            Some("0123456789abcdef")
-        );
+        let position = captured.payload.position.expect("span position");
+        assert_eq!(position.span_id, "0123456789abcdef");
+        assert_eq!(position.root_span_id, "fedcba9876543210fedcba9876543210");
+        assert_eq!(position.span_parents, None);
         assert_eq!(
             captured.payload.row_id,
             "11111111-2222-3333-4444-555555555555"
@@ -1758,41 +1819,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unset_ids_default_to_fresh_uuids() {
+    async fn generated_root_identities_are_distinct_and_w3c() {
         let (span, _collector) = build_test_span();
-        // No override → row_id is a valid v4 UUID (historical behavior preserved).
-        assert!(Uuid::parse_str(span.row_id()).is_ok());
-    }
-
-    #[tokio::test]
-    async fn root_span_id_defaults_to_undashed_uuidv7() {
-        // A root span's id becomes the trace's root_span_id, so it must be an
-        // undashed UUIDv7 that sorts by creation time.
-        let (span, _collector) = build_test_span();
-        let components = span.export().unwrap();
-        let root_span_id = components.root_span_id.unwrap();
-        assert_eq!(components.span_id.as_deref(), Some(root_span_id.as_str()));
-        assert_eq!(root_span_id.len(), 32);
-        assert_eq!(Uuid::parse_str(&root_span_id).unwrap().get_version_num(), 7);
+        assert!(uuid::Uuid::parse_str(span.row_id().as_str()).is_ok());
+        assert!(span.span_id().is_w3c());
+        assert!(span.root_span_id().is_w3c());
+        // The trace ID is a UUIDv7 so traces sort by creation time.
+        let trace = uuid::Uuid::parse_str(span.root_span_id().as_str()).unwrap();
+        assert_eq!(trace.get_version_num(), 7);
+        assert_ne!(span.span_id().as_str(), span.root_span_id().as_str());
+        assert_ne!(span.span_id().as_str(), span.row_id().as_str());
     }
 
     #[tokio::test]
     async fn caller_supplied_ids_roundtrip_through_span_components() {
         let (builder, _collector) = mock_span_builder();
         let span = builder
-            .span_id("0123456789abcdef")
-            .row_id("11111111-2222-3333-4444-555555555555")
+            .span_id(id("0123456789abcdef"))
+            .row_id(id("11111111-2222-3333-4444-555555555555"))
             .project_name("demo")
             .build();
 
         let exported = span.export().expect("export");
-        // Root span: root_span_id defaults to its own span_id.
-        assert_eq!(exported.span_id.as_deref(), Some("0123456789abcdef"));
-        assert_eq!(exported.root_span_id.as_deref(), Some("0123456789abcdef"));
-        assert_eq!(
-            exported.row_id.as_deref(),
-            Some("11111111-2222-3333-4444-555555555555")
-        );
+        assert_eq!(exported.span_id.as_ref(), Some(span.span_id()));
+        assert_eq!(exported.root_span_id.as_ref(), Some(span.root_span_id()));
+        assert_eq!(exported.row_id.as_ref(), Some(span.row_id()));
 
         // Base64 SpanComponents export/parse must preserve the caller-supplied ids.
         let encoded = exported.to_str();
@@ -1803,12 +1854,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caller_supplied_child_span_parents_correctly() {
+    async fn child_joins_its_parents_trace() {
         let parent = ParentSpanInfo::FullSpan {
             object_type: SpanObjectType::ProjectLogs,
             object_id: Some("proj-1".to_string()),
-            span_id: "aaaaaaaaaaaaaaaa".to_string(),
-            root_span_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            span_id: id("aaaaaaaaaaaaaaaa"),
+            root_span_id: id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             compute_object_metadata_args: None,
             span_parents: None,
             propagated_event: None,
@@ -1816,20 +1867,16 @@ mod tests {
         let (builder, _collector) = mock_span_builder();
         let child = builder
             .parent_info(parent)
-            .span_id("cccccccccccccccc")
+            .span_id(id("cccccccccccccccc"))
+            // Ignored: a child always joins its parent's trace.
+            .root_span_id(id("dddddddddddddddddddddddddddddddd"))
             .build();
 
+        assert_eq!(child.root_span_id(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         let exported = child.export().expect("export");
-        assert_eq!(exported.span_id.as_deref(), Some("cccccccccccccccc"));
-        // Child inherits root_span_id from the parent.
-        assert_eq!(
-            exported.root_span_id.as_deref(),
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-        );
-        assert_eq!(
-            exported.span_parents,
-            Some(vec!["aaaaaaaaaaaaaaaa".to_string()])
-        );
+        assert_eq!(exported.span_id.as_ref(), Some(child.span_id()));
+        assert_eq!(exported.root_span_id.as_ref(), Some(child.root_span_id()));
+        assert_eq!(exported.span_parents, Some(vec![id("aaaaaaaaaaaaaaaa")]));
     }
 
     #[tokio::test]
@@ -1867,6 +1914,56 @@ mod tests {
 
         let attrs = captured.payload.span_attributes.expect("span_attributes");
         assert_eq!(attrs.extra.get("session_id"), Some(&json!("sess-1")));
+    }
+
+    #[tokio::test]
+    async fn custom_span_attributes_cannot_replace_canonical_fields() {
+        let (builder, collector) = mock_span_builder();
+        let span = builder
+            .name("canonical")
+            .span_type(SpanType::Tool)
+            .span_attribute("type", "custom")
+            .span_attributes(HashMap::from([
+                ("name".to_string(), json!("custom")),
+                ("builder_key".to_string(), json!(1)),
+            ]))
+            .build();
+        span.log(
+            SpanLog::builder()
+                .span_attribute("purpose", "custom")
+                .span_attributes(HashMap::from([
+                    ("type".to_string(), json!("custom")),
+                    ("log_key".to_string(), json!(2)),
+                ]))
+                .build(),
+        );
+        span.flush().await.expect("flush");
+
+        let captured = collector.spans().into_iter().next().unwrap();
+        let attrs = captured.payload.span_attributes.expect("span_attributes");
+        assert_eq!(
+            serde_json::to_value(&attrs).unwrap(),
+            json!({
+                "name": "canonical",
+                "type": "tool",
+                "builder_key": 1,
+                "log_key": 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_span_type_is_written_verbatim() {
+        let (builder, collector) = mock_span_builder();
+        let span = builder.span_type(SpanType::from("future_category")).build();
+        span.end().await.expect("end");
+
+        let captured = collector.spans().into_iter().next().unwrap();
+        let attrs = captured.payload.span_attributes.expect("span_attributes");
+        assert_eq!(
+            attrs.span_type.as_ref().map(SpanType::as_str),
+            Some("future_category")
+        );
     }
 
     #[tokio::test]
