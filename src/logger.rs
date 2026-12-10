@@ -26,6 +26,7 @@ use backon::{ExponentialBuilder, Retryable};
 
 mod builder;
 mod facades;
+mod feedback;
 mod login_state;
 pub(crate) mod pending_auth;
 
@@ -432,38 +433,7 @@ impl BraintrustClient {
         event: crate::span::SpanLog,
         capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
     ) -> Result<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
-        let components = SpanComponents::parse(exported)?;
-        let row_id = components.row_id.clone().ok_or_else(|| {
-            BraintrustError::InvalidConfig("Exported span must have a row_id".into())
-        })?;
-
-        if components.root_span_id.is_some() != components.span_id.is_some() {
-            return Err(BraintrustError::InvalidConfig(
-                "both root_span_id and span_id must be set, or neither".into(),
-            ));
-        }
-
-        if components.object_id.is_none() {
-            match components.object_type {
-                SpanObjectType::ProjectLogs => {
-                    if components.project_logs_identifier().is_none() {
-                        return Err(BraintrustError::InvalidConfig(
-                            "project-log compute_object_metadata_args must include project_id or project_name".into(),
-                        ));
-                    }
-                }
-                SpanObjectType::Experiment => {
-                    return Err(BraintrustError::InvalidConfig(
-                        "Exported experiment span must include object_id".into(),
-                    ));
-                }
-                SpanObjectType::PlaygroundLogs => {
-                    return Err(BraintrustError::InvalidConfig(
-                        "Exported playground span must include object_id".into(),
-                    ));
-                }
-            }
-        }
+        let (components, row_id) = exported_row(exported)?;
 
         // Without exported span ids the update leaves the row's trace identity alone.
         let span_id = components.span_id.clone();
@@ -1477,6 +1447,45 @@ fn parse_string_array(value: Value) -> Option<Vec<String>> {
         ),
         _ => None,
     }
+}
+
+/// Parse an exported span and check that it names a row and a destination,
+/// before anything is queued against it.
+fn exported_row(exported: &str) -> Result<(SpanComponents, String)> {
+    let components = SpanComponents::parse(exported)?;
+    let row_id = components
+        .row_id
+        .clone()
+        .ok_or_else(|| BraintrustError::InvalidConfig("Exported span must have a row_id".into()))?;
+
+    if components.root_span_id.is_some() != components.span_id.is_some() {
+        return Err(BraintrustError::InvalidConfig(
+            "both root_span_id and span_id must be set, or neither".into(),
+        ));
+    }
+
+    if components.object_id.is_none() {
+        match components.object_type {
+            SpanObjectType::ProjectLogs => {
+                if components.project_logs_identifier().is_none() {
+                    return Err(BraintrustError::InvalidConfig(
+                            "project-log compute_object_metadata_args must include project_id or project_name".into(),
+                        ));
+                }
+            }
+            SpanObjectType::Experiment => {
+                return Err(BraintrustError::InvalidConfig(
+                    "Exported experiment span must include object_id".into(),
+                ));
+            }
+            SpanObjectType::PlaygroundLogs => {
+                return Err(BraintrustError::InvalidConfig(
+                    "Exported playground span must include object_id".into(),
+                ));
+            }
+        }
+    }
+    Ok((components, row_id))
 }
 
 #[cfg(test)]

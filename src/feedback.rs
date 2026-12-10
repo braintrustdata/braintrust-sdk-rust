@@ -1,4 +1,4 @@
-//! Feedback on an existing logged row.
+//! Feedback on an existing logged row, shared by experiments, project logs and spans.
 
 use std::collections::HashMap;
 
@@ -35,7 +35,7 @@ impl FeedbackSource {
     }
 }
 
-/// Feedback on an existing logged row.
+/// Feedback on an existing row of an experiment, project log or span.
 ///
 /// Scores, expected and tags are merged into the row as an update attributed
 /// to [`source`](FeedbackBuilder::source). The update leaves the row's span,
@@ -164,9 +164,36 @@ pub(crate) fn publish<S: SpanSubmitter>(
     rows: impl FnOnce()
         -> Result<(Credential, Option<ParentSpanInfo>, Vec<SpanPayload>), BraintrustError>,
 ) -> Result<(), BraintrustError> {
+    publish_with(
+        submitter,
+        reservation,
+        || rows().map(|(credential, parent, payloads)| (credential, parent, payloads, ())),
+        |()| {},
+    )
+}
+
+/// [`publish`], also running `admitted` once every row is admitted. `rows`
+/// returns a value that is held until then, such as a lock that keeps other
+/// writes from being queued between the rows and `admitted`.
+pub(crate) fn publish_with<S: SpanSubmitter, T>(
+    submitter: &S,
+    reservation: Option<Reservation>,
+    rows: impl FnOnce() -> Result<
+        (Credential, Option<ParentSpanInfo>, Vec<SpanPayload>, T),
+        BraintrustError,
+    >,
+    admitted: impl FnOnce(T),
+) -> Result<(), BraintrustError> {
+    let submit = |capacity: Option<&mut crate::log_queue::engine::PendingCapacity>| {
+        let (credential, parent, payloads, held) = rows()?;
+        let writes = submitter.submit_group(credential, payloads, parent, capacity);
+        if writes.iter().all(|write| write.submission().is_ok()) {
+            admitted(held);
+        }
+        Ok::<_, BraintrustError>(writes)
+    };
     let Some(reservation) = reservation else {
-        let (credential, parent, payloads) = rows()?;
-        let writes = submitter.submit_group(credential, payloads, parent, None);
+        let writes = submit(None)?;
         return match writes
             .iter()
             .find_map(|write| write.submission().as_ref().err())
@@ -178,8 +205,7 @@ pub(crate) fn publish<S: SpanSubmitter>(
     reservation.publish(|capacity| {
         let capacity = capacity
             .ok_or_else(|| BraintrustError::Background("missing pending capacity".into()))?;
-        let (credential, parent, payloads) = rows()?;
-        Ok(submitter.submit_group(credential, payloads, parent, Some(capacity)))
+        submit(Some(capacity))
     })
 }
 
