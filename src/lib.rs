@@ -5,6 +5,7 @@ mod error;
 pub mod eval;
 mod experiments;
 mod extractors;
+mod feedback;
 mod http;
 mod internal;
 mod json_merge;
@@ -39,11 +40,12 @@ pub use delivery::{
 };
 pub use error::{BraintrustError, Result};
 pub use experiments::{
-    BaseExperimentInfo, ExperimentBuilderError, ExperimentSummary, ExportedExperiment, Feedback,
-    FeedbackBuilder, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
-    ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
+    BaseExperimentInfo, ExperimentBuilderError, ExperimentSummary, ExportedExperiment,
+    GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary, ProjectMetadata,
+    RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
 pub use extractors::{extract_anthropic_usage, extract_openai_usage};
+pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, OrgInfo, DEFAULT_API_URL,

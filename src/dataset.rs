@@ -840,7 +840,7 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
         // so every write falls wholly before or after each flush.
         let (reservation, write) = {
             let mut deliveries = self.deliveries.lock().unwrap();
-            let reservation = match self.submitter.reserve_pending() {
+            let reservation = match self.submitter.reserve_pending(1) {
                 Ok(reservation) => reservation,
                 Err(error) => return crate::Completion::rejected(error),
             };
@@ -934,8 +934,9 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
             .as_secs_f64();
         SpanPayload {
             row_id: row.id.clone(),
-            span_id: row.id,
+            span_id: Some(row.id),
             is_merge: row.is_merge,
+            feedback: None,
             span_components: None,
             org_id: self.org_id.clone(),
             org_name: Some(self.org_name.clone()),
