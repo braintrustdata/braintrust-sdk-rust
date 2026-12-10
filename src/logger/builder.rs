@@ -5,7 +5,6 @@ use crate::log_queue::{LogQueue, LogQueueConfig};
 use crate::span::{SpanOrigin, SpanOriginEnvironment};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
 use url::Url;
 
 // Covers both quick API calls and slower log uploads.
@@ -233,8 +232,9 @@ impl BraintrustClientBuilder {
 
     /// Build the client, performing login.
     ///
-    /// If `blocking_login` is true, waits for login to complete.
-    /// Otherwise, login happens in the background with retry logic.
+    /// If `blocking_login` is true, waits for login to complete and returns
+    /// its error. Otherwise, login happens in the background, and operations
+    /// that need it wait for its outcome; see [`BraintrustClient::wait_for_login`].
     #[must_use = "await or call blocking_wait to obtain the result"]
     pub fn build(mut self) -> crate::Completion<BraintrustClient, BraintrustError> {
         crate::operation::submit(async move {
@@ -324,7 +324,6 @@ impl BraintrustClientBuilder {
                 }),
                 queue,
                 login_state,
-                login_notify: Arc::new(Notify::new()),
                 background_login: Arc::default(),
                 pending_auth: Arc::default(),
                 default_project: self.default_project,
