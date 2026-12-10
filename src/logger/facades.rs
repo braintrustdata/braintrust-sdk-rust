@@ -2,7 +2,6 @@ use super::{BraintrustClient, LoginState};
 use crate::error::BraintrustError;
 use crate::experiments::ExperimentBuilder;
 use std::sync::Arc;
-use tokio::sync::Notify;
 
 impl BraintrustClient {
     /// Select a project without creating a worker, HTTP pool, or network request.
@@ -37,7 +36,6 @@ impl BraintrustClient {
                 client.inner.default_project.clone(),
             );
             let inner = Arc::get_mut(&mut client.inner).unwrap();
-            inner.login_notify = Arc::new(Notify::new());
             inner.background_login = Arc::default();
             inner.pending_auth = Arc::default();
             client.perform_login(&state_key, Some(&name)).await?;
