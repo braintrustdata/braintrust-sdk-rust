@@ -25,14 +25,26 @@ pub struct Feedback {
     pub(crate) source: Option<String>,
 }
 
+impl Feedback {
+    /// Apply the shared score rule before any part of this feedback is queued.
+    pub(crate) fn check_scores(&self) -> Result<(), crate::InvalidScore> {
+        crate::score::check_all(self.scores.as_ref())
+    }
+}
+
 impl<S: feedback_builder::State> FeedbackBuilder<S> {
-    /// Set multiple scores at once.
+    /// Set multiple scores at once, replacing earlier ones.
+    ///
+    /// Each score must have a nonblank name and a finite value within `0..=1`.
+    /// Feedback that breaks this rule is rejected as a whole with
+    /// [`InvalidScore`](crate::InvalidScore), and nothing from it is queued.
     pub fn scores(mut self, scores: HashMap<String, f64>) -> Self {
         self.scores = Some(scores);
         self
     }
 
-    /// Add a single score (0-1 range recommended).
+    /// Add a single score. It must have a nonblank name and a finite value
+    /// within `0..=1`; see [`scores`](Self::scores).
     pub fn score(mut self, key: impl Into<String>, value: f64) -> Self {
         self.scores
             .get_or_insert_with(HashMap::new)

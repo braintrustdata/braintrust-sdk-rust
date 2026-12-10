@@ -41,28 +41,6 @@ impl Serialize for CaseError {
     }
 }
 
-/// A score an evaluation run rejected. The run reports it as a
-/// [`CaseError::Scorer`] failure of the scorer that produced it, keeps that
-/// case's other valid scores, and leaves the rejected score out of results,
-/// statistics, reporting and recording.
-///
-/// Within one case each score name may appear once. Scores are checked in
-/// scorer definition order, so when two scorers produce the same name the
-/// earlier scorer's value is kept and the later one is rejected.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[non_exhaustive]
-pub enum InvalidScore {
-    #[error("score name must not be blank")]
-    BlankName,
-    /// Numeric scores must be finite and between 0 and 1.
-    #[error("score {name} is {value}, which is not between 0 and 1")]
-    #[non_exhaustive]
-    OutOfRange { name: String, value: f64 },
-    #[error("score {name} was already produced for this case")]
-    #[non_exhaustive]
-    Duplicate { name: String },
-}
-
 /// Invalid evaluation definitions are rejected before source access or recording.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

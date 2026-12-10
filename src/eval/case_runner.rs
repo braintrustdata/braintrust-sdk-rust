@@ -161,17 +161,7 @@ fn validate(
     score: &Score,
     produced: &std::collections::HashSet<String>,
 ) -> Result<(), InvalidScore> {
-    if score.name.trim().is_empty() {
-        return Err(InvalidScore::BlankName);
-    }
-    if let Some(value) = score.score {
-        if !(0.0..=1.0).contains(&value) {
-            return Err(InvalidScore::OutOfRange {
-                name: score.name.clone(),
-                value,
-            });
-        }
-    }
+    crate::score::check(&score.name, score.score)?;
     if produced.contains(&score.name) {
         return Err(InvalidScore::Duplicate {
             name: score.name.clone(),

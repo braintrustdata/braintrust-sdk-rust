@@ -330,11 +330,16 @@ impl BraintrustClient {
     /// Update an existing span using the output of `SpanHandle::export()`.
     ///
     /// Validation happens before queuing. The actual upload remains asynchronous.
+    /// An update with an invalid score is rejected when this is called with
+    /// [`BraintrustError::InvalidScore`], and nothing from it is queued.
     pub fn update_span(
         &self,
         exported: &str,
         event: crate::span::SpanLog,
     ) -> crate::Completion<(), BraintrustError> {
+        if let Err(invalid) = check_update_scores(exported, &event) {
+            return crate::Completion::rejected(self.reject_invalid_score(invalid).into());
+        }
         let mut reservation = match self.inner.pending_auth.reserve() {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
@@ -389,6 +394,8 @@ impl BraintrustClient {
     ///
     /// Validation and admission are performed before this method returns. The
     /// returned completion observes delivery even if it finishes before a flush.
+    /// An update with an invalid score returns [`BraintrustError::InvalidScore`]
+    /// and nothing from it is queued.
     pub fn update_span_with_credentials_tracked(
         &self,
         token: impl Into<String>,
@@ -396,12 +403,24 @@ impl BraintrustClient {
         exported: &str,
         event: crate::span::SpanLog,
     ) -> Result<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        if let Err(invalid) = check_update_scores(exported, &event) {
+            return Err(self.reject_invalid_score(invalid).into());
+        }
         self.inner
             .pending_auth
             .direct(|| {
                 self.update_span_internal(token.into(), org_id.into(), None, exported, event, None)
             })
             .unwrap_or_else(|| Err(pending_auth::closed()))
+    }
+
+    /// Report a write rejected for an invalid score to failure watches, such as
+    /// an enclosing [`Experiment::traced`](crate::Experiment::traced) call,
+    /// without reserving or queuing anything.
+    fn reject_invalid_score(&self, invalid: crate::InvalidScore) -> crate::WriteError {
+        let error = crate::WriteError::InvalidScore(invalid);
+        self.inner.queue.core.observation.reject(&error);
+        error
     }
 
     fn update_span_internal(
@@ -1136,6 +1155,10 @@ impl SpanSubmitter for BraintrustClient {
         Some(self.inner.queue.core.observation.watch())
     }
 
+    fn report_rejected(&self, error: &crate::WriteError) {
+        self.inner.queue.core.observation.reject(error);
+    }
+
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
         (
             self.inner.settings.environment.clone(),
@@ -1351,6 +1374,28 @@ impl MutableSpanEvent {
             .and_then(|value| serde_json::from_value(value).ok());
         self.extra = HashMap::from_iter(event);
     }
+}
+
+/// Check the scores an update would record: its own merged with any the
+/// exported span propagates, which take precedence. An exported span that does
+/// not parse is reported when the update is prepared.
+fn check_update_scores(
+    exported: &str,
+    event: &crate::span::SpanLog,
+) -> std::result::Result<(), crate::InvalidScore> {
+    event.check_scores()?;
+    let Some(propagated) = SpanComponents::parse(exported)
+        .ok()
+        .and_then(|components| components.propagated_event)
+    else {
+        return Ok(());
+    };
+    let mut combined = SpanEventData {
+        scores: event.scores.clone(),
+        ..Default::default()
+    };
+    combined.apply_propagated_event(&propagated);
+    crate::score::check_all(combined.scores.as_ref())
 }
 
 #[allow(dead_code)]
