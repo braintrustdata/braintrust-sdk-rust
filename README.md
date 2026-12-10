@@ -94,8 +94,8 @@ or call `BtEvalRunner::finish()` before shutting down their recording client.
 ## Evaluations
 
 Use `eval::run(options)` for local computation or `client.eval(options)` to record
-cases as root spans in a Braintrust experiment. Recorded inputs and outputs require
-`Serialize`; local values do not.
+cases as root spans in a Braintrust experiment. Recorded inputs, outputs and
+expected values require `Serialize`; local values do not.
 
 ```rust,no_run
 use braintrust_sdk_rust::eval::{self, Case, EvalDefinition, EvalOpts, SimpleFnTask};
@@ -114,6 +114,11 @@ assert_eq!(summary.results()[0].output(), Some(&6));
 # Ok(())
 # }
 ```
+
+Expected values have the output's type by default. `EvalDefinition::with_expected`
+accepts a different expected type, such as a string label scored against a
+structured answer; it carries through cases, task hooks, scorers, results and
+dataset sources.
 
 Definitions can be reused with fresh sources. `DatasetCaseSource` reads a dataset
 on demand and can pin a snapshot version. Run failures retain completed cases in

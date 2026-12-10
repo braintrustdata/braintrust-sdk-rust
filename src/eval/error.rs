@@ -93,11 +93,11 @@ pub enum EvalRunFailure {
 /// An incomplete run preserves finished case results and every run-level failure.
 /// Case computation errors remain in those results rather than aborting the run.
 /// Recording and reporting failures preserve computed results and their success counts.
-pub struct EvalRunError<I, O> {
+pub struct EvalRunError<I, O, E = O> {
     pub(crate) failures: Vec<EvalRunFailure>,
-    pub(crate) partial: Option<Box<super::EvalSummary<I, O>>>,
+    pub(crate) partial: Option<Box<super::EvalSummary<I, O, E>>>,
 }
-impl<I, O> EvalRunError<I, O> {
+impl<I, O, E> EvalRunError<I, O, E> {
     pub(crate) fn new(failure: EvalRunFailure) -> Self {
         Self {
             failures: vec![failure],
@@ -105,7 +105,7 @@ impl<I, O> EvalRunError<I, O> {
         }
     }
 }
-impl<I, O> std::fmt::Debug for EvalRunError<I, O> {
+impl<I, O, E> std::fmt::Debug for EvalRunError<I, O, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EvalRunError")
             .field("failures", &self.failures)
@@ -116,7 +116,7 @@ impl<I, O> std::fmt::Debug for EvalRunError<I, O> {
             .finish()
     }
 }
-impl<I, O> std::fmt::Display for EvalRunError<I, O> {
+impl<I, O, E> std::fmt::Display for EvalRunError<I, O, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(first) = self.failures.first() {
             write!(f, "{first}")?;
@@ -127,19 +127,19 @@ impl<I, O> std::fmt::Display for EvalRunError<I, O> {
         Ok(())
     }
 }
-impl<I, O> std::error::Error for EvalRunError<I, O> {
+impl<I, O, E> std::error::Error for EvalRunError<I, O, E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.failures
             .first()
             .map(|failure| failure as &dyn std::error::Error)
     }
 }
-impl<I, O> From<EvalConfigError> for EvalRunError<I, O> {
+impl<I, O, E> From<EvalConfigError> for EvalRunError<I, O, E> {
     fn from(error: EvalConfigError) -> Self {
         Self::new(EvalRunFailure::Config(error))
     }
 }
-impl<I, O> From<crate::BraintrustError> for EvalRunError<I, O> {
+impl<I, O, E> From<crate::BraintrustError> for EvalRunError<I, O, E> {
     fn from(source: crate::BraintrustError) -> Self {
         Self::new(EvalRunFailure::Recording {
             case_index: None,
@@ -147,26 +147,26 @@ impl<I, O> From<crate::BraintrustError> for EvalRunError<I, O> {
         })
     }
 }
-impl<I, O> From<crate::ExecutionError> for EvalRunError<I, O> {
+impl<I, O, E> From<crate::ExecutionError> for EvalRunError<I, O, E> {
     fn from(error: crate::ExecutionError) -> Self {
         Self::new(EvalRunFailure::Execution(error))
     }
 }
-impl<I, O> From<crate::EnqueueError> for EvalRunError<I, O> {
+impl<I, O, E> From<crate::EnqueueError> for EvalRunError<I, O, E> {
     fn from(error: crate::EnqueueError) -> Self {
         Self::new(EvalRunFailure::Admission(error))
     }
 }
 
-impl<I, O> EvalRunError<I, O> {
+impl<I, O, E> EvalRunError<I, O, E> {
     pub fn failures(&self) -> &[EvalRunFailure] {
         &self.failures
     }
     /// Recover completed cases without cloning inputs or outputs.
-    pub fn into_partial(self) -> Option<super::EvalSummary<I, O>> {
+    pub fn into_partial(self) -> Option<super::EvalSummary<I, O, E>> {
         self.partial.map(|summary| *summary)
     }
-    pub fn partial(&self) -> Option<&super::EvalSummary<I, O>> {
+    pub fn partial(&self) -> Option<&super::EvalSummary<I, O, E>> {
         self.partial.as_deref()
     }
 }

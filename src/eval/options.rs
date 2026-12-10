@@ -4,13 +4,13 @@ use super::{source::CaseSource, EvalConfigError, EvalDefinition};
 
 /// Options for running an evaluation
 #[derive(bon::Builder)]
-pub struct EvalOpts<I, O> {
+pub struct EvalOpts<I, O, E = O> {
     /// Name of the evaluation
     pub(crate) name: String,
     /// Owned source providing test cases
-    pub(crate) source: CaseSource<I, O>,
+    pub(crate) source: CaseSource<I, E>,
     /// Reusable task and ordered scorers
-    pub(crate) definition: EvalDefinition<I, O>,
+    pub(crate) definition: EvalDefinition<I, O, E>,
     /// Braintrust project for recording; falls back to the client default project.
     pub(crate) project_name: Option<String>,
     /// Experiment name for recording; defaults to the evaluation name.
@@ -27,17 +27,17 @@ pub struct EvalOpts<I, O> {
     #[builder(default = false)]
     pub(crate) quiet: bool,
     /// Explicit reporter; overrides the default terminal output.
-    pub(crate) reporter: Option<Box<dyn super::EvalReporter<I, O>>>,
+    pub(crate) reporter: Option<Box<dyn super::EvalReporter<I, O, E>>>,
 }
 
-impl<I, O> EvalOpts<I, O> {
+impl<I, O, E> EvalOpts<I, O, E> {
     /// Set run-owned output, overriding the default reporter.
-    pub fn with_reporter(mut self, reporter: impl super::EvalReporter<I, O> + 'static) -> Self {
+    pub fn with_reporter(mut self, reporter: impl super::EvalReporter<I, O, E> + 'static) -> Self {
         self.reporter = Some(Box::new(reporter));
         self
     }
 
-    pub(crate) fn take_reporter(&mut self) -> Box<dyn super::EvalReporter<I, O>> {
+    pub(crate) fn take_reporter(&mut self) -> Box<dyn super::EvalReporter<I, O, E>> {
         self.reporter.take().unwrap_or_else(|| {
             if self.quiet {
                 Box::new(super::SilentReporter)

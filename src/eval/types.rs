@@ -5,13 +5,19 @@ use std::sync::{Arc, Mutex};
 use super::{CaseError, DatasetVersionRef};
 use crate::SpanHandle;
 
-/// A single test case for evaluation
+/// A single test case for evaluation: an input and an optional expected value.
+///
+/// `E` is the type of the expected (reference) value. A case does not depend
+/// on the task's output type, so the same cases can be read for tasks with
+/// different outputs. In an evaluation the expected type defaults to the
+/// output type; see [`EvalDefinition::with_expected`](super::EvalDefinition::with_expected)
+/// for an expected type that differs from it.
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
-pub struct Case<I, O> {
+pub struct Case<I, E> {
     /// The input to the task
     pub(crate) input: I,
-    /// The expected output (optional)
-    pub(crate) expected: Option<O>,
+    /// The expected value (optional)
+    pub(crate) expected: Option<E>,
     /// Additional metadata for this case
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<Map<String, Value>>,
@@ -29,7 +35,7 @@ pub struct Case<I, O> {
     pub(crate) created: Option<String>,
 }
 
-impl<I, O> Default for Case<I, O>
+impl<I, E> Default for Case<I, E>
 where
     I: Default,
 {
@@ -115,15 +121,17 @@ impl Score {
 /// Collection of scores
 pub type Scores = Vec<Score>;
 
-/// Arguments passed to a scorer
+/// Arguments passed to a scorer.
+///
+/// `E` is the expected value's type, which defaults to the output type `O`.
 #[derive(Debug, bon::Builder)]
-pub struct ScorerArgs<'a, I, O> {
+pub struct ScorerArgs<'a, I, O, E = O> {
     /// The input that was provided
     pub(crate) input: &'a I,
     /// The output that was produced
     pub(crate) output: &'a O,
-    /// The expected output (if available)
-    pub(crate) expected: Option<&'a O>,
+    /// The expected value (if available)
+    pub(crate) expected: Option<&'a E>,
     /// Metadata from the case
     pub(crate) metadata: Option<&'a Map<String, Value>>,
     /// The scorer's own span when the run is recorded.
@@ -132,14 +140,14 @@ pub struct ScorerArgs<'a, I, O> {
 
 /// Result of evaluating a single case
 #[derive(Debug, Serialize)]
-pub struct EvalResult<I, O> {
+pub struct EvalResult<I, O, E = O> {
     /// The input that was provided
     pub(crate) input: I,
     /// The output that was produced (None if task failed)
     pub(crate) output: Option<O>,
-    /// The expected output (if available)
+    /// The expected value (if available)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) expected: Option<O>,
+    pub(crate) expected: Option<E>,
     /// Scores from all scorers
     pub(crate) scores: Scores,
     /// Metadata from the case and task
@@ -188,11 +196,11 @@ pub struct EvalRecording {
 
 /// Summary of evaluation results
 #[derive(Debug, Serialize)]
-pub struct EvalSummary<I, O> {
+pub struct EvalSummary<I, O, E = O> {
     /// Name of the evaluation
     pub(crate) name: String,
     /// All individual results
-    pub(crate) results: Vec<EvalResult<I, O>>,
+    pub(crate) results: Vec<EvalResult<I, O, E>>,
     /// Aggregated score statistics
     pub(crate) score_stats: Vec<ScoreStats>,
     /// Total number of cases evaluated
@@ -209,14 +217,14 @@ pub struct EvalSummary<I, O> {
     pub(crate) recording: Option<EvalRecording>,
 }
 
-impl<I, O> EvalSummary<I, O> {
+impl<I, O, E> EvalSummary<I, O, E> {
     /// Compute statistics from scores that were actually produced, including
     /// successful scorers in cases where another scorer failed.
     ///
     /// Statistics are listed in the order their score names first appear in
     /// `results`. Skipped scores are not counted, so a name whose scores were
     /// all skipped has no statistics.
-    pub fn compute_stats(results: &[EvalResult<I, O>]) -> Vec<ScoreStats> {
+    pub fn compute_stats(results: &[EvalResult<I, O, E>]) -> Vec<ScoreStats> {
         let mut order: Vec<(String, Vec<f64>)> = Vec::new();
         let mut index = std::collections::HashMap::new();
         for score in results.iter().flat_map(|result| &result.scores) {
@@ -250,33 +258,52 @@ impl<I, O> EvalSummary<I, O> {
     }
 }
 
-/// Hooks provided to tasks for instrumentation and metadata
-pub struct TaskHooks<'a, I, O> {
+/// Hooks provided to tasks for instrumentation and metadata.
+///
+/// `E` is the expected value's type, which defaults to the output type `O`.
+pub struct TaskHooks<'a, I, O, E = O> {
     /// Optional span handle supplied by the recording adapter.
     pub(crate) span: Option<&'a SpanHandle>,
-    /// Expected output (if available)
-    pub(crate) expected: Option<&'a O>,
+    /// Expected value (if available)
+    pub(crate) expected: Option<&'a E>,
     /// Mutable metadata map for the task to add context
     pub(crate) metadata: Arc<Mutex<Map<String, Value>>>,
     /// Mutable tags list for the task to add categorization
     pub(crate) tags: Arc<Mutex<Vec<String>>>,
-    /// Phantom data for input type
-    _phantom: std::marker::PhantomData<I>,
+    /// Phantom data for the input and output types
+    _phantom: std::marker::PhantomData<fn() -> (I, O)>,
 }
 
 impl<'a, I, O> TaskHooks<'a, I, O> {
+    /// Hooks recording to `span`, with an expected value of the output type.
+    /// Use [`with_expected`](Self::with_expected) for another expected type.
     pub fn new(span: &'a SpanHandle, expected: Option<&'a O>) -> Self {
         Self::for_case(Some(span), expected, None, None)
     }
 
-    /// Hooks for computation without a client, runtime or recording span.
+    /// Hooks for computation without a client, runtime or recording span,
+    /// with an expected value of the output type. Use
+    /// [`local_with_expected`](Self::local_with_expected) for another
+    /// expected type.
     pub fn local(expected: Option<&'a O>) -> Self {
+        Self::for_case(None, expected, None, None)
+    }
+}
+
+impl<'a, I, O, E> TaskHooks<'a, I, O, E> {
+    /// [`new`](TaskHooks::new) with an expected value of its own type `E`.
+    pub fn with_expected(span: &'a SpanHandle, expected: Option<&'a E>) -> Self {
+        Self::for_case(Some(span), expected, None, None)
+    }
+
+    /// [`local`](TaskHooks::local) with an expected value of its own type `E`.
+    pub fn local_with_expected(expected: Option<&'a E>) -> Self {
         Self::for_case(None, expected, None, None)
     }
 
     pub(crate) fn for_case(
         span: Option<&'a SpanHandle>,
-        expected: Option<&'a O>,
+        expected: Option<&'a E>,
         metadata: Option<Map<String, Value>>,
         tags: Option<Vec<String>>,
     ) -> Self {
@@ -292,8 +319,8 @@ impl<'a, I, O> TaskHooks<'a, I, O> {
     pub(crate) fn rebind<'b>(
         &self,
         span: Option<&'b SpanHandle>,
-        expected: Option<&'b O>,
-    ) -> TaskHooks<'b, I, O> {
+        expected: Option<&'b E>,
+    ) -> TaskHooks<'b, I, O, E> {
         TaskHooks {
             span,
             expected,
@@ -331,11 +358,11 @@ impl<'a, I, O> TaskHooks<'a, I, O> {
     }
 }
 
-impl<I, O> Case<I, O> {
+impl<I, E> Case<I, E> {
     pub fn input(&self) -> &I {
         &self.input
     }
-    pub fn expected(&self) -> Option<&O> {
+    pub fn expected(&self) -> Option<&E> {
         self.expected.as_ref()
     }
     pub fn metadata(&self) -> Option<&Map<String, Value>> {
@@ -354,14 +381,14 @@ impl<I, O> Case<I, O> {
         self.created.as_deref()
     }
 }
-impl<'a, I, O> ScorerArgs<'a, I, O> {
+impl<'a, I, O, E> ScorerArgs<'a, I, O, E> {
     pub fn input(&self) -> &'a I {
         self.input
     }
     pub fn output(&self) -> &'a O {
         self.output
     }
-    pub fn expected(&self) -> Option<&'a O> {
+    pub fn expected(&self) -> Option<&'a E> {
         self.expected
     }
     pub fn metadata(&self) -> Option<&'a Map<String, Value>> {
@@ -373,7 +400,7 @@ impl<'a, I, O> ScorerArgs<'a, I, O> {
         self.span
     }
 }
-impl<I, O> EvalResult<I, O> {
+impl<I, O, E> EvalResult<I, O, E> {
     pub fn input(&self) -> &I {
         &self.input
     }
@@ -384,7 +411,7 @@ impl<I, O> EvalResult<I, O> {
     pub fn output(&self) -> Option<&O> {
         self.output.as_ref()
     }
-    pub fn expected(&self) -> Option<&O> {
+    pub fn expected(&self) -> Option<&E> {
         self.expected.as_ref()
     }
     pub fn scores(&self) -> &[Score] {
@@ -440,15 +467,15 @@ impl EvalRecording {
         &self.experiment_name
     }
 }
-impl<I, O> EvalSummary<I, O> {
+impl<I, O, E> EvalSummary<I, O, E> {
     pub fn name(&self) -> &str {
         &self.name
     }
     /// Take ownership of the case results without cloning them.
-    pub fn into_results(self) -> Vec<EvalResult<I, O>> {
+    pub fn into_results(self) -> Vec<EvalResult<I, O, E>> {
         self.results
     }
-    pub fn results(&self) -> &[EvalResult<I, O>] {
+    pub fn results(&self) -> &[EvalResult<I, O, E>] {
         &self.results
     }
     pub fn score_stats(&self) -> &[ScoreStats] {
@@ -470,11 +497,11 @@ impl<I, O> EvalSummary<I, O> {
         self.recording.as_ref()
     }
 }
-impl<'a, I, O> TaskHooks<'a, I, O> {
+impl<'a, I, O, E> TaskHooks<'a, I, O, E> {
     pub fn span(&self) -> Option<&'a SpanHandle> {
         self.span
     }
-    pub fn expected(&self) -> Option<&'a O> {
+    pub fn expected(&self) -> Option<&'a E> {
         self.expected
     }
 }

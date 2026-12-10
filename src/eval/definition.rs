@@ -11,18 +11,22 @@ use super::{EvalConfigError, Scorer, Task};
 /// Cloning shares the callbacks without cloning inputs or outputs. Callback
 /// state is shared across runs; sources, hooks and results belong to each run.
 /// Callbacks must therefore support concurrent invocation.
-pub struct EvalDefinition<I, O> {
-    inner: Arc<DefinitionInner<I, O>>,
+///
+/// `E` is the type of each case's expected value. [`new`](Self::new) uses the
+/// output type; [`with_expected`](Self::with_expected) accepts any other type,
+/// which then carries through cases, task hooks, scorers and results.
+pub struct EvalDefinition<I, O, E = O> {
+    inner: Arc<DefinitionInner<I, O, E>>,
 }
 
-type FrozenScorer<I, O> = (String, Arc<dyn Scorer<I, O>>);
+type FrozenScorer<I, O, E> = (String, Arc<dyn Scorer<I, O, E>>);
 
-struct DefinitionInner<I, O> {
-    task: Arc<dyn Task<I, O>>,
-    scorers: Vec<FrozenScorer<I, O>>,
+struct DefinitionInner<I, O, E> {
+    task: Arc<dyn Task<I, O, E>>,
+    scorers: Vec<FrozenScorer<I, O, E>>,
 }
 
-impl<I, O> Clone for EvalDefinition<I, O> {
+impl<I, O, E> Clone for EvalDefinition<I, O, E> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -31,7 +35,8 @@ impl<I, O> Clone for EvalDefinition<I, O> {
 }
 
 impl<I: Send + Sync + 'static, O: Send + Sync + 'static> EvalDefinition<I, O> {
-    /// Validate scorer names and retain the callbacks for reuse.
+    /// Validate scorer names and retain the callbacks for reuse, with expected
+    /// values of the output type.
     ///
     /// Names are captured once, including for custom scorers whose `name()`
     /// could change through interior state. Empty or duplicate names are rejected.
@@ -39,8 +44,60 @@ impl<I: Send + Sync + 'static, O: Send + Sync + 'static> EvalDefinition<I, O> {
         task: Box<dyn Task<I, O>>,
         scorers: Vec<Box<dyn Scorer<I, O>>>,
     ) -> Result<Self, EvalConfigError> {
+        Self::with_expected(task, scorers)
+    }
+}
+
+impl<I, O, E> EvalDefinition<I, O, E>
+where
+    I: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    /// Like [`new`](EvalDefinition::new), for expected values of type `E`,
+    /// which may differ from the output type.
+    ///
+    /// The type is usually inferred from the scorers. This example compares a
+    /// string label with a structured answer:
+    ///
+    /// ```
+    /// use braintrust_sdk_rust::eval::{self, *};
+    /// struct Answer { label: String, confidence: f64 }
+    ///
+    /// # fn main() -> anyhow::Result<()> {
+    /// let definition = EvalDefinition::with_expected(
+    ///     Box::new(SimpleFnTask::new(|input: &String| {
+    ///         Ok(Answer { label: input.to_uppercase(), confidence: 0.9 })
+    ///     })),
+    ///     vec![Box::new(SyncFnScorer::new(
+    ///         "label",
+    ///         |args: ScorerArgs<'_, String, Answer, String>| {
+    ///             Ok(vec![match args.expected() {
+    ///                 Some(label) if *label == args.output().label => Score::new("label", 1.0),
+    ///                 Some(_) => Score::new("label", 0.0),
+    ///                 None => Score::skipped("label"),
+    ///             }])
+    ///         },
+    ///     ))],
+    /// )?;
+    /// let cases = vec![Case::builder().input("yes".to_string()).expected("YES".to_string()).build()];
+    /// let summary = futures::executor::block_on(eval::run(
+    ///     EvalOpts::builder().name("labels".into()).definition(definition)
+    ///         .source(cases.into()).quiet(true).build(),
+    /// ))?;
+    /// let result = &summary.results()[0];
+    /// assert_eq!(result.expected().map(String::as_str), Some("YES"));
+    /// assert_eq!(result.output().map(|answer| answer.confidence), Some(0.9));
+    /// assert_eq!(result.scores()[0].score(), Some(1.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_expected(
+        task: Box<dyn Task<I, O, E>>,
+        scorers: Vec<Box<dyn Scorer<I, O, E>>>,
+    ) -> Result<Self, EvalConfigError> {
         let mut names = std::collections::HashSet::new();
-        let mut validated: Vec<FrozenScorer<I, O>> = Vec::with_capacity(scorers.len());
+        let mut validated: Vec<FrozenScorer<I, O, E>> = Vec::with_capacity(scorers.len());
         for (index, scorer) in scorers.into_iter().enumerate() {
             let name = scorer.name().to_owned();
             if name.trim().is_empty() {
@@ -60,17 +117,17 @@ impl<I: Send + Sync + 'static, O: Send + Sync + 'static> EvalDefinition<I, O> {
     }
 }
 
-impl<I, O> EvalDefinition<I, O> {
+impl<I, O, E> EvalDefinition<I, O, E> {
     /// Scorer names in definition order, fixed at construction.
     pub fn scorer_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.inner.scorers.iter().map(|(name, _)| name.as_str())
     }
 
-    pub(crate) fn task(&self) -> Arc<dyn Task<I, O>> {
+    pub(crate) fn task(&self) -> Arc<dyn Task<I, O, E>> {
         self.inner.task.clone()
     }
 
-    pub(crate) fn scorers(&self) -> &[FrozenScorer<I, O>] {
+    pub(crate) fn scorers(&self) -> &[FrozenScorer<I, O, E>] {
         &self.inner.scorers
     }
 }

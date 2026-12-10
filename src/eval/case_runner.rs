@@ -10,11 +10,16 @@ pub(crate) struct CaseRunner;
 impl CaseRunner {
     /// Compute one case. With a recording, the task and each scorer get their own
     /// span beneath the case span, and tasks see the task span in their hooks.
-    pub async fn run<I: Send + Sync + 'static, O: Send + Sync + 'static>(
-        case: Case<I, O>,
-        definition: &EvalDefinition<I, O>,
-        recording: Option<&dyn CaseRecording<I, O>>,
-    ) -> EvalResult<I, O> {
+    pub async fn run<I, O, E>(
+        case: Case<I, E>,
+        definition: &EvalDefinition<I, O, E>,
+        recording: Option<&dyn CaseRecording<I, O, E>>,
+    ) -> EvalResult<I, O, E>
+    where
+        I: Send + Sync + 'static,
+        O: Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
         let case = Arc::new(case);
         let task_span = recording.and_then(|recording| recording.start_task());
         let span = task_span
