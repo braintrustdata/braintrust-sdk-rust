@@ -40,7 +40,7 @@ impl Destination {
 
 pub(super) struct SpanRoute {
     pub destination: Destination,
-    root_span_id: String,
+    root_span_id: Option<String>,
     parents: Option<Vec<String>>,
 }
 
@@ -56,7 +56,7 @@ impl SpanRoute {
                 root_span_id: span
                     .root_span_id
                     .clone()
-                    .unwrap_or_else(|| payload.span_id.clone()),
+                    .or_else(|| payload.span_id.clone()),
                 parents: span.span_parents.clone(),
             });
         }
@@ -75,7 +75,7 @@ impl SpanRoute {
                         object_id.as_deref(),
                         compute_object_metadata_args.as_ref(),
                     )?,
-                    root_span_id: root_span_id.clone(),
+                    root_span_id: Some(root_span_id.clone()),
                     parents: Some(vec![span_id.clone()]),
                 })
             }
@@ -139,10 +139,16 @@ impl SpanRoute {
 
     fn build_row(
         payload: SpanPayload,
-        root_span_id: String,
+        root_span_id: Option<String>,
         span_parents: Option<Vec<String>>,
         destination: LogDestination,
     ) -> Logs3Row {
+        // An update without a span id must leave the row's trace identity and
+        // creation time as they are, so it sends none of them.
+        let (root_span_id, span_parents, created) = match payload.span_id {
+            Some(_) => (root_span_id, span_parents, Some(chrono::Utc::now())),
+            None => (None, None, (!payload.is_merge).then(chrono::Utc::now)),
+        };
         Logs3Row {
             id: payload.row_id,
             is_merge: payload.is_merge.then_some(true),
@@ -164,10 +170,15 @@ impl SpanRoute {
             context: payload.context,
             span_attributes: payload.span_attributes,
             extra: payload.extra,
-            created: chrono::Utc::now(),
+            created,
             xact_id: None,
             object_delete: None,
-            audit_source: Some("api".into()),
+            audit_source: Some(
+                payload
+                    .feedback
+                    .map_or("api", crate::FeedbackSource::as_str)
+                    .into(),
+            ),
         }
     }
 }
@@ -250,8 +261,9 @@ mod tests {
     fn payload() -> SpanPayload {
         SpanPayload {
             row_id: "row".into(),
-            span_id: "child".into(),
+            span_id: Some("child".into()),
             is_merge: false,
+            feedback: None,
             span_components: None,
             org_id: "org".into(),
             org_name: None,
@@ -291,7 +303,7 @@ mod tests {
             .into_known_row(payload)
             .expect("metadata supplies a usable project ID");
         assert_eq!(row.destination.project_id(), Some("project"));
-        assert_eq!(row.root_span_id, "root");
+        assert_eq!(row.root_span_id.as_deref(), Some("root"));
         assert_eq!(row.span_parents, Some(vec!["parent".into()]));
     }
 

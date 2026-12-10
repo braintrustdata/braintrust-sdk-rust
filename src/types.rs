@@ -369,8 +369,11 @@ pub(crate) struct Logs3Row {
     /// Only used when `is_merge` is true.
     #[serde(rename = "_merge_paths", skip_serializing_if = "Option::is_none")]
     pub merge_paths: Option<Vec<Vec<String>>>,
-    pub span_id: String,
-    pub root_span_id: String,
+    /// Absent on updates that must leave an existing row's trace identity unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_span_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span_parents: Option<Vec<String>>,
     #[serde(flatten)]
@@ -400,7 +403,9 @@ pub(crate) struct Logs3Row {
     pub span_attributes: Option<SpanAttributes>,
     #[serde(flatten, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, Value>,
-    pub created: DateTime<Utc>,
+    /// Absent on identity-preserving updates, so they keep the row's creation time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<DateTime<Utc>>,
     /// Transaction ID assigned by the server for ordering purposes.
     /// Matches TS SDK's `_xact_id` / `TRANSACTION_ID_FIELD`. Clients may omit
     /// this; it is surfaced here for pass-through scenarios.
@@ -411,7 +416,7 @@ pub(crate) struct Logs3Row {
     #[serde(rename = "_object_delete", skip_serializing_if = "Option::is_none")]
     pub object_delete: Option<bool>,
     /// Source that produced this row. Matches TS SDK's `_audit_source`.
-    /// The Rust SDK always sets this to `"api"` for rows it creates.
+    /// Span rows use `"api"`; feedback rows use their [`FeedbackSource`](crate::FeedbackSource).
     #[serde(rename = "_audit_source", skip_serializing_if = "Option::is_none")]
     pub audit_source: Option<String>,
 }
@@ -419,8 +424,14 @@ pub(crate) struct Logs3Row {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SpanPayload {
     pub row_id: String,
-    pub span_id: String,
+    /// `None` updates an existing row without sending trace identity, so the
+    /// row keeps its span, root and parents.
+    pub span_id: Option<String>,
     pub is_merge: bool,
+    /// Set on feedback rows: their audit source, and they are never folded
+    /// into other queued rows, so their provenance survives.
+    #[serde(skip)]
+    pub feedback: Option<crate::FeedbackSource>,
     pub span_components: Option<SpanComponents>,
     pub org_id: String,
     pub org_name: Option<String>,
@@ -956,8 +967,8 @@ mod tests {
             id: "row-1".to_string(),
             is_merge: None,
             merge_paths: None,
-            span_id: "span-1".to_string(),
-            root_span_id: "span-1".to_string(),
+            span_id: Some("span-1".to_string()),
+            root_span_id: Some("span-1".to_string()),
             span_parents: None,
             destination: LogDestination::experiment("exp-123"),
             org_id: "org-1".to_string(),
@@ -973,7 +984,7 @@ mod tests {
             context: None,
             span_attributes: None,
             extra: HashMap::new(),
-            created: Utc::now(),
+            created: Some(Utc::now()),
             xact_id: None,
             object_delete: None,
             audit_source: None,
