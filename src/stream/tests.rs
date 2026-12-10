@@ -101,7 +101,7 @@ fn aggregates_usage_from_final_chunk() {
     let usage = finalized.usage().expect("should have usage");
     assert_eq!(usage.prompt_tokens(), Some(10));
     assert_eq!(usage.completion_tokens(), Some(5));
-    assert_eq!(usage.total_tokens(), Some(15));
+    assert_eq!(usage.tokens(), Some(15));
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn aggregates_usage_with_input_output_token_aliases() {
 
     assert_eq!(usage.prompt_tokens(), Some(12));
     assert_eq!(usage.completion_tokens(), Some(7));
-    assert_eq!(usage.total_tokens(), Some(19));
+    assert_eq!(usage.tokens(), Some(19));
 }
 
 #[test]
@@ -244,17 +244,15 @@ fn aggregates_detailed_usage_from_final_chunk() {
             "usage": {
                 "input_tokens": 100,
                 "output_tokens": 50,
+                "total_tokens": 150,
                 "input_tokens_details": {
                     "audio_tokens": 3,
-                    "cached_tokens": 20,
-                    "cache_creation_tokens": 5
+                    "cached_tokens": 20
                 },
                 "output_tokens_details": {
                     "audio_tokens": 2,
                     "reasoning_tokens": 17
-                },
-                "accepted_prediction_tokens": 11,
-                "rejected_prediction_tokens": 4
+                }
             }
         }),
     ];
@@ -269,24 +267,30 @@ fn aggregates_detailed_usage_from_final_chunk() {
 
     assert_eq!(usage.prompt_tokens(), Some(100));
     assert_eq!(usage.completion_tokens(), Some(50));
-    assert_eq!(usage.total_tokens(), Some(150));
+    assert_eq!(usage.tokens(), Some(150));
+    assert_eq!(usage.prompt_audio_tokens(), Some(3));
+    assert_eq!(usage.prompt_cached_tokens(), Some(20));
+    assert_eq!(usage.completion_audio_tokens(), Some(2));
     assert_eq!(usage.completion_reasoning_tokens(), Some(17));
-    assert_eq!(usage.reasoning_tokens(), None);
+}
 
-    let prompt_details = usage
-        .prompt_tokens_details()
-        .expect("should have prompt token details");
-    assert_eq!(prompt_details.audio_tokens(), Some(3));
-    assert_eq!(prompt_details.cached_tokens(), Some(20));
-    assert_eq!(prompt_details.cache_creation_tokens(), Some(5));
+#[test]
+fn keeps_a_streamed_total_reported_without_its_parts() {
+    let mut stream = ChatCompletionAccumulator::new();
+    stream.push(json!({
+        "id": "chunk1",
+        "model": "gpt-4o",
+        "choices": [],
+        "created": 1,
+        "usage": { "total_tokens": 42 }
+    }));
 
-    let completion_details = usage
-        .completion_tokens_details()
-        .expect("should have completion token details");
-    assert_eq!(completion_details.audio_tokens(), Some(2));
-    assert_eq!(completion_details.reasoning_tokens(), Some(17));
-    assert_eq!(completion_details.accepted_prediction_tokens(), Some(11));
-    assert_eq!(completion_details.rejected_prediction_tokens(), Some(4));
+    let finalized = stream.final_value();
+    let usage = finalized.usage().expect("should have usage");
+
+    assert_eq!(usage.tokens(), Some(42));
+    assert_eq!(usage.prompt_tokens(), None);
+    assert_eq!(usage.completion_tokens(), None);
 }
 
 #[test]
@@ -368,7 +372,7 @@ fn ignores_unknown_and_malformed_chunks_without_losing_valid_output() {
     }
     let snapshot = stream.current_value();
     assert_eq!(text(snapshot.output()[0].message()), Some("valid"));
-    assert_eq!(snapshot.usage().unwrap().total_tokens(), None);
+    assert_eq!(snapshot.usage().unwrap().tokens(), None);
     assert_eq!(stream.chunk_count(), 5);
 }
 

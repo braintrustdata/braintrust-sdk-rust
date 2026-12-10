@@ -1,6 +1,6 @@
 //! Selection of the provider format a recorded stream carries.
 use super::ChatCompletionAccumulator;
-use crate::{types::usage_metrics_to_map, SpanLog};
+use crate::SpanLog;
 use serde_json::Value;
 
 /// Wire format of the items a recorded stream yields.
@@ -124,7 +124,7 @@ impl FormatAccumulator {
                     builder = builder.metadata(metadata);
                 }
                 if let Some(usage) = finalized.usage() {
-                    builder = builder.metrics(usage_metrics_to_map(usage.clone()));
+                    builder = builder.metrics(usage.to_metrics());
                 }
                 Some(builder.build())
             }

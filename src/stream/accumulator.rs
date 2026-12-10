@@ -1,5 +1,5 @@
 //! Retained output state, separate from polling and span lifecycle.
-use super::provider::{normalize_usage, StreamChoice, StreamChunk, StreamToolCall};
+use super::provider::{StreamChoice, StreamChunk, StreamToolCall};
 use super::{
     AccumulatedChatCompletion, ChatMessage, FunctionCall, OutputChoice, StreamMetadata, ToolCall,
 };
@@ -141,8 +141,8 @@ impl Accumulator {
         if self.model.is_none() {
             self.model = chunk.model;
         }
-        if let Some(usage) = chunk.usage {
-            self.usage = Some(normalize_usage(&usage));
+        if let Some(usage) = chunk.usage.as_ref().and_then(serde_json::Value::as_object) {
+            self.usage = Some(crate::usage::openai_usage(usage));
         }
         let mut produced = false;
         for choice in chunk.choices {

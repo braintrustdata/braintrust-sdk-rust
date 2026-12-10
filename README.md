@@ -201,8 +201,17 @@ See the [async](examples/eval_async.rs) and [sync](examples/eval_sync.rs) exampl
 ## REST API and usage metrics
 
 Typed endpoint requests are available through `braintrust_sdk_rust::api` and the
-standalone [API client crate](crates/braintrust-api-client/README.md). Provider
-responses can be inspected with `extract_openai_usage` and `extract_anthropic_usage`.
+standalone [API client crate](crates/braintrust-api-client/README.md).
+
+`extract_openai_usage` and `extract_anthropic_usage` read a provider response's
+`usage` object into `UsageMetrics`. Its accessors use the Braintrust metric
+names, such as `prompt_tokens`, `completion_tokens`, `tokens`,
+`prompt_cached_tokens` and `completion_reasoning_tokens`. A count the provider
+did not report is `None`, never 0. Anthropic's `prompt_tokens` and `tokens`
+include cache reads and writes. Anthropic cache writes are split into
+`prompt_cache_creation_5m_tokens` and `prompt_cache_creation_1h_tokens` when the
+response includes the per-TTL breakdown. Otherwise the total is in
+`prompt_cache_creation_tokens`.
 
 ## Recording streamed LLM responses
 

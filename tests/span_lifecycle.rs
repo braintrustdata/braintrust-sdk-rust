@@ -776,23 +776,30 @@ fn usage_extractors_return_expected_metrics() {
             "prompt_tokens": 10,
             "completion_tokens": 5,
             "total_tokens": 15,
-            "reasoning_tokens": 2
+            "completion_tokens_details": {"reasoning_tokens": 2}
         }
     }));
     assert_eq!(openai_usage.prompt_tokens(), Some(10));
     assert_eq!(openai_usage.completion_tokens(), Some(5));
-    assert_eq!(openai_usage.total_tokens(), Some(15));
-    assert_eq!(openai_usage.reasoning_tokens(), Some(2));
+    assert_eq!(openai_usage.tokens(), Some(15));
+    assert_eq!(openai_usage.completion_reasoning_tokens(), Some(2));
 
     let anthropic_usage = extract_anthropic_usage(&json!({
         "usage": {
             "input_tokens": 3,
-            "output_tokens": 7
+            "output_tokens": 7,
+            "cache_read_input_tokens": 20,
+            "cache_creation_input_tokens": 10,
+            "cache_creation": {"ephemeral_5m_input_tokens": 10}
         }
     }));
-    assert_eq!(anthropic_usage.prompt_tokens(), Some(3));
+    assert_eq!(anthropic_usage.prompt_tokens(), Some(33));
     assert_eq!(anthropic_usage.completion_tokens(), Some(7));
-    assert_eq!(anthropic_usage.total_tokens(), Some(10));
+    assert_eq!(anthropic_usage.tokens(), Some(40));
+    assert_eq!(anthropic_usage.prompt_cached_tokens(), Some(20));
+    assert_eq!(anthropic_usage.prompt_cache_creation_5m_tokens(), Some(10));
+    assert_eq!(anthropic_usage.prompt_cache_creation_1h_tokens(), None);
+    assert_eq!(anthropic_usage.prompt_cache_creation_tokens(), None);
 }
 
 #[tokio::test]

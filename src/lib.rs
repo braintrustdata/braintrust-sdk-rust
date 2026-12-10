@@ -4,7 +4,6 @@ mod delivery;
 mod error;
 pub mod eval;
 mod experiments;
-mod extractors;
 mod feedback;
 mod http;
 mod ids;
@@ -26,6 +25,7 @@ mod stream;
 #[cfg(test)]
 pub(crate) mod test_utils;
 mod types;
+mod usage;
 
 /// Generated client for the public Braintrust REST API.
 pub use braintrust_api_client as api;
@@ -45,7 +45,6 @@ pub use experiments::{
     ExportedExperiment, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
     ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
-pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use ids::{InvalidId, RowId, SpanId, TraceId};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenError, TokenFuture, TokenProvider};
@@ -63,10 +62,10 @@ pub use stream::{
     StreamMetadata, StreamMetadataBuilder, StreamRecording, ToolCall, ToolCallBuilder,
 };
 pub use types::{
-    CompletionTokensDetails, InvalidSpanObjectType, ParentSpanBuilder, ParentSpanInfo,
-    ParentSpanKind, PromptTokensDetails, SpanObjectType, SpanType, UnknownSpanType, Usage,
-    UsageMetrics,
+    InvalidSpanObjectType, ParentSpanBuilder, ParentSpanInfo, ParentSpanKind, SpanObjectType,
+    SpanType, UnknownSpanType,
 };
+pub use usage::{extract_anthropic_usage, extract_openai_usage, UsageMetrics};
 
 pub use runtime::ServiceRuntime;
 pub use service::{configure_service, ServiceConfig};
