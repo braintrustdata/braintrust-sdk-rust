@@ -119,7 +119,7 @@ impl Feedback {
         }
         let row = |row_id: String, is_merge: bool, extra: HashMap<String, Value>| SpanPayload {
             row_id,
-            span_id: None,
+            position: None,
             is_merge,
             feedback: Some(self.source),
             span_components: target.span_components.clone(),
@@ -323,7 +323,7 @@ mod tests {
             .build()
             .into_payloads(target());
         assert_eq!(payloads.len(), 2);
-        assert!(payloads.iter().all(|payload| payload.span_id.is_none()));
+        assert!(payloads.iter().all(|payload| payload.position.is_none()));
         assert!(payloads
             .iter()
             .all(|payload| payload.feedback == Some(FeedbackSource::External)));

@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::fmt;
 
+use crate::ids::{SpanId, TraceId};
 use crate::span_components::SpanComponents;
 
 pub const LOGS_API_VERSION: u8 = 2;
@@ -604,16 +605,22 @@ pub(crate) struct Logs3Row {
     pub audit_source: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Where a span sits in its trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpanPosition {
+    pub span_id: SpanId,
+    pub root_span_id: TraceId,
+    pub span_parents: Option<Vec<SpanId>>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct SpanPayload {
     pub row_id: String,
-    /// `None` updates an existing row without sending trace identity, so the
-    /// row keeps its span, root and parents.
-    pub span_id: Option<String>,
+    /// `None` for row-only writes such as feedback.
+    pub position: Option<SpanPosition>,
     pub is_merge: bool,
     /// Set on feedback rows: their audit source, and they are never folded
     /// into other queued rows, so their provenance survives.
-    #[serde(skip)]
     pub feedback: Option<crate::FeedbackSource>,
     pub span_components: Option<SpanComponents>,
     pub org_id: String,
@@ -650,16 +657,18 @@ pub enum ParentSpanInfo {
     Dataset {
         object_id: String,
     },
+    /// A parent span. New spans join its trace (`root_span_id`) and list its
+    /// `span_id` in `span_parents`.
     FullSpan {
         object_type: SpanObjectType,
         #[serde(skip_serializing_if = "Option::is_none")]
         object_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         compute_object_metadata_args: Option<Map<String, Value>>,
-        span_id: String,
-        root_span_id: String,
+        span_id: SpanId,
+        root_span_id: TraceId,
         #[serde(skip_serializing_if = "Option::is_none")]
-        span_parents: Option<Vec<String>>,
+        span_parents: Option<Vec<SpanId>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         propagated_event: Option<Map<String, Value>>,
     },
@@ -1190,10 +1199,10 @@ mod tests {
         let parent = ParentSpanInfo::FullSpan {
             object_type: SpanObjectType::Experiment,
             object_id: Some("exp-123".to_string()),
-            span_id: "span-1".to_string(),
-            root_span_id: "root-1".to_string(),
+            span_id: "span-1".parse().unwrap(),
+            root_span_id: "root-1".parse().unwrap(),
             compute_object_metadata_args: None,
-            span_parents: Some(vec!["parent-1".to_string()]),
+            span_parents: Some(vec!["parent-1".parse().unwrap()]),
             propagated_event: None,
         };
 
@@ -1227,7 +1236,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(object_type, SpanObjectType::Experiment);
-                assert_eq!(span_parents, Some(vec!["parent-1".to_string()]));
+                assert_eq!(span_parents, Some(vec!["parent-1".parse().unwrap()]));
             }
             _ => panic!("Expected FullSpan variant"),
         }
@@ -1238,10 +1247,10 @@ mod tests {
         let parent = ParentSpanInfo::FullSpan {
             object_type: SpanObjectType::ProjectLogs,
             object_id: Some("proj-123".to_string()),
-            span_id: "span-1".to_string(),
-            root_span_id: "root-1".to_string(),
+            span_id: "span-1".parse().unwrap(),
+            root_span_id: "root-1".parse().unwrap(),
             compute_object_metadata_args: None,
-            span_parents: Some(vec!["parent-1".to_string()]),
+            span_parents: Some(vec!["parent-1".parse().unwrap()]),
             propagated_event: Some(Map::from_iter([(
                 "metrics".to_string(),
                 json!({ "foo": 0.1 }),

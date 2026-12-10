@@ -34,9 +34,9 @@ async fn flush_rows(rows: usize) -> (Vec<usize>, Duration) {
         let exported = {
             let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
             components.object_id = Some("proj-id".to_string());
-            components.row_id = Some(format!("row-{i}"));
-            components.span_id = Some(format!("span-{i}"));
-            components.root_span_id = Some(format!("root-{i}"));
+            components.row_id = Some(format!("row-{i}").parse().unwrap());
+            components.span_id = Some(format!("span-{i}").parse().unwrap());
+            components.root_span_id = Some(format!("root-{i}").parse().unwrap());
             components
         }
         .to_str();
@@ -121,9 +121,9 @@ async fn rate_limited_project_does_not_block_other_projects() {
         let exported = {
             let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
             components.object_id = Some(project.to_string());
-            components.row_id = Some(format!("row-{i}"));
-            components.span_id = Some(format!("span-{i}"));
-            components.root_span_id = Some(format!("root-{i}"));
+            components.row_id = Some(format!("row-{i}").parse().unwrap());
+            components.span_id = Some(format!("span-{i}").parse().unwrap());
+            components.root_span_id = Some(format!("root-{i}").parse().unwrap());
             components
         }
         .to_str();

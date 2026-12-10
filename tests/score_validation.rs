@@ -123,9 +123,9 @@ async fn uploaded_rows(server: &MockServer) -> Vec<Value> {
 fn exported_project_span() -> String {
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.object_id = Some("proj-id".into());
-    components.row_id = Some("row-id".into());
-    components.span_id = Some("span-id".into());
-    components.root_span_id = Some("root-id".into());
+    components.row_id = Some("row-id".parse().unwrap());
+    components.span_id = Some("span-id".parse().unwrap());
+    components.root_span_id = Some("root-id".parse().unwrap());
     components.to_str()
 }
 
@@ -269,9 +269,9 @@ async fn client_span_updates_check_scores_the_exported_span_propagates() {
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.object_id = Some("proj-id".into());
-        components.row_id = Some("row-id".into());
-        components.span_id = Some("span-id".into());
-        components.root_span_id = Some("root-id".into());
+        components.row_id = Some("row-id".parse().unwrap());
+        components.span_id = Some("span-id".parse().unwrap());
+        components.root_span_id = Some("root-id".parse().unwrap());
         components.propagated_event = Some(serde_json::Map::from_iter([(
             "scores".to_string(),
             json!({"accuracy": 2.0}),
@@ -332,8 +332,8 @@ async fn spans_reject_invalid_scores_inherited_from_their_parent() {
             object_type: SpanObjectType::ProjectLogs,
             object_id: Some("proj-id".into()),
             compute_object_metadata_args: None,
-            span_id: "parent-span".into(),
-            root_span_id: "root-span".into(),
+            span_id: "parent-span".parse().unwrap(),
+            root_span_id: "root-span".parse().unwrap(),
             span_parents: None,
             propagated_event: Some(serde_json::Map::from_iter([(
                 "scores".to_string(),

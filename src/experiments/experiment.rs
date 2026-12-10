@@ -538,7 +538,7 @@ impl<
             // No span id: the update leaves the row's trace identity alone.
             let payload = SpanPayload {
                 row_id: id.to_string(),
-                span_id: None,
+                position: None,
                 is_merge: true,
                 feedback: None,
                 span_components: None,

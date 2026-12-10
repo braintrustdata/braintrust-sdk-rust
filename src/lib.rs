@@ -7,6 +7,7 @@ mod experiments;
 mod extractors;
 mod feedback;
 mod http;
+mod ids;
 mod internal;
 mod json_merge;
 mod log_queue;
@@ -46,6 +47,7 @@ pub use experiments::{
 };
 pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
+pub use ids::{InvalidId, RowId, SpanId, TraceId};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, OrgInfo, DEFAULT_API_URL,
