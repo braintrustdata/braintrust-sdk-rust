@@ -316,6 +316,9 @@ pub(crate) async fn summarize(writes: Vec<Write>) -> Receipt {
     for result in results {
         match result {
             Ok(_) => delivered += 1,
+            // A write rejected for an invalid score was never queued, so it
+            // neither delivered nor failed delivery.
+            Err(WriteError::InvalidScore(_)) => {}
             Err(WriteError::Admission(error)) => return Err(error.into()),
             Err(WriteError::Execution(error)) => return Err(error.into()),
             Err(WriteError::Delivery(error)) => {

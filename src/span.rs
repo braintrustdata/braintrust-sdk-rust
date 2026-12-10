@@ -24,7 +24,8 @@ use crate::types::{
 #[builder(derive(Clone))]
 #[non_exhaustive]
 pub struct SpanLog {
-    /// Score values (0-1 range recommended) for evaluation.
+    /// Score values. Each must have a nonblank name and a finite value within
+    /// `0..=1`; see [`InvalidScore`](crate::InvalidScore).
     #[builder(field)]
     pub(crate) scores: Option<HashMap<String, f64>>,
     #[builder(field)]
@@ -84,14 +85,26 @@ pub struct SpanLog {
     pub(crate) skip_span_origin: bool,
 }
 
+impl SpanLog {
+    /// Apply the shared score rule before any part of this event is queued.
+    pub(crate) fn check_scores(&self) -> std::result::Result<(), crate::InvalidScore> {
+        crate::score::check_all(self.scores.as_ref())
+    }
+}
+
 impl<S: span_log_builder::State> SpanLogBuilder<S> {
-    /// Set multiple scores at once.
+    /// Set multiple scores at once, replacing earlier ones.
+    ///
+    /// Each score must have a nonblank name and a finite value within `0..=1`.
+    /// A logging call whose event breaks this rule is rejected as a whole with
+    /// [`InvalidScore`](crate::InvalidScore), and nothing from it is queued.
     pub fn scores(mut self, scores: HashMap<String, f64>) -> Self {
         self.scores = Some(scores);
         self
     }
 
-    /// Add a single score (0-1 range recommended).
+    /// Add a single score. It must have a nonblank name and a finite value
+    /// within `0..=1`; see [`scores`](Self::scores).
     pub fn score(mut self, key: impl Into<String>, value: f64) -> Self {
         self.scores
             .get_or_insert_with(HashMap::new)
@@ -190,6 +203,10 @@ pub(crate) trait SpanSubmitter: Send + Sync {
     fn watch_failures(&self) -> Option<Arc<crate::log_queue::observation::FailureWatch>> {
         None
     }
+
+    /// Report a write rejected before anything was reserved or queued, such as
+    /// for an invalid score, to failure watches.
+    fn report_rejected(&self, _error: &crate::WriteError) {}
 
     /// Client provenance defaults shared by every span factory.
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
@@ -602,10 +619,42 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         &self.row_id
     }
 
+    /// Check the scores a snapshot would record: the event's own and any the
+    /// span inherits from its parent's propagated event, which are merged over
+    /// the span's data in every snapshot. A failure is reported to failure
+    /// watches before it is returned.
+    fn check_scores(
+        &self,
+        inner: &SpanData,
+        event: Option<&SpanLog>,
+    ) -> std::result::Result<(), crate::WriteError> {
+        let checked = event.map_or(Ok(()), SpanLog::check_scores).and_then(|()| {
+            match &inner.propagated_event {
+                Some(propagated) => {
+                    let mut inherited = crate::types::SpanEventData::default();
+                    inherited.apply_propagated_event(propagated);
+                    crate::score::check_all(inherited.scores.as_ref())
+                }
+                None => Ok(()),
+            }
+        });
+        checked.map_err(|invalid| {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            error
+        })
+    }
+
     /// Log event data to this span. All fields are optional.
     /// Multiple calls will merge data (later values overwrite earlier ones).
     /// Each call attempts admission immediately. Await the returned token for full
     /// delivery; ignoring it leaves accepted work running automatically.
+    ///
+    /// An event with an invalid score is rejected when this is called with
+    /// [`WriteError::InvalidScore`](crate::WriteError::InvalidScore). None of
+    /// that event is merged into the span or queued. Scores the span inherits
+    /// from its parent's propagated event are checked the same way, here and
+    /// by [`end`](Self::end), since every snapshot records them.
     pub fn log(
         &self,
         event: SpanLog,
@@ -614,6 +663,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
+        if let Err(error) = self.check_scores(&inner, Some(&event)) {
+            return crate::Completion::rejected(error);
+        }
         if inner.end_time.is_some() {
             tracing::warn!(row_id = %self.row_id, "ignoring mutation of a finished span");
             return crate::Completion::finished(Ok(crate::DeliveryReceipt::new()));
@@ -645,6 +697,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .expect("span mutex should not be poisoned");
         if let Some(outcome) = &inner.end_outcome {
             return outcome.observe();
+        }
+        if let Err(error) = self.check_scores(&inner, Some(&event)) {
+            return crate::Completion::rejected(error);
         }
         let outcome = WriteOutcome::default();
         apply_span_log_to_data(&mut inner, event);
@@ -698,10 +753,13 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
-        inner.end_time.get_or_insert(end_time);
         if let Some(outcome) = &inner.end_outcome {
             return outcome.observe();
         }
+        if let Err(error) = self.check_scores(&inner, None) {
+            return crate::Completion::rejected(error);
+        }
+        inner.end_time.get_or_insert(end_time);
         let outcome = WriteOutcome::default();
         let payload = current_span_payload(&mut inner);
         let completion = self.submitter.submit(
