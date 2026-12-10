@@ -31,7 +31,7 @@ impl CaseRunner {
             })
             .await
         } else {
-            task.run(&case.input, &hooks).await
+            super::blocking::invoke_async(|| task.run(&case.input, &hooks)).await
         };
         let mut errors = Vec::new();
         let output = match computed {
@@ -68,14 +68,15 @@ impl CaseRunner {
                         })
                         .await
                     } else {
-                        scorer
-                            .score(ScorerArgs {
+                        super::blocking::invoke_async(|| {
+                            scorer.score(ScorerArgs {
                                 input: &case.input,
                                 output: &output,
                                 expected: case.expected.as_ref(),
                                 metadata: metadata.as_ref().as_ref(),
                             })
-                            .await
+                        })
+                        .await
                     };
                     (name, result)
                 });
@@ -515,5 +516,87 @@ mod tests {
                 "<blank>"
             ]
         );
+    }
+
+    struct PanicTask;
+    #[async_trait]
+    impl Task<usize, usize> for PanicTask {
+        async fn run(&self, _: &usize, _: &TaskHooks<'_, usize, usize>) -> anyhow::Result<usize> {
+            tokio::task::yield_now().await;
+            panic!("async task panic")
+        }
+    }
+    struct PanicScorer;
+    #[async_trait]
+    impl Scorer<usize, usize> for PanicScorer {
+        fn name(&self) -> &str {
+            "panics"
+        }
+        async fn score(&self, _: ScorerArgs<'_, usize, usize>) -> anyhow::Result<Scores> {
+            tokio::task::yield_now().await;
+            panic!("async scorer panic")
+        }
+    }
+    struct Doubled;
+    #[async_trait]
+    impl Task<usize, usize> for Doubled {
+        async fn run(
+            &self,
+            input: &usize,
+            _: &TaskHooks<'_, usize, usize>,
+        ) -> anyhow::Result<usize> {
+            Ok(input * 2)
+        }
+    }
+    struct Fixed;
+    #[async_trait]
+    impl Scorer<usize, usize> for Fixed {
+        fn name(&self) -> &str {
+            "fixed"
+        }
+        async fn score(&self, _: ScorerArgs<'_, usize, usize>) -> anyhow::Result<Scores> {
+            tokio::task::yield_now().await;
+            Ok(vec![Score::new("fixed", 0.5)])
+        }
+    }
+
+    #[tokio::test]
+    async fn async_task_panics_become_task_errors() {
+        let result = CaseRunner::run(
+            Case {
+                input: 1,
+                ..Default::default()
+            },
+            &EvalDefinition::new(Box::new(PanicTask), vec![]).unwrap(),
+            None,
+        )
+        .await;
+        assert!(result.output.is_none());
+        let [CaseError::Task { source }] = result.errors.as_slice() else {
+            panic!("the panic must be reported as a task error")
+        };
+        assert!(source.to_string().contains("async task panic"));
+    }
+
+    #[tokio::test]
+    async fn async_scorer_panics_keep_the_other_scores() {
+        let scorers: Vec<Box<dyn Scorer<usize, usize>>> =
+            vec![Box::new(PanicScorer), Box::new(Fixed)];
+        let result = CaseRunner::run(
+            Case {
+                input: 1,
+                ..Default::default()
+            },
+            &EvalDefinition::new(Box::new(Doubled), scorers).unwrap(),
+            None,
+        )
+        .await;
+        assert_eq!(result.output, Some(2));
+        assert_eq!(result.scores, [Score::new("fixed", 0.5)]);
+        let [CaseError::Scorer { name, source }] = result.errors.as_slice() else {
+            panic!("the panic must be reported as a scorer error")
+        };
+        assert_eq!(name, "panics");
+        assert!(source.to_string().contains("async scorer panic"));
     }
 }
