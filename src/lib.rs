@@ -57,9 +57,10 @@ pub use score::InvalidScore;
 pub use span::{SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginBuilder, SpanOriginEnvironment};
 pub use span_components::{project_logs_identifier, ProjectLogsIdentifier, SpanComponents};
 pub use stream::{
-    wrap_stream_with_span, BraintrustStream, ChatMessage, ChatMessageBuilder, FinalizedStream,
-    FinalizedStreamBuilder, FunctionCall, FunctionCallBuilder, OutputChoice, OutputChoiceBuilder,
-    StreamMetadata, StreamMetadataBuilder, ToolCall, ToolCallBuilder,
+    wrap_stream_with_span, AccumulatedChatCompletion, AccumulatedChatCompletionBuilder,
+    ChatCompletionAccumulator, ChatMessage, ChatMessageBuilder, FunctionCall, FunctionCallBuilder,
+    MessageContent, OutputChoice, OutputChoiceBuilder, RecordedStream, StreamFormat,
+    StreamMetadata, StreamMetadataBuilder, StreamRecording, ToolCall, ToolCallBuilder,
 };
 pub use types::{
     CompletionTokensDetails, InvalidSpanObjectType, ParentSpanBuilder, ParentSpanInfo,

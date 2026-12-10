@@ -960,6 +960,13 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         }
         completion
     }
+    /// The span's start time in seconds since the Unix epoch.
+    pub fn start_time(&self) -> Option<f64> {
+        self.inner
+            .lock()
+            .expect("span mutex should not be poisoned")
+            .start_time
+    }
     /// The chosen end time, including while final admission needs retrying.
     pub fn end_time(&self) -> Option<f64> {
         self.inner

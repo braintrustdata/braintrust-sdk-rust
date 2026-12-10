@@ -1,5 +1,17 @@
 use super::*;
-use serde_json::json;
+use serde_json::{json, Value};
+
+fn text(message: &ChatMessage) -> Option<&str> {
+    message.content().and_then(MessageContent::as_text)
+}
+
+fn accumulate(chunks: impl IntoIterator<Item = Value>) -> AccumulatedChatCompletion {
+    let mut stream = ChatCompletionAccumulator::new();
+    for chunk in chunks {
+        stream.push(chunk);
+    }
+    stream.current_value()
+}
 
 #[test]
 fn aggregates_content_from_streaming_values() {
@@ -34,7 +46,7 @@ fn aggregates_content_from_streaming_values() {
         }),
     ];
 
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     for chunk in chunks {
         stream.push(chunk);
     }
@@ -47,7 +59,7 @@ fn aggregates_content_from_streaming_values() {
     let choice = &finalized.output()[0];
     assert_eq!(choice.index(), 0);
     assert_eq!(choice.message().role(), Some("assistant"));
-    assert_eq!(choice.message().content(), Some("Hello world!"));
+    assert_eq!(text(choice.message()), Some("Hello world!"));
     assert_eq!(choice.finish_reason(), Some("stop"));
 
     // Check metadata
@@ -79,7 +91,7 @@ fn aggregates_usage_from_final_chunk() {
         }),
     ];
 
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     for chunk in chunks {
         stream.push(chunk);
     }
@@ -117,7 +129,7 @@ fn aggregates_usage_with_input_output_token_aliases() {
         }),
     ];
 
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     for chunk in chunks {
         stream.push(chunk);
     }
@@ -188,7 +200,7 @@ fn aggregates_tool_calls_from_streaming_values() {
         }),
     ];
 
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     for chunk in chunks {
         stream.push(chunk);
     }
@@ -247,7 +259,7 @@ fn aggregates_detailed_usage_from_final_chunk() {
         }),
     ];
 
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     for chunk in chunks {
         stream.push(chunk);
     }
@@ -279,7 +291,7 @@ fn aggregates_detailed_usage_from_final_chunk() {
 
 #[test]
 fn skips_keep_alive_markers() {
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
 
     // Push a keep-alive marker
     stream.push(json!({"_keep_alive": true}));
@@ -299,7 +311,7 @@ fn caches_finalized_result() {
         "created": 1
     });
 
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     stream.push(chunk);
 
     // First call computes - extract content and drop borrow
@@ -308,7 +320,7 @@ fn caches_finalized_result() {
         first
             .output()
             .first()
-            .and_then(|c| c.message().content().map(String::from))
+            .and_then(|c| text(c.message()).map(String::from))
     };
 
     // Second call returns cached
@@ -317,7 +329,7 @@ fn caches_finalized_result() {
         second
             .output()
             .first()
-            .and_then(|c| c.message().content().map(String::from))
+            .and_then(|c| text(c.message()).map(String::from))
     };
 
     assert_eq!(first_content, second_content);
@@ -326,16 +338,16 @@ fn caches_finalized_result() {
 
 #[test]
 fn snapshots_follow_new_chunks_and_preserve_sparse_tool_indices() {
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     stream.push(json!({"choices":[{"delta":{"content":"first", "tool_calls":[{"index":7,"id":"tool-seven","type":"function","function":{"name":"lookup","arguments":"{\"query\":"}}]}}]}));
     assert_eq!(
-        stream.final_value().output()[0].message().content(),
+        text(stream.final_value().output()[0].message()),
         Some("first")
     );
     stream.push(json!({"choices":[{"delta":{"content":" second", "tool_calls":[{"index":7,"function":{"arguments":"\"value\"}"}}]}}]}));
     let snapshot = stream.final_value();
     let message = snapshot.output()[0].message();
-    assert_eq!(message.content(), Some("first second"));
+    assert_eq!(text(message), Some("first second"));
     let calls = message.tool_calls().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id(), "tool-seven");
@@ -344,7 +356,7 @@ fn snapshots_follow_new_chunks_and_preserve_sparse_tool_indices() {
 
 #[test]
 fn ignores_unknown_and_malformed_chunks_without_losing_valid_output() {
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     for chunk in [
         json!(null),
         json!({"unknown": true}),
@@ -355,7 +367,7 @@ fn ignores_unknown_and_malformed_chunks_without_losing_valid_output() {
         stream.push(chunk);
     }
     let snapshot = stream.current_value();
-    assert_eq!(snapshot.output()[0].message().content(), Some("valid"));
+    assert_eq!(text(snapshot.output()[0].message()), Some("valid"));
     assert_eq!(snapshot.usage().unwrap().total_tokens(), None);
     assert_eq!(stream.chunk_count(), 5);
 }
@@ -371,7 +383,7 @@ fn builders_preserve_defaults_conveniences_and_wire_format() {
     assert_eq!(ToolCall::builder().build().call_type(), "function");
     assert_eq!(
         serde_json::to_value(ChatMessage::builder().build()).unwrap(),
-        json!({})
+        json!({"content": null})
     );
     let choice = OutputChoice::builder()
         .message(
@@ -382,7 +394,7 @@ fn builders_preserve_defaults_conveniences_and_wire_format() {
         )
         .finish_reason("tool_calls")
         .build();
-    let finalized = FinalizedStream::builder()
+    let finalized = AccumulatedChatCompletion::builder()
         .output(vec![OutputChoice::builder().build()])
         .add_output(choice)
         .metadata(
@@ -397,8 +409,8 @@ fn builders_preserve_defaults_conveniences_and_wire_format() {
     assert_eq!(
         serde_json::to_value(finalized.output()).unwrap(),
         json!([
-            {"index":0,"message":{},"logprobs":null},
-            {"index":0,"message":{"role":"assistant","tool_calls":[
+            {"index":0,"message":{"content":null},"logprobs":null},
+            {"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
                 {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}
             ]},"logprobs":null,"finish_reason":"tool_calls"}
         ])
@@ -412,7 +424,7 @@ fn builders_preserve_defaults_conveniences_and_wire_format() {
         .extra_field("model", "extra")
         .build();
     assert_eq!(collision.to_map().unwrap()["model"], "extra");
-    let empty = FinalizedStream::builder().build();
+    let empty = AccumulatedChatCompletion::builder().build();
     assert!(empty.output().is_empty());
     assert!(empty.usage().is_none());
     assert!(empty.metadata().is_empty());
@@ -420,7 +432,7 @@ fn builders_preserve_defaults_conveniences_and_wire_format() {
 
 #[test]
 fn orders_interleaved_tool_calls_by_index() {
-    let mut stream = BraintrustStream::new();
+    let mut stream = ChatCompletionAccumulator::new();
     stream.push(json!({"choices":[{"delta":{"tool_calls":[
         {"index":7,"id":"seven","function":{"arguments":"a"}},
         {"index":2,"id":"two","function":{"arguments":"x"}}
@@ -440,4 +452,99 @@ fn orders_interleaved_tool_calls_by_index() {
             .collect::<Vec<_>>(),
         vec![("two", "xy"), ("seven", "ab")]
     );
+}
+
+#[test]
+fn tool_calls_keep_streamed_name_and_raw_arguments() {
+    // Argument keys named `name`/`arguments` must not replace the call itself.
+    let snapshot = accumulate([
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
+            {"index":0,"id":"call-1","type":"function",
+             "function":{"name":"lookup","arguments":"{\"name\":\"Paris\","}}
+        ]}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"\"arguments\":\"x\"}"}}
+        ]}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":1,"id":"call-2","type":"function","function":{"name":"broken","arguments":"{not json"}}
+        ]}}]}),
+    ]);
+    let calls = snapshot.output()[0].message().tool_calls().unwrap();
+    assert_eq!(calls[0].function().name(), "lookup");
+    assert_eq!(
+        calls[0].function().arguments(),
+        r#"{"name":"Paris","arguments":"x"}"#
+    );
+    assert_eq!(calls[1].function().name(), "broken");
+    assert_eq!(calls[1].function().arguments(), "{not json");
+}
+
+#[test]
+fn keeps_each_choice_separate_by_index() {
+    let snapshot = accumulate([
+        json!({"choices":[
+            {"index":1,"delta":{"role":"assistant","content":"Hi"}},
+            {"index":0,"delta":{"role":"assistant","content":"Hel"}}
+        ]}),
+        json!({"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}),
+        json!({"choices":[{"index":1,"delta":{"content":"!"},"finish_reason":"length"}]}),
+    ]);
+    assert_eq!(
+        serde_json::to_value(snapshot.output()).unwrap(),
+        json!([
+            {"index":0,"message":{"role":"assistant","content":"Hello"},"logprobs":null,"finish_reason":"stop"},
+            {"index":1,"message":{"role":"assistant","content":"Hi!"},"logprobs":null,"finish_reason":"length"}
+        ])
+    );
+}
+
+#[test]
+fn tool_only_output_records_null_content() {
+    let snapshot = accumulate([json!({"choices":[{"index":0,"delta":{
+        "role":"assistant","content":"",
+        "tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]
+    }}]})]);
+    let message = serde_json::to_value(snapshot.output()[0].message()).unwrap();
+    assert_eq!(message["content"], Value::Null);
+    assert!(message.as_object().unwrap().contains_key("content"));
+}
+
+#[test]
+fn records_reasoning_and_refusal_text() {
+    let snapshot = accumulate([
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Think"}}]}),
+        json!({"choices":[{"index":0,"delta":{"reasoning_content":"ing","refusal":"No."}}]}),
+    ]);
+    let message = snapshot.output()[0].message();
+    assert_eq!(message.content(), None);
+    assert_eq!(message.reasoning_content(), Some("Thinking"));
+    assert_eq!(message.refusal(), Some("No."));
+}
+
+#[test]
+fn tool_calls_without_index_follow_ids() {
+    let snapshot = accumulate([
+        json!({"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"one","arguments":"{"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"two","arguments":"[]"}}]}}]}),
+    ]);
+    let calls = snapshot.output()[0].message().tool_calls().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| (c.id(), c.function().name(), c.function().arguments()))
+            .collect::<Vec<_>>(),
+        vec![("a", "one", "{}"), ("b", "two", "[]")]
+    );
+}
+
+#[test]
+fn message_content_supports_text_and_parts() {
+    let parts = MessageContent::from(vec![json!({"type":"text","text":"hi"})]);
+    assert_eq!(parts.as_text(), None);
+    assert_eq!(
+        serde_json::to_value(ChatMessage::builder().content(parts).build()).unwrap(),
+        json!({"content":[{"type":"text","text":"hi"}]})
+    );
+    assert_eq!(MessageContent::from("hi").as_text(), Some("hi"));
 }

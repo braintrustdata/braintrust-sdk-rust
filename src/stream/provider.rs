@@ -1,6 +1,5 @@
-//! Parsing of the existing OpenAI-compatible stream format.
+//! Parsing of OpenAI Chat Completions chunks.
 use serde::Deserialize;
-use serde_json::Value;
 
 /// OpenAI-style streaming chunk structure for deserialization.
 #[derive(Debug, Clone, Deserialize)]
@@ -13,13 +12,17 @@ pub(super) struct StreamChunk {
     pub usage: Option<StreamUsage>,
 }
 
-/// Delta from a streaming chunk (typed for role/content/tool_calls).
+/// Delta from a streaming chunk.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(super) struct StreamDelta {
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub refusal: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<StreamToolCall>>,
 }
@@ -49,6 +52,8 @@ pub(super) struct StreamFunctionCall {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct StreamChoice {
+    #[serde(default)]
+    pub index: usize,
     #[serde(default)]
     pub delta: Option<StreamDelta>,
     #[serde(default)]
@@ -106,28 +111,6 @@ struct CompletionTokensDetails {
         alias = "completion_reasoning_tokens"
     )]
     reasoning_tokens: Option<i64>,
-}
-
-/// Meaningful output, excluding role-only, empty-choice and usage-only chunks.
-pub(super) fn has_content(value: &Value) -> bool {
-    value
-        .get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|choices| {
-            choices.iter().any(|choice| {
-                let Some(delta) = choice.get("delta") else {
-                    return false;
-                };
-                delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                    || delta
-                        .get("tool_calls")
-                        .and_then(Value::as_array)
-                        .is_some_and(|calls| !calls.is_empty())
-            })
-        })
 }
 
 pub(super) fn normalize_usage(u: &StreamUsage) -> crate::UsageMetrics {

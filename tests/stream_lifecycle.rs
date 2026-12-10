@@ -1,5 +1,5 @@
 mod support;
-use braintrust_sdk_rust::{wrap_stream_with_span, BraintrustClient};
+use braintrust_sdk_rust::{wrap_stream_with_span, BraintrustClient, StreamRecording};
 use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -45,8 +45,16 @@ async fn rows(server: &MockServer) -> Vec<Value> {
         })
         .collect()
 }
-// Error values need neither Display nor Debug; original provider items survive.
+// Error values need only Display; original provider items survive.
 struct ProviderError;
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rate limited: retry later")
+    }
+}
+fn openai() -> StreamRecording {
+    StreamRecording::openai_chat_completions()
+}
 
 #[tokio::test]
 async fn exhaustion_finalizes_once_after_role_only_and_usage_only_chunks() {
@@ -65,6 +73,7 @@ async fn exhaustion_finalizes_once_after_role_only_and_usage_only_chunks() {
     let mut wrapped = wrap_stream_with_span(
         stream::iter(chunks.clone().into_iter().map(Ok::<_, ProviderError>)),
         span.clone(),
+        openai(),
     );
     for expected in chunks {
         assert_eq!(wrapped.next().await.map(|r| r.ok()), Some(Some(expected)));
@@ -85,6 +94,47 @@ async fn exhaustion_finalizes_once_after_role_only_and_usage_only_chunks() {
     assert!(rows
         .iter()
         .any(|r| r["metrics"].get("time_to_first_token").is_some()));
+    assert!(rows.iter().any(|r| r["metadata"]["provider"] == "openai"));
+}
+
+#[tokio::test]
+async fn records_typed_items_with_configured_provider_and_ttft_from_span_start() {
+    #[derive(serde::Serialize)]
+    struct Chunk {
+        choices: Vec<Value>,
+    }
+    let server = MockServer::start().await;
+    let client = client(&server).await;
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        - 5.0;
+    let span = client
+        .span_builder_with_credentials("token", "org")
+        .project_name("test-project")
+        .start_time(start)
+        .build();
+    let chunk = Chunk {
+        choices: vec![json!({"index":0,"delta":{"content":"hi"}})],
+    };
+    let wrapped = wrap_stream_with_span(
+        stream::iter([Ok::<_, ProviderError>(chunk)]),
+        span,
+        openai().with_provider("groq"),
+    );
+    assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 1);
+    client.shutdown(Duration::from_secs(5)).await.unwrap();
+    let rows = rows(&server).await;
+    let ttft = rows
+        .iter()
+        .find_map(|r| r["metrics"]["time_to_first_token"].as_f64())
+        .unwrap();
+    assert!(ttft >= 5.0, "TTFT {ttft} must count from span start");
+    assert!(rows.iter().any(|r| r["metadata"]["provider"] == "groq"));
+    assert!(rows
+        .iter()
+        .any(|r| r["output"][0]["message"]["content"] == "hi"));
 }
 
 #[tokio::test]
@@ -100,7 +150,7 @@ async fn early_drop_submits_partial_output_and_error_without_waiting_for_eof() {
         Err(ProviderError),
     ])
     .chain(stream::pending());
-    let mut wrapped = wrap_stream_with_span(inner, span.clone());
+    let mut wrapped = wrap_stream_with_span(inner, span.clone(), openai());
     assert!(matches!(wrapped.next().await, Some(Ok(_))));
     assert!(matches!(wrapped.next().await, Some(Err(ProviderError))));
     drop(wrapped);
@@ -110,7 +160,9 @@ async fn early_drop_submits_partial_output_and_error_without_waiting_for_eof() {
     assert!(rows
         .iter()
         .any(|r| r["output"][0]["message"]["content"] == "partial"));
-    assert!(rows.iter().any(|r| r["error"] == "stream failed"));
+    assert!(rows
+        .iter()
+        .any(|r| r["error"] == "rate limited: retry later"));
     assert!(rows.iter().any(|r| r["metrics"].get("end").is_some()));
 }
 
@@ -127,6 +179,7 @@ async fn role_only_stream_does_not_record_time_to_first_token() {
             json!({"choices":[{"delta":{"role":"assistant"}}]}),
         )]),
         span,
+        openai(),
     );
     let _ = wrapped.collect::<Vec<_>>().await;
     client.shutdown(Duration::from_secs(5)).await.unwrap();
@@ -172,6 +225,7 @@ async fn stream_exhaustion_waits_for_its_final_write_without_flushing_unrelated_
             json!({"choices":[{"delta":{"content":"hello"}}]}),
         )]),
         span.clone(),
+        openai(),
     );
     assert!(matches!(wrapped.next().await, Some(Ok(_))));
     let finished = tokio::time::timeout(Duration::from_secs(3), wrapped.next()).await;
