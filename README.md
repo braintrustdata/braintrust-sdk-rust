@@ -134,6 +134,37 @@ Typed endpoint requests are available through `braintrust_sdk_rust::api` and the
 standalone [API client crate](crates/braintrust-api-client/README.md). Provider
 responses can be inspected with `extract_openai_usage` and `extract_anthropic_usage`.
 
+## Recording streamed LLM responses
+
+`wrap_stream_with_span` yields a provider stream's items unchanged and records
+them on an LLM span: the assembled output (one choice per `index`, with tool
+calls passed through as streamed), usage metrics, `time_to_first_token` measured
+from the span's start, `metadata.model` and `metadata.provider`. Items can be raw
+JSON values or typed SDK chunks that implement `Serialize`; a provider error's
+`Display` message becomes the span's error. Start the span before sending the
+request.
+
+```rust,no_run
+use braintrust_sdk_rust::{wrap_stream_with_span, SpanHandle, StreamRecording};
+use futures::{Stream, StreamExt};
+
+async fn forward<E: std::fmt::Display>(
+    span: SpanHandle,
+    chunks: impl Stream<Item = Result<serde_json::Value, E>>,
+) -> Result<(), E> {
+    let recording = StreamRecording::openai_chat_completions();
+    let mut stream = wrap_stream_with_span(chunks, span, recording);
+    while let Some(chunk) = stream.next().await {
+        let _chunk = chunk?; // Forward each chunk to the caller.
+    }
+    Ok(())
+}
+```
+
+For an OpenAI-compatible gateway, record its pricing provider with
+`StreamRecording::openai_chat_completions().with_provider("groq")`. Use
+`ChatCompletionAccumulator` to assemble chunks without a span.
+
 ## Preserving existing span provenance
 
 For updates that must not replace an existing span's origin, build the update

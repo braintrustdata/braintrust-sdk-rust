@@ -22,7 +22,7 @@ impl ToolCall {
         &self.id
     }
 
-    /// Get the tool call type (typically "function").
+    /// Get the tool call type (`"function"` unless the stream said otherwise).
     pub fn call_type(&self) -> &str {
         &self.call_type
     }
@@ -49,22 +49,74 @@ impl FunctionCall {
         &self.name
     }
 
-    /// Get the function arguments (typically JSON string).
+    /// Get the function arguments: the JSON-encoded string exactly as the model
+    /// produced it, which may be malformed.
     pub fn arguments(&self) -> &str {
         &self.arguments
     }
 }
 
-/// A chat message in the output.
+/// Content of a chat message.
+///
+/// OpenAI Chat Completions streams produce [`MessageContent::Text`]. Other
+/// representations may be added as new formats are supported.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum MessageContent {
+    /// Plain text, logged as a JSON string.
+    Text(String),
+    /// Provider content parts (for example `{"type": "text", "text": "..."}`),
+    /// logged as given.
+    Parts(Vec<Value>),
+}
+
+impl MessageContent {
+    /// The text, if this content is plain text.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Parts(_) => None,
+        }
+    }
+}
+
+impl From<String> for MessageContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
+impl From<Vec<Value>> for MessageContent {
+    fn from(parts: Vec<Value>) -> Self {
+        Self::Parts(parts)
+    }
+}
+
+/// An assistant message in the output.
+///
+/// `content` is always serialized and is `null` when the model produced no
+/// text, for example when it only called tools.
 #[derive(bon::Builder, Clone, Debug, Default, Serialize)]
 #[non_exhaustive]
 pub struct ChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(into)]
     role: Option<String>,
+    #[builder(into)]
+    content: Option<MessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(into)]
-    content: Option<String>,
+    reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(into)]
+    refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ToolCall>>,
 }
@@ -75,9 +127,19 @@ impl ChatMessage {
         self.role.as_deref()
     }
 
-    /// Get the message content.
-    pub fn content(&self) -> Option<&str> {
-        self.content.as_deref()
+    /// Get the message content, or `None` when the model produced no text.
+    pub fn content(&self) -> Option<&MessageContent> {
+        self.content.as_ref()
+    }
+
+    /// Get reasoning text streamed as `reasoning_content`.
+    pub fn reasoning_content(&self) -> Option<&str> {
+        self.reasoning_content.as_deref()
+    }
+
+    /// Get the refusal text, if the model refused.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
     }
 
     /// Get the tool calls.
@@ -168,11 +230,11 @@ impl StreamMetadata {
     }
 }
 
-/// Aggregated result from a streaming response.
-#[derive(bon::Builder, Clone)]
+/// Chat completion assembled from streamed chunks.
+#[derive(bon::Builder, Clone, Debug)]
 #[non_exhaustive]
-pub struct FinalizedStream {
-    /// The output choices (matches OpenAI response format)
+pub struct AccumulatedChatCompletion {
+    /// The output choices, ordered by index (matches OpenAI response format)
     #[builder(field)]
     output: Vec<OutputChoice>,
     /// Usage metrics extracted from the stream
@@ -182,7 +244,7 @@ pub struct FinalizedStream {
     metadata: StreamMetadata,
 }
 
-impl FinalizedStream {
+impl AccumulatedChatCompletion {
     /// Get the output choices.
     pub fn output(&self) -> &[OutputChoice] {
         &self.output
@@ -213,7 +275,7 @@ impl<S: stream_metadata_builder::State> StreamMetadataBuilder<S> {
     }
 }
 
-impl<S: finalized_stream_builder::State> FinalizedStreamBuilder<S> {
+impl<S: accumulated_chat_completion_builder::State> AccumulatedChatCompletionBuilder<S> {
     /// Set the output choices.
     pub fn output(mut self, output: Vec<OutputChoice>) -> Self {
         self.output = output;
