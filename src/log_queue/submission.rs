@@ -76,9 +76,7 @@ impl SubmitCommand {
                     span_attributes: None,
                     extra: Default::default(),
                 },
-                parent_info: Some(ParentSpanInfo::ProjectLogs {
-                    object_id: "project".into(),
-                }),
+                parent_info: Some(ParentSpanInfo::project_logs("project")),
             },
         }
     }

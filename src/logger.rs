@@ -2009,15 +2009,11 @@ mod tests {
         // project registration HTTP call is needed.
         let span_a = client
             .span_builder_with_credentials("token-a", "org-a")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "proj-a".into(),
-            })
+            .parent_info(ParentSpanInfo::project_logs("proj-a"))
             .build();
         let span_b = client
             .span_builder_with_credentials("token-b", "org-b")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "proj-b".into(),
-            })
+            .parent_info(ParentSpanInfo::project_logs("proj-b"))
             .build();
 
         span_a.log(SpanLog {
@@ -2316,9 +2312,7 @@ mod tests {
         });
         let builder = client
             .span_builder_with_token_provider(Arc::new(Rotating(state.clone())), "org")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "project".into(),
-            });
+            .parent_info(ParentSpanInfo::project_logs("project"));
         for id in ["first", "second"] {
             let span = builder.clone().row_id(id.parse().unwrap()).build();
             span.log(crate::SpanLog::builder().name(id).build());

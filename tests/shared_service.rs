@@ -224,9 +224,7 @@ async fn shutdown_drains_accepted_writes_even_if_its_completion_is_dropped() {
     let client = client(&server);
     let span = client
         .span_builder_with_credentials("token", "org")
-        .parent_info(braintrust_sdk_rust::ParentSpanInfo::ProjectLogs {
-            object_id: "p".into(),
-        })
+        .parent_info(braintrust_sdk_rust::ParentSpanInfo::project_logs("p"))
         .build();
     let write = span.log(Default::default());
     drop(client.shutdown(Duration::from_secs(2)));

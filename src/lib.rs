@@ -62,8 +62,9 @@ pub use stream::{
     StreamMetadata, StreamMetadataBuilder, ToolCall, ToolCallBuilder,
 };
 pub use types::{
-    CompletionTokensDetails, InvalidSpanObjectType, ParentSpanInfo, PromptTokensDetails,
-    SpanObjectType, SpanType, UnknownSpanType, Usage, UsageMetrics,
+    CompletionTokensDetails, InvalidSpanObjectType, ParentSpanBuilder, ParentSpanInfo,
+    ParentSpanKind, PromptTokensDetails, SpanObjectType, SpanType, UnknownSpanType, Usage,
+    UsageMetrics,
 };
 
 pub use runtime::ServiceRuntime;

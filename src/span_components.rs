@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::error::{BraintrustError, Result};
 use crate::ids::{lower_hex, RowId, SpanId, TraceId};
-use crate::types::{ParentSpanInfo, SpanObjectType};
+use crate::types::{ParentSpanInfo, ParentSpanRepr, SpanObjectType};
 
 const ENCODING_VERSION_V3: u8 = 3;
 const ENCODING_VERSION_V4: u8 = 4;
@@ -481,7 +481,7 @@ impl SpanComponents {
         match components.object_type {
             SpanObjectType::Experiment => components
                 .object_id
-                .map(|object_id| ParentSpanInfo::Experiment { object_id })
+                .map(ParentSpanInfo::experiment)
                 .ok_or_else(|| {
                     BraintrustError::InvalidConfig(
                         "object_id required for experiment parent".to_string(),
@@ -489,10 +489,10 @@ impl SpanComponents {
                 }),
             SpanObjectType::ProjectLogs => match components.project_logs_identifier() {
                 Some(ProjectLogsIdentifier::ObjectId(object_id)) => {
-                    Ok(ParentSpanInfo::ProjectLogs { object_id })
+                    Ok(ParentSpanInfo::project_logs(object_id))
                 }
                 Some(ProjectLogsIdentifier::ProjectName(project_name)) => {
-                    Ok(ParentSpanInfo::ProjectName { project_name })
+                    Ok(ParentSpanInfo::project_logs_by_name(project_name))
                 }
                 None => Err(BraintrustError::InvalidConfig(
                     "project-log parent requires object_id, project_id, or project_name"
@@ -501,7 +501,7 @@ impl SpanComponents {
             },
             SpanObjectType::PlaygroundLogs => components
                 .object_id
-                .map(|object_id| ParentSpanInfo::PlaygroundLogs { object_id })
+                .map(ParentSpanInfo::playground_logs)
                 .ok_or_else(|| {
                     BraintrustError::InvalidConfig(
                         "object_id required for playground parent".to_string(),
@@ -537,7 +537,7 @@ impl SpanComponents {
             }
         }
 
-        Ok(ParentSpanInfo::FullSpan {
+        Ok(ParentSpanInfo(ParentSpanRepr::FullSpan {
             object_type: self.object_type,
             object_id: self.object_id.clone(),
             compute_object_metadata_args: self.compute_object_metadata_args.clone(),
@@ -545,13 +545,13 @@ impl SpanComponents {
             root_span_id,
             span_parents: self.span_parents.clone(),
             propagated_event: self.propagated_event.clone(),
-        })
+        }))
     }
 
     /// Create SpanComponents from ParentSpanInfo
     pub fn from_parent_span_info(parent: &ParentSpanInfo) -> Option<Self> {
-        match parent {
-            ParentSpanInfo::FullSpan {
+        match parent.repr() {
+            ParentSpanRepr::FullSpan {
                 object_type,
                 object_id,
                 compute_object_metadata_args,
@@ -666,6 +666,7 @@ fn format_uuid(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ParentSpanKind;
     use uuid::Uuid;
 
     fn project_metadata(key: &str, value: &str) -> Map<String, Value> {
@@ -891,30 +892,22 @@ mod tests {
 
         let parent = components.to_parent_span_info().unwrap();
 
-        match parent {
-            ParentSpanInfo::FullSpan {
-                object_type,
-                object_id,
-                span_id,
-                root_span_id,
-                span_parents,
-                propagated_event,
-                ..
-            } => {
-                assert_eq!(object_type, SpanObjectType::ProjectLogs);
-                assert_eq!(object_id, Some("project-123".to_string()));
-                assert_eq!(span_id, "span-456");
-                assert_eq!(root_span_id, "root-789");
-                assert_eq!(span_parents, Some(vec!["parent-a".parse().unwrap()]));
-                assert!(propagated_event.is_some());
-                let event = propagated_event.unwrap();
-                assert_eq!(
-                    event.get("test_key").and_then(|v| v.as_str()),
-                    Some("test_value")
-                );
-            }
-            _ => panic!("Expected FullSpan variant"),
-        }
+        assert_eq!(parent.kind(), ParentSpanKind::Span);
+        assert_eq!(parent.object_type(), Some(SpanObjectType::ProjectLogs));
+        assert_eq!(parent.object_id(), Some("project-123"));
+        assert_eq!(parent.span_id().map(SpanId::as_str), Some("span-456"));
+        assert_eq!(parent.root_span_id().map(TraceId::as_str), Some("root-789"));
+        assert_eq!(
+            parent.span_parents(),
+            Some(&["parent-a".parse::<SpanId>().unwrap()][..])
+        );
+        assert_eq!(
+            parent
+                .propagated_event()
+                .and_then(|event| event.get("test_key"))
+                .and_then(|v| v.as_str()),
+            Some("test_value")
+        );
     }
 
     #[test]
@@ -938,10 +931,8 @@ mod tests {
         components.compute_object_metadata_args =
             Some(project_metadata("project_id", "project-id"));
 
-        match components.to_parent_span_info_resolving_metadata().unwrap() {
-            ParentSpanInfo::ProjectLogs { object_id } => assert_eq!(object_id, "project-id"),
-            _ => panic!("Expected ProjectLogs parent"),
-        }
+        let parent = components.to_parent_span_info_resolving_metadata().unwrap();
+        assert_eq!(parent, ParentSpanInfo::project_logs("project-id"));
     }
 
     #[test]
@@ -950,12 +941,8 @@ mod tests {
         components.compute_object_metadata_args =
             Some(project_metadata("project_name", "project-name"));
 
-        match components.to_parent_span_info_resolving_metadata().unwrap() {
-            ParentSpanInfo::ProjectName { project_name } => {
-                assert_eq!(project_name, "project-name")
-            }
-            _ => panic!("Expected ProjectName parent"),
-        }
+        let parent = components.to_parent_span_info_resolving_metadata().unwrap();
+        assert_eq!(parent, ParentSpanInfo::project_logs_by_name("project-name"));
     }
 
     #[test]
@@ -966,12 +953,9 @@ mod tests {
         components.span_id = Some("span-456".parse().unwrap());
         components.root_span_id = Some("root-789".parse().unwrap());
 
-        match components.to_parent_span_info_resolving_metadata().unwrap() {
-            ParentSpanInfo::FullSpan { object_id, .. } => {
-                assert_eq!(object_id, Some("project-id".to_string()));
-            }
-            _ => panic!("Expected FullSpan parent"),
-        }
+        let parent = components.to_parent_span_info_resolving_metadata().unwrap();
+        assert_eq!(parent.kind(), ParentSpanKind::Span);
+        assert_eq!(parent.object_id(), Some("project-id"));
     }
 
     #[test]
@@ -982,20 +966,13 @@ mod tests {
         components.span_id = Some("span-456".parse().unwrap());
         components.root_span_id = Some("root-789".parse().unwrap());
 
-        match components.to_parent_span_info_resolving_metadata().unwrap() {
-            ParentSpanInfo::FullSpan {
-                object_id,
-                compute_object_metadata_args,
-                ..
-            } => {
-                assert_eq!(object_id, None);
-                assert_eq!(
-                    compute_object_metadata_args,
-                    Some(project_metadata("project_name", "project-name"))
-                );
-            }
-            _ => panic!("Expected FullSpan parent"),
-        }
+        let parent = components.to_parent_span_info_resolving_metadata().unwrap();
+        assert_eq!(parent.kind(), ParentSpanKind::Span);
+        assert_eq!(parent.object_id(), None);
+        assert_eq!(
+            parent.compute_object_metadata_args(),
+            Some(&project_metadata("project_name", "project-name"))
+        );
     }
 
     #[test]
@@ -1003,15 +980,15 @@ mod tests {
         let mut propagated = Map::new();
         propagated.insert("key".to_string(), Value::String("value".to_string()));
 
-        let parent = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::Experiment,
-            object_id: Some("exp-123".to_string()),
-            span_id: "span-456".parse().unwrap(),
-            root_span_id: "root-789".parse().unwrap(),
-            compute_object_metadata_args: None,
-            span_parents: Some(vec!["parent-a".parse().unwrap()]),
-            propagated_event: Some(propagated),
-        };
+        let parent = ParentSpanInfo::span(
+            SpanObjectType::Experiment,
+            "span-456".parse().unwrap(),
+            "root-789".parse().unwrap(),
+        )
+        .object_id("exp-123")
+        .span_parents(["parent-a".parse().unwrap()])
+        .propagated_event(propagated)
+        .build();
 
         let components = SpanComponents::from_parent_span_info(&parent).unwrap();
 

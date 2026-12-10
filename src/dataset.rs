@@ -899,9 +899,7 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
             None => prepare.await?,
         };
         let payload = self.row_payload(row);
-        let parent_info = ParentSpanInfo::Dataset {
-            object_id: metadata.dataset_id,
-        };
+        let parent_info = ParentSpanInfo::dataset(metadata.dataset_id);
         let credential = Credential::token_value(self.token.clone());
         match reservation {
             Some(reservation) => reservation.publish(|capacity| {

@@ -305,9 +305,7 @@ async fn span_handle_skip_span_origin_persists_through_logs_and_end() {
     for context in &contexts {
         let span = client
             .span_builder_with_credentials("token", "org-id")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "proj-id".to_string(),
-            })
+            .parent_info(ParentSpanInfo::project_logs("proj-id"))
             .span_origin(SpanOrigin::builder().name("builder-origin").build())
             .build();
         let event = SpanLog::builder()
@@ -618,14 +616,14 @@ async fn child_span_inherits_parent_propagated_event() {
 
     let span = client
         .span_builder_with_credentials("token", "org-id")
-        .parent_info(ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-id".to_string()),
-            compute_object_metadata_args: None,
-            span_id: "parent-span-id".parse().unwrap(),
-            root_span_id: "root-id".parse().unwrap(),
-            span_parents: None,
-            propagated_event: Some(Map::from_iter([
+        .parent_info(
+            ParentSpanInfo::span(
+                SpanObjectType::ProjectLogs,
+                "parent-span-id".parse().unwrap(),
+                "root-id".parse().unwrap(),
+            )
+            .object_id("proj-id")
+            .propagated_event(Map::from_iter([
                 (
                     INTERNAL_OVERRIDE_PAGINATION_KEY_FIELD.to_string(),
                     json!("p07589456150966042624"),
@@ -643,8 +641,9 @@ async fn child_span_inherits_parent_propagated_event() {
                     "span_attributes".to_string(),
                     json!({ "purpose": "scorer", "skip_realtime": true }),
                 ),
-            ])),
-        })
+            ]))
+            .build(),
+        )
         .build();
     span.log(
         SpanLog::builder()
@@ -915,9 +914,7 @@ async fn written_rows_keep_row_span_and_trace_ids_distinct() {
 
     let root = client
         .span_builder_with_credentials("token", "org-id")
-        .parent_info(ParentSpanInfo::ProjectLogs {
-            object_id: "proj-id".to_string(),
-        })
+        .parent_info(ParentSpanInfo::project_logs("proj-id"))
         .build();
     let parent = root
         .export()
