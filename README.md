@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Logging and tracing
 
-Set `BRAINTRUST_API_KEY`, then create a client:
+Set `BRAINTRUST_API_KEY` (see [Configuration](#configuration)), then create a client:
 
 ```rust,no_run
 use braintrust_sdk_rust::{BraintrustClient, SpanLog};
@@ -61,6 +61,41 @@ completion leaves accepted work running. `completion.submission()` reports immed
 rejection, such as a full or closed queue. High-level operations can still fail later
 during registration or delivery. Repeated `span.end()` calls observe the same final
 write. Ended spans ignore further mutations.
+
+## Configuration
+
+Each client setting comes from the first of these that provides a value:
+
+1. the builder method, such as `.api_key()` or `.default_project()`;
+2. the environment variable, unless it is empty or whitespace-only;
+3. the nearest `.env.braintrust` file, found by searching the working directory
+   and up to 64 parent directories;
+4. the default.
+
+| Setting | Builder method | Variable | Default |
+| --- | --- | --- | --- |
+| API key | `api_key` | `BRAINTRUST_API_KEY` | required unless login is skipped |
+| App URL | `app_url` | `BRAINTRUST_APP_URL` | `https://www.braintrust.dev` |
+| API URL | `api_url` | `BRAINTRUST_API_URL` | `https://api.braintrust.dev`, or the organization's |
+| Organization | `org_name` | `BRAINTRUST_ORG_NAME` | first organization returned by login |
+| Default project | `default_project` | `BRAINTRUST_PROJECT` | none |
+| Span-origin environment | `environment` | `BRAINTRUST_ENVIRONMENT_TYPE`, `BRAINTRUST_ENVIRONMENT_NAME` | detected from CI and hosting variables |
+
+`BRAINTRUST_DEFAULT_PROJECT` is a legacy name for `BRAINTRUST_PROJECT`. It is
+read from the environment only, after `BRAINTRUST_PROJECT` and before
+`.env.braintrust`.
+
+`.env.braintrust` uses dotenv syntax (`KEY=value`, optional `export`, quotes and
+`#` comments). The SDK reads only the variables in the table from it, and never
+copies them into the process environment. The nearest file is the only one
+consulted: if it lacks a variable, the SDK does not look in parent
+directories. The SDK does not load other dotenv files such as `.env`.
+
+Settings are resolved once, when the client is built. The file is only read if a
+setting the client needs has no builder or environment value. Later changes to
+the environment, the working directory or the file do not affect an existing
+client. `CI` counts as a CI signal only when it is set to a value other than
+`false`, `0`, `no` or `off`.
 
 ## Synchronous applications
 

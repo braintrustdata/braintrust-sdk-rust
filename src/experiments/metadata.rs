@@ -185,13 +185,16 @@ pub struct GitMetadataSettings {
 }
 
 /// How much git metadata to collect.
+///
+/// The default is [`Self::None`]: with no caller option and no organization
+/// policy, no git metadata is collected.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum GitMetadataCollect {
     /// Collect all available git metadata.
-    #[default]
     All,
     /// Don't collect any git metadata.
+    #[default]
     None,
     /// Collect only specific fields.
     Some,
@@ -217,4 +220,21 @@ pub enum GitMetadataField {
     CommitMessage,
     /// Git commit timestamp.
     CommitTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_metadata_is_not_collected_by_default() {
+        assert!(matches!(
+            GitMetadataCollect::default(),
+            GitMetadataCollect::None
+        ));
+        assert!(matches!(
+            GitMetadataSettings::default().collect,
+            GitMetadataCollect::None
+        ));
+    }
 }

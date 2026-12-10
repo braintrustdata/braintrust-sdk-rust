@@ -138,7 +138,10 @@ struct ClientInner {
 struct ClientSettings {
     explicit_api_url: bool,
     login_skipped: bool,
+    /// The environment set with [`BraintrustClientBuilder::environment`].
     environment: Option<SpanOriginEnvironment>,
+    /// The environment detected when the client was built without one set.
+    detected_environment: Option<SpanOriginEnvironment>,
     span_origin: Option<SpanOrigin>,
 }
 
@@ -599,9 +602,14 @@ impl BraintrustClient {
             .app_url(self.inner.queue.core.settings.app_url.as_str())
             .http_client(self.inner.queue.core.settings.client.client())
             .upload_http_client(self.inner.queue.core.settings.client.client());
-        if self.inner.settings.explicit_api_url {
-            builder = builder.api_url(self.inner.queue.core.settings.api_url.as_str());
-        }
+        // Reuse the URL resolved at build time: an ambient lookup here could
+        // see a different working directory or `.env.braintrust`.
+        let api_url = self.inner.queue.core.settings.api_url.as_str();
+        builder = if self.inner.settings.explicit_api_url {
+            builder.api_url(api_url)
+        } else {
+            builder.default_api_url(api_url)
+        };
         if let Some(org_name) = org_name {
             builder = builder.org_name(org_name);
         }
@@ -1149,7 +1157,11 @@ impl SpanSubmitter for BraintrustClient {
 
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
         (
-            self.inner.settings.environment.clone(),
+            self.inner
+                .settings
+                .environment
+                .clone()
+                .or_else(|| self.inner.settings.detected_environment.clone()),
             self.inner.settings.span_origin.clone(),
         )
     }
