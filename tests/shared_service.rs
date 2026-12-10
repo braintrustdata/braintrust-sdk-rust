@@ -26,6 +26,11 @@ fn client(server: &MockServer) -> BraintrustClient {
         .build_without_login()
         .unwrap()
 }
+fn project_span(builder: braintrust_sdk_rust::SpanBuilder) -> braintrust_sdk_rust::SpanHandle {
+    builder
+        .parent_info(braintrust_sdk_rust::ParentSpanInfo::project_logs("p"))
+        .build()
+}
 async fn accept(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/logs3"))
@@ -86,6 +91,49 @@ async fn delivery_survives_the_constructing_runtime() {
     client.flush().await.unwrap();
 }
 
+/// Implemented without a macro, returning the boxed future directly.
+struct Manual;
+impl TokenProvider for Manual {
+    fn token<'a, 'f>(&'a self) -> braintrust_sdk_rust::TokenFuture<'f>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async { Ok("manual".into()) })
+    }
+}
+
+/// Implemented with `#[async_trait]`, as before the trait spelled out its future.
+struct Macro;
+#[async_trait::async_trait]
+impl TokenProvider for Macro {
+    async fn token(&self) -> Result<String, braintrust_sdk_rust::TokenError> {
+        Ok("macro".into())
+    }
+}
+
+#[tokio::test]
+async fn token_providers_upload_with_or_without_async_trait() {
+    use wiremock::matchers::header;
+    let server = MockServer::start().await;
+    for token in ["manual", "macro"] {
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let client = client(&server);
+    let providers: [Arc<dyn TokenProvider>; 2] = [Arc::new(Manual), Arc::new(Macro)];
+    for (index, provider) in providers.into_iter().enumerate() {
+        let id = index.to_string();
+        client.log_rows_with_token_provider(provider, "org", None, [row(&id, "p")]);
+    }
+    client.flush().await.unwrap();
+}
+
 /// A credential gate stays open after release, including subsequent upload attempts.
 struct Gate(tokio::sync::watch::Receiver<bool>);
 #[async_trait::async_trait]
@@ -105,8 +153,8 @@ async fn project_flush_excludes_siblings_and_parent_includes_children() {
     let a = client.project("a");
     let b = client.project("b");
     let (release, gate) = tokio::sync::watch::channel(false);
-    b.log_rows_with_token_provider(Arc::new(Gate(gate)), "org", None, [row("b", "b")]);
-    a.log_rows_with_credentials("token", "org", None, [row("a", "a")]);
+    drop(project_span(b.span_builder_with_token_provider(Arc::new(Gate(gate)), "org")).end());
+    drop(project_span(a.span_builder_with_credentials("token", "org")).end());
     a.flush().await.unwrap();
     let mut parent = Box::pin(client.flush().into_future());
     assert!(futures::poll!(&mut parent).is_pending());
@@ -143,7 +191,7 @@ async fn project_shutdown_times_out_its_work_without_closing_siblings() {
     let stopped = client.project("stopped");
     let healthy = client.project("healthy");
     let (_release, gate) = tokio::sync::watch::channel(false);
-    stopped.log_rows_with_token_provider(Arc::new(Gate(gate)), "org", None, [row("blocked", "p")]);
+    drop(project_span(stopped.span_builder_with_token_provider(Arc::new(Gate(gate)), "org")).end());
     let pending = stopped.flush();
     let shutdown = stopped.shutdown(Duration::from_millis(10));
     let span = stopped
@@ -159,7 +207,7 @@ async fn project_shutdown_times_out_its_work_without_closing_siblings() {
         Err(ShutdownError::Execution(ExecutionError::TimedOut))
     ));
     assert!(pending.await.is_err());
-    healthy.log_rows_with_credentials("token", "org", None, [row("healthy", "p")]);
+    drop(project_span(healthy.span_builder_with_credentials("token", "org")).end());
     healthy.flush().await.unwrap();
     client.flush().await.unwrap();
 }
@@ -172,9 +220,7 @@ async fn shutdown_drains_accepted_writes_even_if_its_completion_is_dropped() {
     let client = client(&server);
     let span = client
         .span_builder_with_credentials("token", "org")
-        .parent_info(braintrust_sdk_rust::ParentSpanInfo::ProjectLogs {
-            object_id: "p".into(),
-        })
+        .parent_info(braintrust_sdk_rust::ParentSpanInfo::project_logs("p"))
         .build();
     let write = span.log(Default::default());
     drop(client.shutdown(Duration::from_secs(2)));
@@ -477,35 +523,6 @@ async fn provider_panic_fails_its_partition_without_stopping_the_service() {
     let covering = bad.flush();
     release.notify_one();
     assert!(covering.await.is_err());
-    good.log_rows_with_credentials("token", "org", None, [row("good", "p")]);
-    good.flush().await.unwrap();
-}
-
-#[tokio::test]
-async fn invalid_public_login_state_does_not_stop_other_clients() {
-    let server = MockServer::start().await;
-    accept(&server).await;
-    let bad = client(&server);
-    bad.login_state().set(
-        "token".into(),
-        "org".into(),
-        "org".into(),
-        "invalid URL".into(),
-        server.uri(),
-    );
-    let failed = bad
-        .span_builder_with_credentials("token", "org")
-        .project_name("p")
-        .build()
-        .log(Default::default())
-        .await;
-    assert!(matches!(
-        failed,
-        Err(braintrust_sdk_rust::WriteError::Delivery(_))
-    ));
-    bad.flush().await.unwrap();
-    assert_eq!(bad.dropped_rows().upload_failed, 1);
-    let good = client(&server);
     good.log_rows_with_credentials("token", "org", None, [row("good", "p")]);
     good.flush().await.unwrap();
 }

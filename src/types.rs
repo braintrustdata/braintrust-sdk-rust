@@ -44,7 +44,14 @@ impl fmt::Display for SpanObjectType {
 
 /// Error returned when an invalid u8 value is converted to SpanObjectType.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidSpanObjectType(pub u8);
+pub struct InvalidSpanObjectType(u8);
+
+impl InvalidSpanObjectType {
+    /// The rejected value.
+    pub fn value(self) -> u8 {
+        self.0
+    }
+}
 
 impl fmt::Display for InvalidSpanObjectType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -639,9 +646,47 @@ pub(crate) struct SpanPayload {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum ParentSpanInfo {
+/// Where new spans are written, and optionally the span they descend from.
+///
+/// A parent is either a destination, such as an experiment or a project's
+/// logs, or a parent span. Spans created under a parent span join its trace
+/// and list its span ID in `span_parents`.
+///
+/// Build one with a constructor such as [`ParentSpanInfo::experiment`] or
+/// [`ParentSpanInfo::span`], or convert an exported span with
+/// [`SpanComponents::to_parent_span_info`]. Read it with [`ParentSpanInfo::kind`]
+/// and the accessors. The fields are private so that later versions can carry
+/// more of the parent's trace context.
+///
+/// ```
+/// use braintrust_sdk_rust::{ParentSpanInfo, ParentSpanKind, SpanObjectType};
+///
+/// let parent = ParentSpanInfo::span(
+///     SpanObjectType::Experiment,
+///     "parent-span".parse()?,
+///     "trace".parse()?,
+/// )
+/// .object_id("experiment-id")
+/// .build();
+///
+/// assert_eq!(parent.kind(), ParentSpanKind::Span);
+/// assert_eq!(parent.object_id(), Some("experiment-id"));
+/// assert_eq!(parent.span_id().map(|id| id.as_str()), Some("parent-span"));
+/// # Ok::<(), braintrust_sdk_rust::InvalidId>(())
+/// ```
+///
+/// ```compile_fail
+/// use braintrust_sdk_rust::ParentSpanInfo;
+/// let _ = ParentSpanInfo::Experiment { object_id: "id".to_string() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ParentSpanInfo(pub(crate) ParentSpanRepr);
+
+/// The serialized form of [`ParentSpanInfo`]: an externally tagged enum whose
+/// variant names and fields are part of the wire format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ParentSpanRepr {
     Experiment {
         object_id: String,
     },
@@ -657,8 +702,6 @@ pub enum ParentSpanInfo {
     Dataset {
         object_id: String,
     },
-    /// A parent span. New spans join its trace (`root_span_id`) and list its
-    /// `span_id` in `span_parents`.
     FullSpan {
         object_type: SpanObjectType,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -672,6 +715,234 @@ pub enum ParentSpanInfo {
         #[serde(skip_serializing_if = "Option::is_none")]
         propagated_event: Option<Map<String, Value>>,
     },
+}
+
+/// Which kind of parent a [`ParentSpanInfo`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParentSpanKind {
+    /// An experiment, by ID.
+    Experiment,
+    /// A project's logs, by project ID.
+    ProjectLogs,
+    /// A project's logs, by project name.
+    ProjectName,
+    /// A playground's logs, by prompt session ID.
+    PlaygroundLogs,
+    /// A dataset, by ID.
+    Dataset,
+    /// A parent span, whose trace new spans join.
+    Span,
+}
+
+impl ParentSpanInfo {
+    /// An experiment, by ID.
+    pub fn experiment(object_id: impl Into<String>) -> Self {
+        Self(ParentSpanRepr::Experiment {
+            object_id: object_id.into(),
+        })
+    }
+
+    /// A project's logs, by project ID.
+    pub fn project_logs(object_id: impl Into<String>) -> Self {
+        Self(ParentSpanRepr::ProjectLogs {
+            object_id: object_id.into(),
+        })
+    }
+
+    /// A project's logs, by project name. The project is resolved, and created
+    /// if needed, when the first row is sent.
+    pub fn project_logs_by_name(project_name: impl Into<String>) -> Self {
+        Self(ParentSpanRepr::ProjectName {
+            project_name: project_name.into(),
+        })
+    }
+
+    /// A playground's logs, by prompt session ID.
+    pub fn playground_logs(object_id: impl Into<String>) -> Self {
+        Self(ParentSpanRepr::PlaygroundLogs {
+            object_id: object_id.into(),
+        })
+    }
+
+    /// A dataset, by ID.
+    pub fn dataset(object_id: impl Into<String>) -> Self {
+        Self(ParentSpanRepr::Dataset {
+            object_id: object_id.into(),
+        })
+    }
+
+    /// Starts a parent span in `object_type`, identified by its span ID and
+    /// trace ID. Set the destination with [`ParentSpanBuilder::object_id`] or
+    /// [`ParentSpanBuilder::compute_object_metadata_args`].
+    pub fn span(
+        object_type: SpanObjectType,
+        span_id: SpanId,
+        root_span_id: TraceId,
+    ) -> ParentSpanBuilder {
+        ParentSpanBuilder {
+            object_type,
+            object_id: None,
+            compute_object_metadata_args: None,
+            span_id,
+            root_span_id,
+            span_parents: None,
+            propagated_event: None,
+        }
+    }
+
+    pub(crate) fn repr(&self) -> &ParentSpanRepr {
+        &self.0
+    }
+
+    /// Which kind of parent this is.
+    pub fn kind(&self) -> ParentSpanKind {
+        match &self.0 {
+            ParentSpanRepr::Experiment { .. } => ParentSpanKind::Experiment,
+            ParentSpanRepr::ProjectLogs { .. } => ParentSpanKind::ProjectLogs,
+            ParentSpanRepr::ProjectName { .. } => ParentSpanKind::ProjectName,
+            ParentSpanRepr::PlaygroundLogs { .. } => ParentSpanKind::PlaygroundLogs,
+            ParentSpanRepr::Dataset { .. } => ParentSpanKind::Dataset,
+            ParentSpanRepr::FullSpan { .. } => ParentSpanKind::Span,
+        }
+    }
+
+    /// The span object type new spans are written to. `None` for a dataset,
+    /// which is not a span object.
+    pub fn object_type(&self) -> Option<SpanObjectType> {
+        match &self.0 {
+            ParentSpanRepr::Experiment { .. } => Some(SpanObjectType::Experiment),
+            ParentSpanRepr::ProjectLogs { .. } | ParentSpanRepr::ProjectName { .. } => {
+                Some(SpanObjectType::ProjectLogs)
+            }
+            ParentSpanRepr::PlaygroundLogs { .. } => Some(SpanObjectType::PlaygroundLogs),
+            ParentSpanRepr::Dataset { .. } => None,
+            ParentSpanRepr::FullSpan { object_type, .. } => Some(*object_type),
+        }
+    }
+
+    /// The destination's object ID: an experiment, project, prompt session or
+    /// dataset ID. `None` for a project named by
+    /// [`project_logs_by_name`](Self::project_logs_by_name), and for a parent span without one.
+    pub fn object_id(&self) -> Option<&str> {
+        match &self.0 {
+            ParentSpanRepr::Experiment { object_id }
+            | ParentSpanRepr::ProjectLogs { object_id }
+            | ParentSpanRepr::PlaygroundLogs { object_id }
+            | ParentSpanRepr::Dataset { object_id } => Some(object_id),
+            ParentSpanRepr::FullSpan { object_id, .. } => object_id.as_deref(),
+            ParentSpanRepr::ProjectName { .. } => None,
+        }
+    }
+
+    /// The project name of a [`ParentSpanKind::ProjectName`] parent.
+    pub fn project_name(&self) -> Option<&str> {
+        match &self.0 {
+            ParentSpanRepr::ProjectName { project_name } => Some(project_name),
+            _ => None,
+        }
+    }
+
+    /// Arguments the server uses to resolve a parent span's destination when
+    /// it has no object ID, such as `{"project_name": "..."}`.
+    pub fn compute_object_metadata_args(&self) -> Option<&Map<String, Value>> {
+        match &self.0 {
+            ParentSpanRepr::FullSpan {
+                compute_object_metadata_args,
+                ..
+            } => compute_object_metadata_args.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The parent span's ID, which new spans list in `span_parents`.
+    pub fn span_id(&self) -> Option<&SpanId> {
+        match &self.0 {
+            ParentSpanRepr::FullSpan { span_id, .. } => Some(span_id),
+            _ => None,
+        }
+    }
+
+    /// The parent span's trace ID, which new spans join.
+    pub fn root_span_id(&self) -> Option<&TraceId> {
+        match &self.0 {
+            ParentSpanRepr::FullSpan { root_span_id, .. } => Some(root_span_id),
+            _ => None,
+        }
+    }
+
+    /// The parent span's own parents.
+    pub fn span_parents(&self) -> Option<&[SpanId]> {
+        match &self.0 {
+            ParentSpanRepr::FullSpan { span_parents, .. } => span_parents.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Event data the parent span propagates to its children.
+    pub fn propagated_event(&self) -> Option<&Map<String, Value>> {
+        match &self.0 {
+            ParentSpanRepr::FullSpan {
+                propagated_event, ..
+            } => propagated_event.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Builds a parent span [`ParentSpanInfo`]. Start one with
+/// [`ParentSpanInfo::span`].
+#[derive(Debug, Clone)]
+#[must_use = "call `build` to create the parent"]
+pub struct ParentSpanBuilder {
+    object_type: SpanObjectType,
+    object_id: Option<String>,
+    compute_object_metadata_args: Option<Map<String, Value>>,
+    span_id: SpanId,
+    root_span_id: TraceId,
+    span_parents: Option<Vec<SpanId>>,
+    propagated_event: Option<Map<String, Value>>,
+}
+
+impl ParentSpanBuilder {
+    /// Sets the destination's object ID: an experiment, project or prompt
+    /// session ID, matching the object type.
+    pub fn object_id(mut self, object_id: impl Into<String>) -> Self {
+        self.object_id = Some(object_id.into());
+        self
+    }
+
+    /// Sets arguments that resolve the destination when there is no object ID,
+    /// such as `{"project_name": "..."}` for project logs.
+    pub fn compute_object_metadata_args(mut self, args: Map<String, Value>) -> Self {
+        self.compute_object_metadata_args = Some(args);
+        self
+    }
+
+    /// Sets the parent span's own parents.
+    pub fn span_parents(mut self, span_parents: impl IntoIterator<Item = SpanId>) -> Self {
+        self.span_parents = Some(span_parents.into_iter().collect());
+        self
+    }
+
+    /// Sets event data to propagate to child spans, such as shared metadata.
+    pub fn propagated_event(mut self, propagated_event: Map<String, Value>) -> Self {
+        self.propagated_event = Some(propagated_event);
+        self
+    }
+
+    /// Creates the parent.
+    pub fn build(self) -> ParentSpanInfo {
+        ParentSpanInfo(ParentSpanRepr::FullSpan {
+            object_type: self.object_type,
+            object_id: self.object_id,
+            compute_object_metadata_args: self.compute_object_metadata_args,
+            span_id: self.span_id,
+            root_span_id: self.root_span_id,
+            span_parents: self.span_parents,
+            propagated_event: self.propagated_event,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1194,76 +1465,135 @@ mod tests {
         assert!(json.get("created").is_some());
     }
 
-    #[test]
-    fn parent_span_info_full_span_serializes_object_type_as_u8() {
-        let parent = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::Experiment,
-            object_id: Some("exp-123".to_string()),
-            span_id: "span-1".parse().unwrap(),
-            root_span_id: "root-1".parse().unwrap(),
-            compute_object_metadata_args: None,
-            span_parents: Some(vec!["parent-1".parse().unwrap()]),
-            propagated_event: None,
-        };
-
-        let json = serde_json::to_value(&parent).unwrap();
-        let obj = json.get("FullSpan").unwrap();
-
-        // SpanObjectType serializes as u8 for wire compatibility
-        assert_eq!(obj.get("object_type").unwrap(), 1);
-        assert_eq!(obj.get("span_parents").unwrap(), &json!(["parent-1"]));
+    fn full_span_parent() -> ParentSpanInfo {
+        ParentSpanInfo::span(
+            SpanObjectType::Experiment,
+            "span-1".parse().unwrap(),
+            "root-1".parse().unwrap(),
+        )
+        .object_id("exp-123")
+        .compute_object_metadata_args(Map::from_iter([(
+            "project_name".to_string(),
+            json!("demo"),
+        )]))
+        .span_parents(["parent-1".parse().unwrap()])
+        .propagated_event(Map::from_iter([(
+            "metrics".to_string(),
+            json!({ "foo": 0.1 }),
+        )]))
+        .build()
     }
 
     #[test]
-    fn parent_span_info_deserializes_with_typed_object_type() {
-        // Deserializes from integer (wire format) into SpanObjectType
-        let json = json!({
-            "FullSpan": {
-                "object_type": 1,
-                "object_id": "exp-123",
-                "span_id": "span-1",
-                "root_span_id": "root-1",
-                "span_parents": ["parent-1"]
-            }
-        });
+    fn parent_span_info_wire_form_is_pinned() {
+        let cases = [
+            (
+                ParentSpanInfo::experiment("exp-123"),
+                json!({ "Experiment": { "object_id": "exp-123" } }),
+            ),
+            (
+                ParentSpanInfo::project_logs("proj-123"),
+                json!({ "ProjectLogs": { "object_id": "proj-123" } }),
+            ),
+            (
+                ParentSpanInfo::project_logs_by_name("demo"),
+                json!({ "ProjectName": { "project_name": "demo" } }),
+            ),
+            (
+                ParentSpanInfo::playground_logs("session-1"),
+                json!({ "PlaygroundLogs": { "object_id": "session-1" } }),
+            ),
+            (
+                ParentSpanInfo::dataset("ds-1"),
+                json!({ "Dataset": { "object_id": "ds-1" } }),
+            ),
+            (
+                ParentSpanInfo::span(
+                    SpanObjectType::ProjectLogs,
+                    "span-1".parse().unwrap(),
+                    "root-1".parse().unwrap(),
+                )
+                .build(),
+                json!({ "FullSpan": {
+                    "object_type": 2,
+                    "span_id": "span-1",
+                    "root_span_id": "root-1",
+                } }),
+            ),
+            (
+                full_span_parent(),
+                json!({ "FullSpan": {
+                    "object_type": 1,
+                    "object_id": "exp-123",
+                    "compute_object_metadata_args": { "project_name": "demo" },
+                    "span_id": "span-1",
+                    "root_span_id": "root-1",
+                    "span_parents": ["parent-1"],
+                    "propagated_event": { "metrics": { "foo": 0.1 } },
+                } }),
+            ),
+        ];
 
-        let parent: ParentSpanInfo = serde_json::from_value(json).unwrap();
-
-        match parent {
-            ParentSpanInfo::FullSpan {
-                object_type,
-                span_parents,
-                ..
-            } => {
-                assert_eq!(object_type, SpanObjectType::Experiment);
-                assert_eq!(span_parents, Some(vec!["parent-1".parse().unwrap()]));
-            }
-            _ => panic!("Expected FullSpan variant"),
+        for (parent, wire) in cases {
+            assert_eq!(serde_json::to_value(&parent).unwrap(), wire);
+            let parsed: ParentSpanInfo = serde_json::from_value(wire).unwrap();
+            assert_eq!(parsed, parent);
         }
     }
 
     #[test]
-    fn parent_span_info_serializes_propagated_event() {
-        let parent = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-123".to_string()),
-            span_id: "span-1".parse().unwrap(),
-            root_span_id: "root-1".parse().unwrap(),
-            compute_object_metadata_args: None,
-            span_parents: Some(vec!["parent-1".parse().unwrap()]),
-            propagated_event: Some(Map::from_iter([(
-                "metrics".to_string(),
-                json!({ "foo": 0.1 }),
-            )])),
-        };
+    fn parent_span_info_accessors_read_a_full_span() {
+        let parent = full_span_parent();
 
-        let json = serde_json::to_value(&parent).unwrap();
-        let obj = json.get("FullSpan").unwrap();
+        assert_eq!(parent.kind(), ParentSpanKind::Span);
+        assert_eq!(parent.object_type(), Some(SpanObjectType::Experiment));
+        assert_eq!(parent.object_id(), Some("exp-123"));
+        assert_eq!(parent.project_name(), None);
         assert_eq!(
-            obj.get("propagated_event").unwrap(),
-            &json!({ "metrics": { "foo": 0.1 } })
+            parent.compute_object_metadata_args(),
+            Some(&Map::from_iter([(
+                "project_name".to_string(),
+                json!("demo")
+            )]))
         );
-        assert_eq!(obj.get("span_parents").unwrap(), &json!(["parent-1"]));
+        assert_eq!(parent.span_id().map(SpanId::as_str), Some("span-1"));
+        assert_eq!(parent.root_span_id().map(TraceId::as_str), Some("root-1"));
+        assert_eq!(
+            parent.span_parents(),
+            Some(&["parent-1".parse::<SpanId>().unwrap()][..])
+        );
+        assert_eq!(
+            parent.propagated_event(),
+            Some(&Map::from_iter([(
+                "metrics".to_string(),
+                json!({ "foo": 0.1 })
+            )]))
+        );
+    }
+
+    #[test]
+    fn parent_span_info_accessors_read_destinations() {
+        let by_name = ParentSpanInfo::project_logs_by_name("demo");
+        assert_eq!(by_name.kind(), ParentSpanKind::ProjectName);
+        assert_eq!(by_name.object_type(), Some(SpanObjectType::ProjectLogs));
+        assert_eq!(by_name.object_id(), None);
+        assert_eq!(by_name.project_name(), Some("demo"));
+
+        let dataset = ParentSpanInfo::dataset("ds-1");
+        assert_eq!(dataset.kind(), ParentSpanKind::Dataset);
+        assert_eq!(dataset.object_type(), None);
+        assert_eq!(dataset.object_id(), Some("ds-1"));
+
+        let playground = ParentSpanInfo::playground_logs("session-1");
+        assert_eq!(playground.kind(), ParentSpanKind::PlaygroundLogs);
+        assert_eq!(
+            playground.object_type(),
+            Some(SpanObjectType::PlaygroundLogs)
+        );
+        assert_eq!(playground.span_id(), None);
+        assert_eq!(playground.root_span_id(), None);
+        assert_eq!(playground.span_parents(), None);
+        assert_eq!(playground.propagated_event(), None);
     }
 
     #[test]

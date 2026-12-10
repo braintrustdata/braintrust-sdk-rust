@@ -39,7 +39,7 @@ pub use delivery::{
     DeliveryError, DeliveryReceipt, EnqueueError, ExecutionError, FlushError, FlushFailure,
     FlushReport, ShutdownError, ShutdownReport, WriteError,
 };
-pub use error::{BraintrustError, Result};
+pub use error::{BraintrustError, HttpError, Result};
 pub use experiments::{
     BaseExperimentInfo, ExperimentBuilderError, ExperimentSummary, ExportedExperiment,
     GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary, ProjectMetadata,
@@ -48,10 +48,9 @@ pub use experiments::{
 pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use ids::{InvalidId, RowId, SpanId, TraceId};
-pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
+pub use log_queue::{DroppedRows, LogQueueConfig, TokenError, TokenFuture, TokenProvider};
 pub use logger::{
-    BraintrustClient, BraintrustClientBuilder, LoginState, OrgInfo, DEFAULT_API_URL,
-    DEFAULT_APP_URL,
+    BraintrustClient, BraintrustClientBuilder, LoginState, DEFAULT_API_URL, DEFAULT_APP_URL,
 };
 pub use logs3::{Logs3BatchUploader, Logs3UploadResult};
 pub use score::InvalidScore;
@@ -63,8 +62,9 @@ pub use stream::{
     StreamMetadata, StreamMetadataBuilder, ToolCall, ToolCallBuilder,
 };
 pub use types::{
-    CompletionTokensDetails, InvalidSpanObjectType, ParentSpanInfo, PromptTokensDetails,
-    SpanObjectType, SpanType, UnknownSpanType, Usage, UsageMetrics,
+    CompletionTokensDetails, InvalidSpanObjectType, ParentSpanBuilder, ParentSpanInfo,
+    ParentSpanKind, PromptTokensDetails, SpanObjectType, SpanType, UnknownSpanType, Usage,
+    UsageMetrics,
 };
 
 pub use runtime::ServiceRuntime;

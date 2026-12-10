@@ -15,6 +15,6 @@ mod submission;
 // Public API exports
 pub use config::LogQueueConfig;
 pub(crate) use credential::Credential;
-pub use credential::TokenProvider;
+pub use credential::{TokenError, TokenFuture, TokenProvider};
 pub use observation::DroppedRows;
 pub use queue::LogQueue;

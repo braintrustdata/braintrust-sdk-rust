@@ -359,15 +359,15 @@ async fn span_feedback_with_only_a_comment_leaves_the_child_span_in_its_trace() 
     let exported = root.export().unwrap();
     let child = client
         .span_builder_with_credentials("token", "org-id")
-        .parent_info(ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-id".into()),
-            compute_object_metadata_args: None,
-            span_id: exported.span_id.clone().unwrap(),
-            root_span_id: exported.root_span_id.clone().unwrap(),
-            span_parents: None,
-            propagated_event: None,
-        })
+        .parent_info(
+            ParentSpanInfo::span(
+                SpanObjectType::ProjectLogs,
+                exported.span_id.clone().unwrap(),
+                exported.root_span_id.clone().unwrap(),
+            )
+            .object_id("proj-id")
+            .build(),
+        )
         .build();
     child.end().await.unwrap();
     // Feedback is accepted after the span has ended.
@@ -525,18 +525,19 @@ async fn feedback_on_a_child_span_outlasts_values_inherited_from_its_parent() {
     let client = offline_client(&server);
     let child = client
         .span_builder_with_credentials("token", "org-id")
-        .parent_info(ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-id".into()),
-            compute_object_metadata_args: None,
-            span_id: "parent-span-id".parse().unwrap(),
-            root_span_id: "root-span-id".parse().unwrap(),
-            span_parents: None,
-            propagated_event: Some(Map::from_iter([
+        .parent_info(
+            ParentSpanInfo::span(
+                SpanObjectType::ProjectLogs,
+                "parent-span-id".parse().unwrap(),
+                "root-span-id".parse().unwrap(),
+            )
+            .object_id("proj-id")
+            .propagated_event(Map::from_iter([
                 ("scores".to_owned(), json!({"accuracy": 0.0, "style": 0.5})),
                 ("expected".to_owned(), json!("inherited")),
-            ])),
-        })
+            ]))
+            .build(),
+        )
         .build();
     child
         .log_feedback(

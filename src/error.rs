@@ -10,7 +10,7 @@ pub enum BraintrustError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[from] HttpError),
     #[error("network error: {0}")]
     Network(String),
     #[error("API error ({status}): {message}")]
@@ -26,6 +26,61 @@ pub enum BraintrustError {
 }
 
 pub type Result<T> = std::result::Result<T, BraintrustError>;
+
+/// A failed HTTP exchange, such as a connection, TLS, timeout or response
+/// body failure.
+///
+/// The underlying failure, when there is one, is available through
+/// [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct HttpError {
+    inner: reqwest::Error,
+}
+
+impl HttpError {
+    pub(crate) fn new(inner: reqwest::Error) -> Self {
+        Self { inner }
+    }
+
+    /// The response status code, if the failure carries one.
+    pub fn status(&self) -> Option<u16> {
+        self.inner.status().map(|status| status.as_u16())
+    }
+
+    /// The URL of the request, if known.
+    pub fn url(&self) -> Option<&str> {
+        self.inner.url().map(|url| url.as_str())
+    }
+
+    /// Whether the request timed out.
+    pub fn is_timeout(&self) -> bool {
+        self.inner.is_timeout()
+    }
+
+    /// Whether the connection could not be established.
+    pub fn is_connect(&self) -> bool {
+        self.inner.is_connect()
+    }
+
+    /// Whether the request could not be built, so retrying it cannot succeed.
+    pub(crate) fn is_builder(&self) -> bool {
+        self.inner.is_builder()
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl std::error::Error for HttpError {
+    // Display already includes the transport error's own message, so chain
+    // from its source rather than repeating it.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.inner)
+    }
+}
 
 // Compatibility for resource APIs that still return BraintrustError while the
 // public operation surfaces migrate to typed completion errors.
