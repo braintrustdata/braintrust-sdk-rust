@@ -148,7 +148,7 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
     let accessed = Arc::new(AtomicBool::new(false));
     // Variants with fields are non-exhaustive, so they are matched, not built.
     type Expected = fn(&EvalConfigError) -> bool;
-    let cases: [(usize, Vec<&str>, Expected); 3] = [
+    let cases: [(usize, Vec<&str>, Expected); 4] = [
         (0, vec!["one"], |error| {
             matches!(error, EvalConfigError::ZeroConcurrency)
         }),
@@ -160,6 +160,10 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
             vec!["same", "same"],
             |error| matches!(error, EvalConfigError::DuplicateScorerName { name, .. } if name == "same"),
         ),
+        // Definitions may be built without scorers, but runs reject them.
+        (1, vec![], |error| {
+            matches!(error, EvalConfigError::NoScorers { .. })
+        }),
     ];
     for (concurrency, names, expected) in cases {
         let scorers: Vec<Box<dyn Scorer<usize, usize>>> = names
@@ -173,8 +177,8 @@ async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_acc
             Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
             scorers,
         );
-        if concurrency != 0 {
-            assert!(matches!(definition, Err(actual) if expected(&actual)));
+        if let Err(actual) = &definition {
+            assert!(expected(actual));
             continue;
         }
         let opts = EvalOpts::builder()

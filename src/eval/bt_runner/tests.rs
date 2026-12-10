@@ -99,7 +99,9 @@ fn local_options(fail: bool) -> EvalOpts<usize, usize> {
                         Ok(*input)
                     }
                 })),
-                vec![],
+                vec![Box::new(crate::eval::scorer("one", |_| {
+                    Box::pin(async { Ok(vec![crate::eval::Score::new("one", 1.0)]) })
+                }))],
             )
             .unwrap(),
         )
@@ -123,9 +125,21 @@ async fn sse_protocol_is_the_only_reporter_and_case_failures_update_cli_status()
     assert!(events[0].starts_with("event: start\ndata: "));
     assert!(events[1].starts_with("event: summary\ndata: "));
     assert!(events[2].starts_with("event: start\ndata: "));
-    let summary: Value =
-        serde_json::from_str(events[3].strip_prefix("event: summary\ndata: ").unwrap()).unwrap();
-    assert_eq!(summary["failed_cases"], 1);
+    // bt reads the experiment summary the TypeScript runner sends, keyed in
+    // camelCase, without case inputs or outputs.
+    let summary = |event: &str| -> Value {
+        serde_json::from_str(event.strip_prefix("event: summary\ndata: ").unwrap()).unwrap()
+    };
+    assert_eq!(
+        summary(events[1]),
+        json!({
+            "projectName": "project",
+            "experimentName": "cli",
+            "scores": {"one": {"name": "one", "score": 1.0}},
+        })
+    );
+    // The failed case's task error skipped its scorer.
+    assert_eq!(summary(events[3])["scores"], json!({}));
 }
 #[tokio::test]
 async fn terminate_on_failure_returns_an_error_and_retains_failed_session_status() {
@@ -207,50 +221,39 @@ async fn sse_write_failure_is_a_report_failure_without_losing_computation() {
     }
 }
 #[tokio::test]
-async fn serialization_failure_closes_sse_for_inputs_and_outputs() {
+async fn sse_summary_does_not_serialize_inputs_or_outputs() {
     use crate::eval::{Case, EvalDefinition, SimpleFnTask};
-    struct InvalidValue(bool);
-    impl Serialize for InvalidValue {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            if self.0 {
-                Err(serde::ser::Error::custom("unserializable case"))
-            } else {
-                serializer.serialize_u8(1)
-            }
+    struct Unserializable;
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("unserializable case"))
         }
     }
-    for fail_input in [false, true] {
-        for terminate in [false, true] {
-            let output = Buffer::default();
-            let sse = SseWriter::new(Box::new(output.clone())).unwrap();
-            let mut runner = local_reported_runner(local_config(terminate), sse);
-            let options = EvalOpts::builder()
-                .name("serialization".into())
-                .source(vec![Case::builder().input(InvalidValue(fail_input)).build()].into())
-                .definition(
-                    EvalDefinition::new(
-                        Box::new(SimpleFnTask::new(|input: &InvalidValue| {
-                            Ok(InvalidValue(!input.0))
-                        })),
-                        vec![],
-                    )
-                    .unwrap(),
-                )
-                .build();
-            assert_eq!(runner.eval("project", options).await.is_err(), terminate);
-            assert!(!runner.finish().await.unwrap());
-            let bytes = output.0.lock().unwrap();
-            let events: Vec<_> = std::str::from_utf8(&bytes)
-                .unwrap()
-                .split("\n\n")
-                .filter(|event| !event.is_empty())
-                .collect();
-            assert_eq!(events.len(), 2, "each start needs one closing event");
-            assert!(events[0].starts_with("event: start\ndata: "));
-            assert!(events[1].starts_with("event: error\ndata: "));
-            assert!(events[1].contains("unserializable case"));
-        }
-    }
+    let output = Buffer::default();
+    let sse = SseWriter::new(Box::new(output.clone())).unwrap();
+    let mut runner = local_reported_runner(local_config(true), sse);
+    let options = EvalOpts::builder()
+        .name("serialization".into())
+        .source(vec![Case::builder().input(Unserializable).build()].into())
+        .definition(
+            EvalDefinition::new(
+                Box::new(SimpleFnTask::new(|_: &Unserializable| Ok(Unserializable))),
+                crate::eval::scorer::unscored(),
+            )
+            .unwrap(),
+        )
+        .build();
+    runner.eval("project", options).await.unwrap();
+    assert!(runner.finish().await.unwrap());
+    let bytes = output.0.lock().unwrap();
+    let events: Vec<_> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .split("\n\n")
+        .filter(|event| !event.is_empty())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert!(events[0].starts_with("event: start\ndata: "));
+    assert!(events[1].starts_with("event: summary\ndata: "));
 }
 
 #[tokio::test]
@@ -261,7 +264,7 @@ async fn source_failure_has_one_ending_before_the_next_run() {
         let sse = SseWriter::new(Box::new(output.clone())).unwrap();
         let mut runner = local_reported_runner(local_config(terminate), sse);
         let mut opts = local_options(false);
-        opts.max_concurrency = 1;
+        opts.max_concurrency = Some(1);
         opts.source = CaseSource::from_results([
             Ok(Case::builder().input(1).build()),
             Err(anyhow::anyhow!("source failed")),
@@ -606,7 +609,7 @@ async fn eager_runs_keep_call_order_and_finish_joins_discarded_observers() {
                     })
                 }
             })),
-            vec![],
+            crate::eval::scorer::unscored(),
         )
         .unwrap();
         let mut second = quiet_options(2);
@@ -618,7 +621,7 @@ async fn eager_runs_keep_call_order_and_finish_joins_discarded_observers() {
                     Ok(*input)
                 }
             })),
-            vec![],
+            crate::eval::scorer::unscored(),
         )
         .unwrap();
         let first = runner.eval("project", first);
@@ -655,7 +658,7 @@ async fn terminate_on_failure_skips_already_admitted_successors_without_reading_
                     anyhow::bail!("case failed")
                 })
             })),
-            vec![],
+            crate::eval::scorer::unscored(),
         )
         .unwrap();
         let reads = Arc::new(AtomicUsize::new(0));
@@ -695,7 +698,7 @@ async fn source_failure_keeps_its_typed_partial_summary_at_cli_boundary() {
         use crate::eval::{Case, CaseSource, EvalRunFailure};
         let mut runner = runner_on(true);
         let mut opts = quiet_options(1);
-        opts.max_concurrency = 1;
+        opts.max_concurrency = Some(1);
         opts.source = CaseSource::from_results(vec![
             Ok(Case {
                 input: 1,

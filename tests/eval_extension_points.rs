@@ -163,7 +163,7 @@ async fn dropping_a_run_completion_does_not_cancel_the_run() {
                 Ok(input)
             })
         })),
-        vec![],
+        support::unscored(),
     )
     .unwrap();
     drop(run(EvalOpts::builder()

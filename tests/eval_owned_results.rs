@@ -11,7 +11,9 @@ fn partial_results_release_nonclone_outputs_to_the_caller() {
         Box::new(SimpleFnTask::new(|input: &usize| {
             Ok(Output(Box::new(input * 2)))
         })),
-        vec![],
+        vec![Box::new(scorer("unscored", |_args| {
+            Box::pin(async { Ok(vec![]) })
+        }))],
     )
     .unwrap();
     let error = match run(EvalOpts::builder()

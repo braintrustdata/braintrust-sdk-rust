@@ -359,6 +359,22 @@ where
     }
 }
 
+/// One scorer that adds no scores, for tests whose scores are beside the point.
+#[cfg(test)]
+pub(crate) fn unscored<I, O, E>() -> Vec<Box<dyn Scorer<I, O, E>>>
+where
+    I: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    vec![Box::new(scorer(
+        "unscored",
+        |_: ScorerArgs<'_, I, O, E>| -> BoxFuture<'_, Result<Scores>> {
+            Box::pin(async { Ok(Vec::new()) })
+        },
+    ))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

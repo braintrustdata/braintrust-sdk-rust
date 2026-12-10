@@ -15,14 +15,20 @@ pub struct EvalOpts<I, O, E = O> {
     pub(crate) project_name: Option<String>,
     /// Experiment name for recording; defaults to the evaluation name.
     pub(crate) experiment_name: Option<String>,
-    /// Run metadata stored on the experiment and used as case defaults.
-    /// Case metadata overrides matching keys.
+    /// Experiment metadata, recorded when the experiment is registered.
+    /// Case metadata is not affected.
     pub(crate) metadata: Option<Map<String, Value>>,
-    /// Case tag defaults, combined with source case tags without duplicates.
+    /// Experiment tags, recorded when the experiment is registered. Tags must
+    /// be unique. Case tags are not affected.
     pub(crate) tags: Option<Vec<String>>,
-    /// Maximum concurrent evaluations (default: 5)
-    #[builder(default = 5)]
-    pub(crate) max_concurrency: usize,
+    /// Maximum number of cases evaluated at once. Zero is rejected.
+    ///
+    /// Unset by default, which means no limit, as in the TypeScript SDK: each
+    /// case starts as soon as the source yields it, so a large source is read
+    /// ahead and held in memory while its cases run. Set a limit for large
+    /// sources or for tasks with rate limits. Outbound requests stay bounded
+    /// by the process-wide request limit in `ServiceConfig` either way.
+    pub(crate) max_concurrency: Option<usize>,
     /// Suppress default terminal output (default: false). An explicit reporter takes precedence.
     #[builder(default = false)]
     pub(crate) quiet: bool,
@@ -47,9 +53,14 @@ impl<I, O, E> EvalOpts<I, O, E> {
         })
     }
     /// Validate execution options without reading cases or creating recording work.
+    ///
+    /// Rejects a zero concurrency limit and a definition with no scorers.
     pub fn validate(&self) -> std::result::Result<(), EvalConfigError> {
-        if self.max_concurrency == 0 {
+        if self.max_concurrency == Some(0) {
             return Err(EvalConfigError::ZeroConcurrency);
+        }
+        if self.definition.scorers().is_empty() {
+            return Err(EvalConfigError::NoScorers {});
         }
         Ok(())
     }

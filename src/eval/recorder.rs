@@ -18,6 +18,7 @@ pub(crate) struct BraintrustRecorder {
     project_name: Option<String>,
     experiment_name: String,
     metadata: Option<Map<String, Value>>,
+    tags: Option<Vec<String>>,
     ready: Option<RecordingState>,
 }
 struct RecordingState {
@@ -31,12 +32,14 @@ impl BraintrustRecorder {
         project_name: Option<String>,
         experiment_name: String,
         metadata: Option<Map<String, Value>>,
+        tags: Option<Vec<String>>,
     ) -> Self {
         Self {
             client,
             project_name,
             experiment_name,
             metadata,
+            tags,
             ready: None,
         }
     }
@@ -51,6 +54,9 @@ impl BraintrustRecorder {
         }
         if let Some(metadata) = &self.metadata {
             builder = builder.metadata(metadata.clone());
+        }
+        if let Some(tags) = &self.tags {
+            builder = builder.tags(tags.clone());
         }
         if let Some(dataset) = dataset {
             builder = builder.dataset_id(dataset.dataset_id.clone());

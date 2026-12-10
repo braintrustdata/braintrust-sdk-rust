@@ -60,6 +60,8 @@ async fn main() -> anyhow::Result<()> {
                 .name("uppercase-eval".to_string())
                 .source(cases.into())
                 .definition(definition.clone())
+                // Tags and metadata describe the experiment, not each case.
+                .tags(vec!["example".to_string()])
                 .max_concurrency(2)
                 .build(),
         )

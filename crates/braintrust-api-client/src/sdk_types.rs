@@ -85,6 +85,8 @@ pub struct ExperimentRegisterRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<bool>,
@@ -102,6 +104,7 @@ impl ExperimentRegisterRequest {
             description: None,
             base_experiment: None,
             metadata: None,
+            tags: None,
             public: None,
             update: None,
             repo_info: None,

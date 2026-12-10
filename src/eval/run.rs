@@ -7,10 +7,11 @@ use serde::Serialize;
 /// Dropping the completion does not cancel accepted computation.
 ///
 /// ```
-/// use braintrust_sdk_rust::eval::{self, Case, EvalDefinition, EvalOpts, SimpleFnTask};
+/// use braintrust_sdk_rust::eval::{self, Case, EvalDefinition, EvalOpts, ExactMatch, SimpleFnTask};
 /// # fn main() -> anyhow::Result<()> {
 /// let definition = EvalDefinition::new(
-///     Box::new(SimpleFnTask::new(|input: &usize| Ok(input * 2))), vec![],
+///     Box::new(SimpleFnTask::new(|input: &usize| Ok(input * 2))),
+///     vec![Box::new(ExactMatch::new())],
 /// )?;
 /// let options = EvalOpts::builder().name("local".into())
 ///     .definition(definition).source(vec![Case::builder().input(3).build()].into())

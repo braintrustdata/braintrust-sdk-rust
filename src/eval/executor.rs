@@ -17,9 +17,8 @@ pub(crate) struct EvalPlan<I, O, E> {
     name: String,
     source: super::CaseSource<I, E>,
     definition: EvalDefinition<I, O, E>,
-    concurrency: usize,
-    metadata: Option<serde_json::Map<String, serde_json::Value>>,
-    tags: Option<Vec<String>>,
+    /// No limit when unset: every case starts as soon as the source yields it.
+    concurrency: Option<usize>,
 }
 impl<I, O, E> EvalPlan<I, O, E> {
     pub fn new(opts: EvalOpts<I, O, E>) -> std::result::Result<Self, super::EvalConfigError> {
@@ -29,31 +28,7 @@ impl<I, O, E> EvalPlan<I, O, E> {
             source: opts.source,
             definition: opts.definition,
             concurrency: opts.max_concurrency,
-            metadata: opts.metadata,
-            tags: opts.tags,
         })
-    }
-    fn apply_context(
-        metadata: &Option<serde_json::Map<String, serde_json::Value>>,
-        tags: &Option<Vec<String>>,
-        case: &mut Case<I, E>,
-    ) {
-        if let Some(defaults) = metadata {
-            let mut metadata = defaults.clone();
-            if let Some(specific) = case.metadata.take() {
-                metadata.extend(specific);
-            }
-            case.metadata = Some(metadata);
-        }
-        if let Some(defaults) = tags {
-            let mut tags = Vec::new();
-            for tag in defaults.iter().chain(case.tags.iter().flatten()) {
-                if !tags.contains(tag) {
-                    tags.push(tag.clone());
-                }
-            }
-            case.tags = Some(tags);
-        }
     }
 }
 
@@ -149,15 +124,17 @@ impl EvalExecutor {
         while failures.is_empty() {
             // Keep one source read alive while cases run. Sources may await
             // case progress and need not support cancellation/restarting next().
+            // Pending cases are polled first so an always-ready source cannot
+            // starve them when concurrency is unlimited.
             let next_case = {
                 let mut next = std::pin::pin!(async { cases.next().await.transpose() });
                 loop {
                     if pending.is_empty() {
                         break next.await;
                     }
-                    match select(next.as_mut(), pending.next()).await {
-                        Either::Left((case, _)) => break case,
-                        Either::Right((Some((index, outcome)), _)) => {
+                    match select(pending.next(), next.as_mut()).await {
+                        Either::Right((case, _)) => break case,
+                        Either::Left((Some((index, outcome)), _)) => {
                             Self::collect(
                                 index,
                                 outcome,
@@ -169,11 +146,11 @@ impl EvalExecutor {
                                 break Ok(None);
                             }
                         }
-                        Either::Right((None, _)) => unreachable!("nonempty pending cases"),
+                        Either::Left((None, _)) => unreachable!("nonempty pending cases"),
                     }
                 }
             };
-            let mut case = match next_case {
+            let case = match next_case {
                 Ok(Some(case)) => case,
                 Ok(None) => break,
                 Err(source) => {
@@ -184,7 +161,6 @@ impl EvalExecutor {
                     break;
                 }
             };
-            EvalPlan::<I, O, E>::apply_context(&plan.metadata, &plan.tags, &mut case);
             let index = case_count;
             case_count += 1;
             let definition = &plan.definition;
@@ -194,7 +170,7 @@ impl EvalExecutor {
                     Self::run_case(case, definition, recorder, index).await,
                 )
             });
-            if pending.len() >= plan.concurrency {
+            if plan.concurrency.is_some_and(|limit| pending.len() >= limit) {
                 if let Some((index, outcome)) = pending.next().await {
                     Self::collect(index, outcome, &mut results, &mut failures, &mut reporter);
                 }
@@ -376,7 +352,7 @@ mod tests {
                 }
                 Box::pin(async move { Ok(Output(input.0 * 2)) })
             })),
-            vec![],
+            crate::eval::scorer::unscored(),
         )
         .unwrap();
         let plan = EvalPlan::new(
@@ -448,7 +424,7 @@ mod tests {
                     })
                 }
             })),
-            vec![],
+            crate::eval::scorer::unscored(),
         )
         .unwrap();
         for count in [4, 0] {
@@ -480,6 +456,87 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    async fn concurrency_is_unlimited_unless_set() {
+        // Every case waits for all the others, so any limit below the case
+        // count would stop the run; the timeout reports that instead of hanging.
+        const CASES: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(CASES));
+        let definition = EvalDefinition::new(
+            Box::new(task(move |input: &Input, _hooks| {
+                let barrier = barrier.clone();
+                let input = input.0;
+                Box::pin(async move {
+                    barrier.wait().await;
+                    Ok(Output(input))
+                })
+            })),
+            crate::eval::scorer::unscored(),
+        )
+        .unwrap();
+        let plan = EvalPlan::new(
+            EvalOpts::builder()
+                .name("unlimited".into())
+                .source((0..CASES).map(case).collect::<Vec<_>>().into())
+                .definition(definition)
+                .build(),
+        )
+        .unwrap();
+        let mut reporter = Observed::default();
+        let run = EvalExecutor::run(plan, None, &mut reporter);
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("all cases must run at once")
+            .expect("local computation should succeed");
+        assert_eq!(summary.successful_cases, CASES);
+    }
+
+    #[test]
+    fn unlimited_concurrency_runs_cases_while_a_ready_source_still_has_more() {
+        const CASES: usize = 4;
+        let started = Arc::new(AtomicUsize::new(0));
+        let started_before_read = Arc::new(Mutex::new(Vec::new()));
+        let definition = EvalDefinition::new(
+            Box::new(task({
+                let started = started.clone();
+                move |input: &Input, _hooks| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(std::future::ready(Ok(Output(input.0))))
+                }
+            })),
+            crate::eval::scorer::unscored(),
+        )
+        .unwrap();
+        let source = CaseSource::from_results((0..CASES).map({
+            let started = started.clone();
+            let started_before_read = started_before_read.clone();
+            move |index| {
+                started_before_read
+                    .lock()
+                    .unwrap()
+                    .push(started.load(Ordering::SeqCst));
+                Ok(case(index))
+            }
+        }));
+        let plan = EvalPlan::new(
+            EvalOpts::builder()
+                .name("ready-source".into())
+                .source(source)
+                .definition(definition)
+                .build(),
+        )
+        .unwrap();
+        let mut reporter = Observed::default();
+        let summary = futures::executor::block_on(EvalExecutor::run(plan, None, &mut reporter))
+            .expect("local computation should succeed");
+        assert_eq!(summary.successful_cases, CASES);
+        assert_eq!(
+            *started_before_read.lock().unwrap(),
+            (0..CASES).collect::<Vec<_>>(),
+            "each case must start before the source is read again"
+        );
+    }
+
     struct FailingRecorder {
         finished: Arc<AtomicUsize>,
     }
@@ -492,6 +549,19 @@ mod tests {
             _: &Case<usize, usize>,
         ) -> Result<Box<dyn CaseRecording<usize, usize>>> {
             if index == 0 {
+                // Fail on a later poll, so case 1 is accepted before this
+                // failure stops the source.
+                let mut yielded = false;
+                futures::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
                 return Err(BraintrustError::Background("start failed".into()));
             }
             Ok(Box::new(FailingCase))
@@ -531,7 +601,7 @@ mod tests {
                         Box::new(task(|input: &usize, _hooks| {
                             Box::pin(async move { Ok(input + 10) })
                         })),
-                        vec![],
+                        crate::eval::scorer::unscored(),
                     )
                     .unwrap(),
                 )

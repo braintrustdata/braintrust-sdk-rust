@@ -42,7 +42,7 @@ fn options(calls: Arc<AtomicUsize>) -> EvalOpts<usize, usize> {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(input * 2)
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -160,7 +160,7 @@ fn custom_local_reporter_needs_no_serialization_clone_debug_or_sync() {
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|input: &Input| Ok(Output(input.0 * 3)))),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -228,7 +228,7 @@ fn jsonl_outputs_one_complete_summary_and_terminal_uses_separate_writers() {
                 Box::new(SimpleFnTask::new(|_: &usize| -> anyhow::Result<usize> {
                     anyhow::bail!("task-error")
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -266,7 +266,7 @@ fn serialization_errors_preserve_computed_results_without_writing_fake_json() {
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|_: &Unserializable| Ok(7usize))),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -284,7 +284,7 @@ fn serialization_errors_preserve_computed_results_without_writing_fake_json() {
         }]
     ));
     let partial = error.partial().unwrap();
-    assert!(summary_to_value(partial).is_err());
+    assert!(serde_json::to_value(partial).is_err());
     assert_eq!(partial.results()[0].output().copied(), Some(7));
     assert!(output.0.lock().unwrap().is_empty());
 }
@@ -372,7 +372,7 @@ fn cli_output_child() {
                                 Box::pin(async move { Ok(*input) })
                             }
                         })),
-                        vec![],
+                        support::unscored(),
                     )
                     .unwrap(),
                 )
@@ -454,7 +454,7 @@ fn source_and_reporting_failures_both_survive_in_partial_result() {
                     Arc::new(AtomicUsize::new(0)).fetch_add(1, Ordering::SeqCst);
                     Ok(input * 2)
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )

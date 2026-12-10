@@ -52,8 +52,10 @@ async fn synchronous_task_runs_off_the_async_executor_and_preserves_shared_hooks
             Ok(Output(0))
         })
     });
-    let releasing = run(options(Box::new(releaser), vec![]));
-    let summary = run(options(Box::new(blocking), vec![])).await.unwrap();
+    let releasing = run(options(Box::new(releaser), support::unscored()));
+    let summary = run(options(Box::new(blocking), support::unscored()))
+        .await
+        .unwrap();
     assert!(releasing.await.unwrap().results()[0].errors().is_empty());
     assert!(summary.results()[0].errors().is_empty());
     assert_eq!(summary.results()[0].output().unwrap().0, 9);
@@ -130,7 +132,7 @@ async fn synchronous_panics_become_case_errors_and_later_cases_continue() {
                     }
                     Ok(*input)
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )

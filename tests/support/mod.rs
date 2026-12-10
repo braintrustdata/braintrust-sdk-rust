@@ -30,3 +30,18 @@ impl std::ops::Deref for MockServer {
         &self.0
     }
 }
+
+/// One scorer that adds no scores, for evaluations whose scores are beside the
+/// point. Runs reject definitions without scorers.
+#[allow(dead_code)]
+pub fn unscored<I, O, E>() -> Vec<Box<dyn braintrust_sdk_rust::eval::Scorer<I, O, E>>>
+where
+    I: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    vec![Box::new(braintrust_sdk_rust::eval::scorer(
+        "unscored",
+        |_: braintrust_sdk_rust::eval::ScorerArgs<'_, I, O, E>| Box::pin(async { Ok(Vec::new()) }),
+    ))]
+}

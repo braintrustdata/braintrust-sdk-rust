@@ -96,7 +96,7 @@ pub use definition::EvalDefinition;
 pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure};
 
 // Re-export public API
-pub use bt_runner::{summary_to_value, BtEvalRunner};
+pub use bt_runner::BtEvalRunner;
 pub use into_scores::IntoScores;
 pub use options::{EvalOpts, EvalOptsBuilder};
 pub use reporter::{

@@ -41,7 +41,7 @@ fn local_runs_from_a_plain_thread_without_serialization_clone_or_debug() {
     struct Output(usize);
     let definition = EvalDefinition::new(
         Box::new(SimpleFnTask::new(|input: &Input| Ok(Output(input.0 * 2)))),
-        vec![],
+        support::unscored(),
     )
     .unwrap();
     let token = run(options(
@@ -69,7 +69,7 @@ fn dropping_the_observer_keeps_the_source_and_callbacks_running() {
             done.send(*input).unwrap();
             Ok(*input)
         })),
-        vec![],
+        support::unscored(),
     )
     .unwrap();
     let token = run(options(definition, vec![Case::builder().input(7).build()]));
@@ -85,7 +85,7 @@ fn invalid_options_return_an_immediate_config_error() {
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|input: &usize| Ok(input * 2))),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -137,7 +137,7 @@ async fn synchronous_callbacks_can_wait_for_recording_without_blocking_delivery(
         Ok(*input)
     });
     let token = client.eval(options(
-        EvalDefinition::new(Box::new(callback), vec![]).unwrap(),
+        EvalDefinition::new(Box::new(callback), support::unscored()).unwrap(),
         (0..4).map(|_| Case::builder().input(9).build()).collect(),
     ));
     let summary = token.await.unwrap();
@@ -183,7 +183,7 @@ fn options_reporter_overrides_quiet_and_observes_local_results() {
     let opts = options(
         EvalDefinition::new(
             Box::new(SimpleFnTask::new(|input: &usize| Ok(Output(input * 2)))),
-            vec![],
+            support::unscored(),
         )
         .unwrap(),
         vec![Case::builder().input(3).build()],

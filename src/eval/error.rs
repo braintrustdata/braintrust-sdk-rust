@@ -53,6 +53,12 @@ pub enum EvalConfigError {
     #[error("duplicate scorer name: {name}")]
     #[non_exhaustive]
     DuplicateScorerName { name: String },
+    /// The definition has nothing to score cases with. Runs reject this when
+    /// they start; definitions may still be built without scorers.
+    // Classifiers (SDK-678) will also satisfy this requirement once supported.
+    #[error("evaluation must have at least one scorer")]
+    #[non_exhaustive]
+    NoScorers {},
 }
 
 /// Run-level failures retain their boundary and source location.

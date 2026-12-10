@@ -139,11 +139,12 @@ and one `score` span per scorer beneath it. Recorded inputs, outputs and
 expected values require `Serialize`; local values do not.
 
 ```rust,no_run
-use braintrust_sdk_rust::eval::{self, Case, EvalDefinition, EvalOpts, SimpleFnTask};
+use braintrust_sdk_rust::eval::{self, Case, EvalDefinition, EvalOpts, ExactMatch, SimpleFnTask};
 
 # async fn example() -> anyhow::Result<()> {
 let definition = EvalDefinition::new(
-    Box::new(SimpleFnTask::new(|input: &usize| Ok(input * 2))), vec![],
+    Box::new(SimpleFnTask::new(|input: &usize| Ok(input * 2))),
+    vec![Box::new(ExactMatch::new())],
 )?;
 let summary = eval::run(EvalOpts::builder()
     .name("double".into())
@@ -181,12 +182,20 @@ accepts a different expected type, such as a string label scored against a
 structured answer; it carries through cases, task hooks, scorers, results and
 dataset sources.
 
+A run needs at least one scorer; it fails before reading cases otherwise.
+`EvalOpts` `metadata` and `tags` describe the experiment and are recorded when it
+is registered; they are not copied onto cases. `max_concurrency` has no limit
+unless set, as in the TypeScript SDK, so every case starts as soon as the source
+yields it. Set a limit for large sources or rate-limited tasks.
+
 Definitions can be reused with fresh sources. `DatasetCaseSource` reads a dataset
 on demand and can pin a snapshot version. Run failures retain completed cases in
 `EvalRunError::partial()`. Reporters attach through `options.with_reporter(...)`;
 reporting or recording errors preserve computed results.
 
 For `bt eval`, use `BtEvalRunner::from_env()` and finish with `runner.finish()`.
+Its `summary` event carries `EvalSummary::experiment_summary`, the experiment
+summary that `bt` reads, without case inputs or outputs.
 See the [async](examples/eval_async.rs) and [sync](examples/eval_sync.rs) examples.
 
 ## REST API and usage metrics

@@ -53,7 +53,7 @@ where
 
 pub(crate) fn recorded<I, O, E, T, X, M, B, A, F, C>(
     client: BraintrustClient,
-    options: EvalOpts<I, O, E>,
+    mut options: EvalOpts<I, O, E>,
     mut reporter: RunReporter<I, O, E>,
     make: M,
 ) -> Completion<T, X>
@@ -74,7 +74,8 @@ where
         .experiment_name
         .clone()
         .unwrap_or_else(|| options.name.clone());
-    let metadata = options.metadata.clone();
+    let metadata = options.metadata.take();
+    let tags = options.tags.take();
     let plan = match EvalPlan::new(options) {
         Ok(plan) => plan,
         Err(error) => return Completion::rejected(X::from(EvalRunError::from(error))),
@@ -86,7 +87,7 @@ where
                 let result = match before.await {
                     Ok(()) => {
                         let mut recorder =
-                            BraintrustRecorder::new(client, project, experiment, metadata);
+                            BraintrustRecorder::new(client, project, experiment, metadata, tags);
                         EvalExecutor::run(plan, Some(&mut recorder), reporter.as_mut())
                             .await
                             .map_err(X::from)

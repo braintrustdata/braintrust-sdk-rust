@@ -387,9 +387,10 @@ impl BtEvalRunner {
         if self.session.stopped() {
             return Completion::rejected(BtEvalError::Stopped);
         }
-        if opts.project_name.is_none() {
-            opts.project_name = Some(project.to_string());
-        }
+        let project_name = opts
+            .project_name
+            .get_or_insert_with(|| project.to_string())
+            .clone();
         let name = opts.name.clone();
         let entry = name.clone();
         // Set once the start event is queued, so a run that never publishes
@@ -427,13 +428,15 @@ impl BtEvalRunner {
             >| async move {
                 let outcome = match (outcome, &sse) {
                     (Ok(summary), Some(sse)) => {
-                        let output = match summary_to_value(&summary) {
-                            Ok(value) => sse
-                                .send("summary", &value)
-                                .await
-                                .map_err(|failure| (failure.stage(), failure.source.into())),
-                            Err(error) => Err((super::ReportStage::Finished, error.into())),
-                        };
+                        // bt reads the experiment summary the TypeScript runner sends.
+                        let output =
+                            match serde_json::to_value(summary.experiment_summary(project_name)) {
+                                Ok(value) => sse
+                                    .send("summary", &value)
+                                    .await
+                                    .map_err(|failure| (failure.stage(), failure.source.into())),
+                                Err(error) => Err((super::ReportStage::Finished, error.into())),
+                            };
                         match output {
                             Ok(()) => Ok(summary),
                             Err((stage, source)) => Err(BtEvalError::Run(super::EvalRunError {
@@ -560,18 +563,6 @@ impl BtEvalRunner {
             Ok(passed)
         })
     }
-}
-
-/// Serialize an [`EvalSummary`] in a way compatible with the SSE summary event.
-///
-/// Serialization failures are returned with their cause; no null placeholder is emitted.
-pub fn summary_to_value<I, O, E>(summary: &EvalSummary<I, O, E>) -> serde_json::Result<Value>
-where
-    I: Serialize,
-    O: Serialize,
-    E: Serialize,
-{
-    serde_json::to_value(summary)
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ async fn recorded_cases_inherit_client_span_origin_defaults() {
                 .definition(
                     EvalDefinition::new(
                         Box::new(SimpleFnTask::new(|input: &i32| Ok(*input))),
-                        vec![],
+                        support::unscored(),
                     )
                     .unwrap(),
                 )
@@ -314,7 +314,7 @@ async fn source_failure_drains_active_cases_and_finishes_recording() {
             },
             |mut source| async move { Ok(source.next().await?.map(|case| (case, source))) },
         )))
-        .definition(EvalDefinition::new(Box::new(callback), vec![]).unwrap())
+        .definition(EvalDefinition::new(Box::new(callback), support::unscored()).unwrap())
         .max_concurrency(3)
         .quiet(true)
         .build();
@@ -387,7 +387,7 @@ async fn failure_before_the_first_case_returns_the_resolved_target_without_trace
                 Box::new(SimpleFnTask::new(|_: &String| -> anyhow::Result<String> {
                     panic!("no case was read")
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -458,7 +458,7 @@ async fn recording_failure_stops_new_cases_but_drains_already_scheduled_cases() 
                 .collect::<Vec<Case<usize, usize>>>()
                 .into(),
         )
-        .definition(EvalDefinition::new(Box::new(callback), vec![]).unwrap())
+        .definition(EvalDefinition::new(Box::new(callback), support::unscored()).unwrap())
         .max_concurrency(2)
         .quiet(true)
         .build();
@@ -584,7 +584,7 @@ async fn serialization_failures_keep_outputs_and_finalize_recording() {
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|input: &Value| Ok(Value(input.0 * 2)))),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -619,7 +619,11 @@ async fn serialization_failures_keep_outputs_and_finalize_recording() {
         .filter(|row| row["metrics"]["end"].is_number())
         .map(|row| row["id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(ended.len(), 2, "the case and task spans must finalize");
+    assert_eq!(
+        ended.len(),
+        3,
+        "the case, task and scorer spans must finalize"
+    );
 }
 
 #[tokio::test]
@@ -673,7 +677,8 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
         Box::new(task(move |input: &usize, hooks| {
             let child_client = child_client.clone();
             Box::pin(async move {
-                assert_eq!(hooks.get_metadata().unwrap()["shared"], "run");
+                // Run metadata belongs to the experiment, not to cases.
+                assert!(hooks.get_metadata().unwrap().get("shared").is_none());
                 assert_eq!(hooks.get_metadata().unwrap()["collision"], "case");
                 let child = child_client
                     .span_builder()
@@ -689,7 +694,7 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
                 Ok(*input * 2)
             })
         })),
-        vec![],
+        support::unscored(),
     )
     .unwrap();
     let opts = EvalOpts::builder()
@@ -720,7 +725,7 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
     assert_eq!(recording.experiment_name(), "resolved-name");
     assert_eq!(
         summary.results()[0].tags().unwrap(),
-        &["run", "shared", "case", "task"]
+        &["shared", "case", "task"]
     );
     let requests = server.received_requests().await.unwrap();
     assert!(!requests
@@ -737,6 +742,7 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
     assert_eq!(registration["project_name"], "chosen");
     assert_eq!(registration["experiment_name"], "requested-name");
     assert_eq!(registration["metadata"]["collision"], "run");
+    assert_eq!(registration["tags"], json!(["run", "shared"]));
     assert!(registration.get("dataset_id").is_none());
     assert!(registration.get("dataset_version").is_none());
     let rows = rows(&requests);
@@ -774,9 +780,27 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
         assert_eq!(child["span_parents"][0], task["span_id"]);
     }
     assert_eq!(roots.len(), 2);
+    // Run metadata and tags stay on the experiment.
+    for case in summary.results() {
+        let id = case.span_id().unwrap().as_str();
+        for row in rows.iter().filter(|row| row["span_id"] == id) {
+            assert!(row["metadata"].get("shared").is_none());
+            assert!(!row["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tag| tag == "run"));
+        }
+    }
     assert_eq!(
-        summary_to_value(&summary).unwrap()["recording"]["experiment_id"],
-        "chosen-id"
+        serde_json::to_value(summary.experiment_summary("chosen")).unwrap(),
+        json!({
+            "projectName": "chosen",
+            "experimentName": "resolved-name",
+            "projectId": "chosen-project",
+            "experimentId": "chosen-id",
+            "scores": {},
+        })
     );
 }
 
@@ -809,7 +833,7 @@ async fn registration_failure_reads_no_cases_and_a_later_run_can_record_normally
                 Ok(*input)
             }
         })),
-        vec![],
+        support::unscored(),
     )
     .unwrap();
     let opts = EvalOpts::builder()

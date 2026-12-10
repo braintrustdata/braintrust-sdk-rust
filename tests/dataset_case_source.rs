@@ -95,7 +95,7 @@ fn options(source: DatasetCaseSource<Input, Output>) -> EvalOpts<Input, Output> 
                         value: input.value * 2,
                     })
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -198,7 +198,7 @@ async fn recorded_source_fetches_all_pages_and_finishes_recording() {
         .definition(
             EvalDefinition::new(
                 Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -247,7 +247,7 @@ async fn registration_failure_is_a_typed_source_error_before_cases_are_consumed(
                         Ok(*input)
                     }
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -394,7 +394,7 @@ async fn recorded_dataset_selection_and_row_origins_preserve_distinct_versions()
                     Ok(*input)
                 })
             })),
-            vec![],
+            support::unscored(),
         )
         .unwrap();
         let opts = EvalOpts::builder()
@@ -484,7 +484,7 @@ async fn failed_dataset_preparation_creates_no_experiment_and_returns_empty_part
                 Box::new(SimpleFnTask::new(|_: &usize| -> anyhow::Result<usize> {
                     panic!("must not execute")
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -533,7 +533,7 @@ async fn failed_experiment_registration_retains_prepared_dataset_without_reading
                 Box::new(SimpleFnTask::new(|_: &usize| -> anyhow::Result<usize> {
                     panic!("must not execute")
                 })),
-                vec![],
+                support::unscored(),
             )
             .unwrap(),
         )
@@ -749,7 +749,7 @@ async fn expected_values_that_do_not_match_the_expected_type_fail_the_source() {
     let source = DatasetCaseSource::<usize, String>::new(dataset, None, None).unwrap();
     let definition = EvalDefinition::with_expected(
         Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
-        vec![],
+        support::unscored(),
     )
     .unwrap();
     let error = run(EvalOpts::builder()
