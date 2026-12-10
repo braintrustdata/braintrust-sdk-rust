@@ -477,7 +477,7 @@ impl BraintrustClient {
         }
 
         let payload = SpanPayload {
-            row_id,
+            row_id: row_id.into(),
             position,
             is_merge: true,
             feedback: None,
@@ -1453,12 +1453,12 @@ fn parse_string_array(value: Value) -> Option<Vec<String>> {
 
 /// Parse an exported span and check that it names a row and a destination,
 /// before anything is queued against it.
-fn exported_row(exported: &str) -> Result<(SpanComponents, String)> {
+fn exported_row(exported: &str) -> Result<(SpanComponents, crate::RowId)> {
     let components = SpanComponents::parse(exported)?;
-    let row_id =
-        components.row_id.clone().map(String::from).ok_or_else(|| {
-            BraintrustError::InvalidConfig("Exported span must have a row_id".into())
-        })?;
+    let row_id = components
+        .row_id
+        .clone()
+        .ok_or_else(|| BraintrustError::InvalidConfig("Exported span must have a row_id".into()))?;
 
     if components.root_span_id.is_some() != components.span_id.is_some() {
         return Err(BraintrustError::InvalidConfig(

@@ -19,6 +19,7 @@ use crate::experiments::metadata::{
 use crate::feedback::{Feedback, FeedbackTarget};
 
 use crate::experiments::summary::{ExperimentSummary, MetricSummary, ScoreSummary};
+use crate::ids::RowId;
 use crate::internal::writes::{Write, Writes};
 use crate::log_queue::Credential;
 use crate::span::{SpanBuilder, SpanHandle, SpanLog, SpanSubmitter};
@@ -109,7 +110,8 @@ impl<
 {
     /// Log an event to the experiment, creating and ending a span internally.
     ///
-    /// Returns the span ID which can be used with `log_feedback()`.
+    /// Returns the logged row's ID, for use with `log_feedback()` and
+    /// `update_span()`.
     ///
     /// An event with an invalid score is rejected when this is called with
     /// [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore);
@@ -119,7 +121,7 @@ impl<
     ///
     /// Panics if `start_span()` has already been called on this experiment,
     /// as mixing `log()` and `start_span()` is not supported.
-    pub fn log(&self, event: SpanLog) -> crate::Completion<String, crate::BraintrustError> {
+    pub fn log(&self, event: SpanLog) -> crate::Completion<RowId, crate::BraintrustError> {
         if self.called_start_span.load(Ordering::Acquire) {
             panic!(
                 "Cannot use log() after start_span() has been called. \
@@ -157,7 +159,7 @@ impl<
             let span = experiment.create_internal_span(&metadata, start_time).await;
 
             // Get the row_id before logging - it's stable from span creation
-            let row_id = span.row_id().to_string();
+            let row_id = span.row_id().clone();
 
             // End the span now, so a later flush sends nothing that could
             // overwrite feedback logged against it.
@@ -245,7 +247,7 @@ impl<
     /// the completion resolves once all of its rows are admitted together.
     pub fn log_feedback(
         &self,
-        id: &str,
+        id: &RowId,
         feedback: Feedback,
     ) -> crate::Completion<(), crate::BraintrustError> {
         if let Err(error) = feedback.validate() {
@@ -260,7 +262,7 @@ impl<
             Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
-        let id = id.to_owned();
+        let id = id.clone();
         let write = self.writes.start();
         crate::operation::submit(async move {
             let metadata = experiment
@@ -514,7 +516,7 @@ impl<
     /// and nothing from it is queued.
     pub fn update_span(
         &self,
-        id: &str,
+        id: &RowId,
         event: SpanLog,
     ) -> crate::Completion<(), crate::BraintrustError> {
         if let Err(invalid) = event.check_scores() {

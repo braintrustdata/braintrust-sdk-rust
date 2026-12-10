@@ -879,7 +879,7 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             reservation,
             move || {
                 let target = crate::feedback::FeedbackTarget {
-                    row_id: self.row_id.to_string(),
+                    row_id: self.row_id.clone(),
                     org_id: inner.org_id.clone(),
                     org_name: inner.org_name.clone(),
                     project_name: inner.project_name.clone(),
