@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::fmt;
@@ -65,9 +66,28 @@ impl TryFrom<u8> for SpanObjectType {
     }
 }
 
-/// The type of span.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The category of a span, written as `span_attributes.type`.
+///
+/// The named variants are the categories shared by the Braintrust SDKs and
+/// server. A category this SDK version does not recognise is kept as
+/// [`SpanType::Unknown`] with its exact name, and written back unchanged, so
+/// reading and forwarding trace data does not lose it.
+///
+/// Matching on `Unknown` is not a stable way to detect a category. A later SDK
+/// version may add a variant for it, and the same name then parses as that
+/// variant instead. To recognise a category by name, compare
+/// [`SpanType::as_str`].
+///
+/// ```
+/// use braintrust_sdk_rust::SpanType;
+///
+/// assert_eq!(SpanType::from("tool"), SpanType::Tool);
+///
+/// let custom = SpanType::from("my_category");
+/// assert_eq!(custom.as_str(), "my_category");
+/// assert_eq!(serde_json::to_value(&custom).unwrap(), "my_category");
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SpanType {
     #[default]
@@ -80,23 +100,186 @@ pub enum SpanType {
     Automation,
     Facet,
     Preprocessor,
+    Classifier,
+    Review,
+    Decision,
+    Question,
+    Log,
+    /// A category this SDK version does not recognise, kept verbatim.
+    Unknown(UnknownSpanType),
 }
 
-/// Span attributes with typed known fields and passthrough for extras.
+/// The name of a span category this SDK version does not recognise.
 ///
-/// Uses `#[serde(flatten)]` to serialize/deserialize unknown fields into the
-/// `extra` map, matching the TS SDK's `.passthrough()` behavior.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// It can only be built through [`SpanType::from`], which never produces it
+/// for a known name, so each category has exactly one representation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnknownSpanType(String);
+
+impl UnknownSpanType {
+    /// The category name exactly as it was read or supplied.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl SpanType {
+    const KNOWN: [SpanType; 14] = [
+        SpanType::Llm,
+        SpanType::Score,
+        SpanType::Function,
+        SpanType::Eval,
+        SpanType::Task,
+        SpanType::Tool,
+        SpanType::Automation,
+        SpanType::Facet,
+        SpanType::Preprocessor,
+        SpanType::Classifier,
+        SpanType::Review,
+        SpanType::Decision,
+        SpanType::Question,
+        SpanType::Log,
+    ];
+
+    /// The category name written on the wire.
+    pub fn as_str(&self) -> &str {
+        match self {
+            SpanType::Llm => "llm",
+            SpanType::Score => "score",
+            SpanType::Function => "function",
+            SpanType::Eval => "eval",
+            SpanType::Task => "task",
+            SpanType::Tool => "tool",
+            SpanType::Automation => "automation",
+            SpanType::Facet => "facet",
+            SpanType::Preprocessor => "preprocessor",
+            SpanType::Classifier => "classifier",
+            SpanType::Review => "review",
+            SpanType::Decision => "decision",
+            SpanType::Question => "question",
+            SpanType::Log => "log",
+            SpanType::Unknown(unknown) => unknown.as_str(),
+        }
+    }
+
+    fn known(name: &str) -> Option<SpanType> {
+        Self::KNOWN.into_iter().find(|known| known.as_str() == name)
+    }
+}
+
+impl From<&str> for SpanType {
+    fn from(name: &str) -> Self {
+        Self::known(name).unwrap_or_else(|| SpanType::Unknown(UnknownSpanType(name.to_owned())))
+    }
+}
+
+impl From<String> for SpanType {
+    fn from(name: String) -> Self {
+        Self::known(&name).unwrap_or(SpanType::Unknown(UnknownSpanType(name)))
+    }
+}
+
+impl std::str::FromStr for SpanType {
+    type Err = std::convert::Infallible;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from(name))
+    }
+}
+
+impl fmt::Display for SpanType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SpanType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SpanType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// Span attributes with typed canonical fields and passthrough for extras.
+///
+/// `name`, `type` and `purpose` belong to the typed fields. Entries in `extra`
+/// with those keys are never written: the canonical value wins, and the SDK
+/// drops such keys with a warning where callers supply custom attributes. On
+/// read, a malformed canonical value (for example a non-string `type`) is
+/// dropped with a warning so the remaining attributes survive.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct SpanAttributes {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_attribute")]
     pub name: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type", default, deserialize_with = "lenient_attribute")]
     pub span_type: Option<SpanType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_attribute")]
     pub purpose: Option<String>,
     /// Catch-all for additional fields (passthrough behavior).
-    #[serde(flatten, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(flatten)]
     pub extra: HashMap<String, Value>,
+}
+
+impl SpanAttributes {
+    /// Keys owned by the typed fields.
+    const CANONICAL_KEYS: [&'static str; 3] = ["name", "type", "purpose"];
+}
+
+/// Return whether a caller-supplied custom attribute may be kept, warning when
+/// its key would replace a canonical span field.
+pub(crate) fn accepts_custom_span_attribute(key: &str) -> bool {
+    let canonical = SpanAttributes::CANONICAL_KEYS.contains(&key);
+    if canonical {
+        tracing::warn!(
+            key,
+            "ignoring custom span attribute that would replace a canonical span field; use the typed setter instead"
+        );
+    }
+    !canonical
+}
+
+fn lenient_attribute<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    match T::deserialize(value) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(error) => {
+            tracing::warn!(%error, "dropping malformed canonical span attribute");
+            Ok(None)
+        }
+    }
+}
+
+impl Serialize for SpanAttributes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(name) = &self.name {
+            map.serialize_entry("name", name)?;
+        }
+        if let Some(span_type) = &self.span_type {
+            map.serialize_entry("type", span_type)?;
+        }
+        if let Some(purpose) = &self.purpose {
+            map.serialize_entry("purpose", purpose)?;
+        }
+        for (key, value) in &self.extra {
+            if !Self::CANONICAL_KEYS.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1119,46 +1302,112 @@ mod tests {
     }
 
     #[test]
-    fn span_type_serializes_as_snake_case() {
-        assert_eq!(serde_json::to_value(SpanType::Llm).unwrap(), json!("llm"));
-        assert_eq!(
-            serde_json::to_value(SpanType::Score).unwrap(),
-            json!("score")
-        );
-        assert_eq!(
-            serde_json::to_value(SpanType::Function).unwrap(),
-            json!("function")
-        );
-        assert_eq!(
-            serde_json::to_value(SpanType::Automation).unwrap(),
-            json!("automation")
-        );
-        assert_eq!(
-            serde_json::to_value(SpanType::Facet).unwrap(),
-            json!("facet")
-        );
-        assert_eq!(
-            serde_json::to_value(SpanType::Preprocessor).unwrap(),
-            json!("preprocessor")
-        );
+    fn known_span_types_round_trip_through_their_wire_names() {
+        let names = [
+            "llm",
+            "score",
+            "function",
+            "eval",
+            "task",
+            "tool",
+            "automation",
+            "facet",
+            "preprocessor",
+            "classifier",
+            "review",
+            "decision",
+            "question",
+            "log",
+        ];
+        for name in names {
+            let span_type: SpanType = serde_json::from_value(json!(name)).unwrap();
+            assert!(
+                !matches!(span_type, SpanType::Unknown(_)),
+                "{name} should be a known span type"
+            );
+            assert_eq!(span_type.as_str(), name);
+            assert_eq!(serde_json::to_value(&span_type).unwrap(), json!(name));
+            assert_eq!(SpanType::from(name), span_type);
+        }
+        assert_eq!(SpanType::from("tool"), SpanType::Tool);
+        assert_eq!(SpanType::default(), SpanType::Llm);
     }
 
     #[test]
-    fn span_type_deserializes_from_snake_case() {
-        let llm: SpanType = serde_json::from_value(json!("llm")).unwrap();
-        assert_eq!(llm, SpanType::Llm);
+    fn unknown_span_type_round_trips_verbatim() {
+        let span_type: SpanType = serde_json::from_value(json!("future_category")).unwrap();
+        let SpanType::Unknown(unknown) = &span_type else {
+            panic!("expected an unknown span type, got {span_type:?}");
+        };
+        assert_eq!(unknown.as_str(), "future_category");
+        assert_eq!(
+            serde_json::to_value(&span_type).unwrap(),
+            json!("future_category")
+        );
+        assert_eq!(span_type.to_string(), "future_category");
+        assert_eq!(SpanType::from(String::from("future_category")), span_type);
+        // Names are matched exactly, so case variants stay unknown and verbatim.
+        assert_eq!(SpanType::from("LLM").as_str(), "LLM");
+        assert_ne!(SpanType::from("LLM"), SpanType::Llm);
+    }
 
-        let tool: SpanType = serde_json::from_value(json!("tool")).unwrap();
-        assert_eq!(tool, SpanType::Tool);
+    #[test]
+    fn unknown_span_type_keeps_other_attributes() {
+        let json = json!({
+            "name": "forwarded",
+            "type": "future_category",
+            "purpose": "scorer",
+            "session_id": "sess-1"
+        });
 
-        let automation: SpanType = serde_json::from_value(json!("automation")).unwrap();
-        assert_eq!(automation, SpanType::Automation);
+        let attrs: SpanAttributes = serde_json::from_value(json.clone()).unwrap();
 
-        let facet: SpanType = serde_json::from_value(json!("facet")).unwrap();
-        assert_eq!(facet, SpanType::Facet);
+        assert_eq!(attrs.name.as_deref(), Some("forwarded"));
+        assert_eq!(attrs.purpose.as_deref(), Some("scorer"));
+        assert_eq!(attrs.extra.get("session_id"), Some(&json!("sess-1")));
+        assert_eq!(serde_json::to_value(&attrs).unwrap(), json);
+    }
 
-        let preprocessor: SpanType = serde_json::from_value(json!("preprocessor")).unwrap();
-        assert_eq!(preprocessor, SpanType::Preprocessor);
+    #[test]
+    fn malformed_canonical_attribute_does_not_drop_the_rest() {
+        let attrs: SpanAttributes = serde_json::from_value(json!({
+            "name": "kept",
+            "type": 7,
+            "session_id": "sess-1"
+        }))
+        .unwrap();
+
+        assert_eq!(attrs.name.as_deref(), Some("kept"));
+        assert_eq!(attrs.span_type, None);
+        assert_eq!(attrs.extra.get("session_id"), Some(&json!("sess-1")));
+        assert!(!attrs.extra.contains_key("type"));
+    }
+
+    #[test]
+    fn canonical_fields_win_over_conflicting_extras_on_the_wire() {
+        let attrs = SpanAttributes {
+            name: Some("canonical".to_string()),
+            span_type: Some(SpanType::Tool),
+            purpose: None,
+            extra: HashMap::from([
+                ("name".to_string(), json!("custom")),
+                ("type".to_string(), json!("custom")),
+                ("purpose".to_string(), json!("custom")),
+            ]),
+        };
+
+        // Serialize to text so duplicate keys would be visible.
+        let text = serde_json::to_string(&attrs).unwrap();
+        assert_eq!(text, r#"{"name":"canonical","type":"tool"}"#);
+    }
+
+    #[test]
+    fn custom_span_attribute_filter_rejects_canonical_keys() {
+        for key in ["name", "type", "purpose"] {
+            assert!(!accepts_custom_span_attribute(key), "{key}");
+        }
+        assert!(accepts_custom_span_attribute("session_id"));
+        assert!(accepts_custom_span_attribute("Name"));
     }
 
     #[test]

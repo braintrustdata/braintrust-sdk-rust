@@ -62,7 +62,7 @@ pub use stream::{
 };
 pub use types::{
     CompletionTokensDetails, InvalidSpanObjectType, ParentSpanInfo, PromptTokensDetails,
-    SpanObjectType, SpanType, Usage, UsageMetrics,
+    SpanObjectType, SpanType, UnknownSpanType, Usage, UsageMetrics,
 };
 
 pub use runtime::ServiceRuntime;

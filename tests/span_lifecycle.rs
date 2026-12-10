@@ -832,3 +832,67 @@ async fn clients_share_project_resolution_within_an_organization() {
     first.unwrap();
     second.unwrap();
 }
+
+#[tokio::test]
+async fn forwarded_unknown_span_type_keeps_every_span_attribute() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+
+    let client = BraintrustClient::builder()
+        .skip_login(true)
+        .api_url(server.uri())
+        .app_url(server.uri())
+        .build()
+        .await
+        .expect("client");
+
+    // An export from another SDK whose span category this SDK does not know.
+    let exported = {
+        let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+        components.object_id = Some("proj-id".to_string());
+        components.row_id = Some("row-id".to_string());
+        components.span_id = Some("span-id".to_string());
+        components.root_span_id = Some("root-id".to_string());
+        components.propagated_event = Some(Map::from_iter([(
+            "span_attributes".to_string(),
+            json!({ "type": "future_category", "skip_realtime": true }),
+        )]));
+        components
+    }
+    .to_str();
+
+    client
+        .update_span_with_credentials(
+            "token",
+            "org-id",
+            &exported,
+            SpanLog::builder()
+                .name("forwarded")
+                .span_attribute("session_id", "sess-1")
+                .span_attribute("name", "ignored")
+                .build(),
+        )
+        .expect("update");
+    client.flush().await.expect("flush");
+
+    let requests = server.received_requests().await.unwrap();
+    let request = requests
+        .iter()
+        .find(|request| request.url.path() == "/logs3")
+        .expect("logs3 request");
+    let body: Value = serde_json::from_slice(&request.body).expect("json body");
+    assert_eq!(
+        body["rows"][0]["span_attributes"],
+        json!({
+            "name": "forwarded",
+            "type": "future_category",
+            "skip_realtime": true,
+            "session_id": "sess-1",
+        })
+    );
+}

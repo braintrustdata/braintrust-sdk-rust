@@ -92,10 +92,12 @@ struct BraintrustCase {
 }
 impl BraintrustCase {
     fn start_operation(&self, name: &str, span_type: SpanType) -> Option<SpanHandle> {
+        let is_score = span_type == SpanType::Score;
         let builder = self.operations.clone()?.name(name).span_type(span_type);
-        Some(match span_type {
-            SpanType::Score => builder.purpose("scorer").build(),
-            _ => builder.build(),
+        Some(if is_score {
+            builder.purpose("scorer").build()
+        } else {
+            builder.build()
         })
     }
     fn finish_operation(&self, span: &SpanHandle, log: SpanLog, end_time: Option<f64>) {

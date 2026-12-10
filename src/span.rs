@@ -13,7 +13,8 @@ use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
 use crate::span_components::SpanComponents;
 use crate::types::{
-    ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType, SpanPayload, SpanType,
+    accepts_custom_span_attribute, ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType,
+    SpanPayload, SpanType,
 };
 
 /// Event data for span and experiment logging. All fields are optional.
@@ -152,18 +153,28 @@ impl<S: span_log_builder::State> SpanLogBuilder<S> {
         self
     }
 
-    /// Set the full `span_attributes` passthrough map (the `extra` fields alongside
-    /// name/type/purpose). Replaces any extras set by prior calls.
-    pub fn span_attributes(mut self, extra: HashMap<String, Value>) -> Self {
+    /// Set the full custom `span_attributes` map (the fields alongside
+    /// name/type/purpose). Replaces any custom attributes set by prior calls.
+    ///
+    /// Keys `name`, `type` and `purpose` are ignored with a warning: they belong
+    /// to the span's canonical fields. Use [`SpanLogBuilder::name`] to rename a
+    /// span.
+    pub fn span_attributes(mut self, mut extra: HashMap<String, Value>) -> Self {
+        extra.retain(|key, _| accepts_custom_span_attribute(key));
         self.span_attributes_extra = Some(extra);
         self
     }
 
-    /// Add a single arbitrary passthrough key/value to `span_attributes`.
+    /// Add a single custom key/value to `span_attributes`.
+    ///
+    /// Keys `name`, `type` and `purpose` are ignored with a warning, as for
+    /// [`SpanLogBuilder::span_attributes`].
     pub fn span_attribute(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.span_attributes_extra
-            .get_or_insert_with(HashMap::new)
-            .insert(key.into(), value.into());
+        let key = key.into();
+        let extra = self.span_attributes_extra.get_or_insert_with(HashMap::new);
+        if accepts_custom_span_attribute(&key) {
+            extra.insert(key, value.into());
+        }
         self
     }
 }
@@ -282,7 +293,7 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
             org_name: self.org_name.clone(),
             project_name: self.project_name.clone(),
             parent_info: self.parent_info.clone(),
-            span_type: self.span_type,
+            span_type: self.span_type.clone(),
             purpose: self.purpose.clone(),
             start_time_override: self.start_time_override,
             environment: self.environment.clone(),
@@ -477,15 +488,25 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
-    /// Add a single arbitrary passthrough key/value to `span_attributes` for spans
-    /// built by this builder. Passthrough values from [`SpanLog`] are merged on top.
+    /// Add a single custom key/value to `span_attributes` for spans built by this
+    /// builder. Custom attributes from [`SpanLog`] are merged on top.
+    ///
+    /// Keys `name`, `type` and `purpose` are ignored with a warning: they belong
+    /// to the span's canonical fields. Use [`SpanBuilder::name`],
+    /// [`SpanBuilder::span_type`] and [`SpanBuilder::purpose`] instead.
     pub fn span_attribute(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.span_attributes_extra.insert(key.into(), value.into());
+        let key = key.into();
+        if accepts_custom_span_attribute(&key) {
+            self.span_attributes_extra.insert(key, value.into());
+        }
         self
     }
 
-    /// Set the full `span_attributes` passthrough map for spans built by this builder.
-    pub fn span_attributes(mut self, extra: HashMap<String, Value>) -> Self {
+    /// Set the full custom `span_attributes` map for spans built by this builder.
+    ///
+    /// Canonical keys are ignored, as for [`SpanBuilder::span_attribute`].
+    pub fn span_attributes(mut self, mut extra: HashMap<String, Value>) -> Self {
+        extra.retain(|key, _| accepts_custom_span_attribute(key));
         self.span_attributes_extra = extra;
         self
     }
@@ -505,6 +526,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
+    /// Set the span's category. Defaults to [`SpanType::Llm`].
     pub fn span_type(mut self, span_type: SpanType) -> Self {
         self.span_type = span_type;
         self
@@ -1867,6 +1889,56 @@ mod tests {
 
         let attrs = captured.payload.span_attributes.expect("span_attributes");
         assert_eq!(attrs.extra.get("session_id"), Some(&json!("sess-1")));
+    }
+
+    #[tokio::test]
+    async fn custom_span_attributes_cannot_replace_canonical_fields() {
+        let (builder, collector) = mock_span_builder();
+        let span = builder
+            .name("canonical")
+            .span_type(SpanType::Tool)
+            .span_attribute("type", "custom")
+            .span_attributes(HashMap::from([
+                ("name".to_string(), json!("custom")),
+                ("builder_key".to_string(), json!(1)),
+            ]))
+            .build();
+        span.log(
+            SpanLog::builder()
+                .span_attribute("purpose", "custom")
+                .span_attributes(HashMap::from([
+                    ("type".to_string(), json!("custom")),
+                    ("log_key".to_string(), json!(2)),
+                ]))
+                .build(),
+        );
+        span.flush().await.expect("flush");
+
+        let captured = collector.spans().into_iter().next().unwrap();
+        let attrs = captured.payload.span_attributes.expect("span_attributes");
+        assert_eq!(
+            serde_json::to_value(&attrs).unwrap(),
+            json!({
+                "name": "canonical",
+                "type": "tool",
+                "builder_key": 1,
+                "log_key": 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_span_type_is_written_verbatim() {
+        let (builder, collector) = mock_span_builder();
+        let span = builder.span_type(SpanType::from("future_category")).build();
+        span.end().await.expect("end");
+
+        let captured = collector.spans().into_iter().next().unwrap();
+        let attrs = captured.payload.span_attributes.expect("span_attributes");
+        assert_eq!(
+            attrs.span_type.as_ref().map(SpanType::as_str),
+            Some("future_category")
+        );
     }
 
     #[tokio::test]
