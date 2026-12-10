@@ -40,8 +40,6 @@ impl Destination {
 
 pub(super) struct SpanRoute {
     pub destination: Destination,
-    root_span_id: Option<String>,
-    parents: Option<Vec<String>>,
 }
 
 impl SpanRoute {
@@ -53,11 +51,6 @@ impl SpanRoute {
                     span.object_id.as_deref(),
                     span.compute_object_metadata_args.as_ref(),
                 )?,
-                root_span_id: span
-                    .root_span_id
-                    .clone()
-                    .or_else(|| payload.span_id.clone()),
-                parents: span.span_parents.clone(),
             });
         }
         let destination = match parent {
@@ -65,20 +58,12 @@ impl SpanRoute {
                 object_type,
                 object_id,
                 compute_object_metadata_args,
-                span_id,
-                root_span_id,
                 ..
-            }) => {
-                return Ok(Self {
-                    destination: Destination::from_span(
-                        *object_type,
-                        object_id.as_deref(),
-                        compute_object_metadata_args.as_ref(),
-                    )?,
-                    root_span_id: Some(root_span_id.clone()),
-                    parents: Some(vec![span_id.clone()]),
-                })
-            }
+            }) => Destination::from_span(
+                *object_type,
+                object_id.as_deref(),
+                compute_object_metadata_args.as_ref(),
+            )?,
             Some(ParentSpanInfo::Experiment { object_id }) => {
                 Destination::Known(LogDestination::experiment(object_id))
             }
@@ -98,11 +83,7 @@ impl SpanRoute {
                 anyhow!("no destination: either parent_info or project_name required")
             })?),
         };
-        Ok(Self {
-            destination,
-            root_span_id: payload.span_id.clone(),
-            parents: None,
-        })
+        Ok(Self { destination })
     }
 
     async fn into_row<E>(
@@ -116,12 +97,7 @@ impl SpanRoute {
                 resolve(&payload.org_id, payload.org_name.as_deref(), &name).await?,
             ),
         };
-        Ok(Self::build_row(
-            payload,
-            self.root_span_id,
-            self.parents,
-            destination,
-        ))
+        Ok(Self::build_row(payload, destination))
     }
 
     /// A rejected row can be written for debugging without resolving a project name.
@@ -129,31 +105,28 @@ impl SpanRoute {
         let Destination::Known(destination) = self.destination else {
             return None;
         };
-        Some(Self::build_row(
-            payload,
-            self.root_span_id,
-            self.parents,
-            destination,
-        ))
+        Some(Self::build_row(payload, destination))
     }
 
-    fn build_row(
-        payload: SpanPayload,
-        root_span_id: Option<String>,
-        span_parents: Option<Vec<String>>,
-        destination: LogDestination,
-    ) -> Logs3Row {
-        // An update without a span id must leave the row's trace identity and
-        // creation time as they are, so it sends none of them.
-        let (root_span_id, span_parents, created) = match payload.span_id {
-            Some(_) => (root_span_id, span_parents, Some(chrono::Utc::now())),
-            None => (None, None, (!payload.is_merge).then(chrono::Utc::now)),
+    fn build_row(payload: SpanPayload, destination: LogDestination) -> Logs3Row {
+        // A row-only write must leave the row's trace identity and creation
+        // time as they are, so it sends none of them.
+        let (span_id, root_span_id, span_parents, created) = match payload.position {
+            Some(position) => (
+                Some(position.span_id.into()),
+                Some(position.root_span_id.into()),
+                position
+                    .span_parents
+                    .map(|parents| parents.into_iter().map(String::from).collect()),
+                Some(chrono::Utc::now()),
+            ),
+            None => (None, None, None, (!payload.is_merge).then(chrono::Utc::now)),
         };
         Logs3Row {
             id: payload.row_id,
             is_merge: payload.is_merge.then_some(true),
             merge_paths: None,
-            span_id: payload.span_id,
+            span_id,
             root_span_id,
             span_parents,
             destination,
@@ -261,7 +234,11 @@ mod tests {
     fn payload() -> SpanPayload {
         SpanPayload {
             row_id: "row".into(),
-            span_id: Some("child".into()),
+            position: Some(crate::types::SpanPosition {
+                span_id: "child".parse().unwrap(),
+                root_span_id: "root".parse().unwrap(),
+                span_parents: Some(vec!["parent".parse().unwrap()]),
+            }),
             is_merge: false,
             feedback: None,
             span_components: None,
@@ -287,8 +264,8 @@ mod tests {
             object_type: SpanObjectType::ProjectLogs,
             object_id: None,
             compute_object_metadata_args: Some(metadata.as_object().unwrap().clone()),
-            span_id: "parent".into(),
-            root_span_id: "root".into(),
+            span_id: "parent".parse().unwrap(),
+            root_span_id: "root".parse().unwrap(),
             span_parents: None,
             propagated_event: None,
         }
@@ -303,6 +280,7 @@ mod tests {
             .into_known_row(payload)
             .expect("metadata supplies a usable project ID");
         assert_eq!(row.destination.project_id(), Some("project"));
+        assert_eq!(row.span_id.as_deref(), Some("child"));
         assert_eq!(row.root_span_id.as_deref(), Some("root"));
         assert_eq!(row.span_parents, Some(vec!["parent".into()]));
     }

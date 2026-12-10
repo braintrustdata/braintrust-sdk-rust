@@ -144,7 +144,7 @@ async fn finishing_a_parent_does_not_finish_its_child_and_explicit_updates_remai
     assert_eq!(bodies[1]["rows"][0]["input"], "child still active");
     assert!(bodies[1]["rows"][0]["metrics"].get("end").is_none());
     assert_eq!(bodies[2]["rows"][0]["metrics"]["end"], 20.0, "{bodies:?}");
-    assert_eq!(bodies[3]["rows"][0]["id"], parent.row_id());
+    assert_eq!(bodies[3]["rows"][0]["id"], parent.row_id().as_str());
     assert_eq!(bodies[3]["rows"][0]["output"], "explicit patch");
     assert_eq!(parent.end_time(), Some(10.0));
 }

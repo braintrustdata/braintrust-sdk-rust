@@ -68,7 +68,7 @@ pub struct Feedback {
 
 /// The row feedback is about, and where its rows are sent.
 pub(crate) struct FeedbackTarget {
-    pub(crate) row_id: String,
+    pub(crate) row_id: crate::RowId,
     pub(crate) org_id: String,
     pub(crate) org_name: Option<String>,
     /// Destination when no parent or exported span names one.
@@ -119,7 +119,7 @@ impl Feedback {
         }
         let row = |row_id: String, is_merge: bool, extra: HashMap<String, Value>| SpanPayload {
             row_id,
-            span_id: None,
+            position: None,
             is_merge,
             feedback: Some(self.source),
             span_components: target.span_components.clone(),
@@ -140,7 +140,7 @@ impl Feedback {
         };
         let mut payloads = Vec::with_capacity(2);
         if has_update {
-            let mut update = row(target.row_id.clone(), true, audit.clone());
+            let mut update = row(target.row_id.to_string(), true, audit.clone());
             update.scores = self.scores.filter(|scores| !scores.is_empty());
             update.expected = self.expected.filter(|value| !value.is_null());
             update.tags = self.tags.filter(|tags| !tags.is_empty());
@@ -148,7 +148,7 @@ impl Feedback {
         }
         if let Some(text) = comment {
             let mut extra = audit;
-            extra.insert("origin".to_owned(), json!({ "id": target.row_id }));
+            extra.insert("origin".to_owned(), json!({ "id": target.row_id.as_str() }));
             extra.insert("comment".to_owned(), json!({ "text": text }));
             payloads.push(row(Uuid::new_v4().to_string(), false, extra));
         }
@@ -262,7 +262,7 @@ mod tests {
 
     fn target() -> FeedbackTarget {
         FeedbackTarget {
-            row_id: "row".into(),
+            row_id: "row".parse().unwrap(),
             org_id: "org".into(),
             org_name: None,
             project_name: None,
@@ -323,7 +323,7 @@ mod tests {
             .build()
             .into_payloads(target());
         assert_eq!(payloads.len(), 2);
-        assert!(payloads.iter().all(|payload| payload.span_id.is_none()));
+        assert!(payloads.iter().all(|payload| payload.position.is_none()));
         assert!(payloads
             .iter()
             .all(|payload| payload.feedback == Some(FeedbackSource::External)));

@@ -170,7 +170,7 @@ async fn experiment_feedback_merges_scores_and_adds_a_comment_row() {
         })
     );
     assert_eq!(
-        without_comment_identity(feedback[1].clone(), &id),
+        without_comment_identity(feedback[1].clone(), id.as_str()),
         json!({
             "experiment_id": "exp-id",
             "org_id": "org-id",
@@ -188,7 +188,10 @@ async fn experiment_update_span_leaves_trace_identity_alone() {
     let client = offline_client(&server);
     let experiment = experiment(&client);
     experiment
-        .update_span("row-id", SpanLog::builder().output(json!("later")).build())
+        .update_span(
+            &row("row-id"),
+            SpanLog::builder().output(json!("later")).build(),
+        )
         .await
         .unwrap();
     experiment.flush().await.unwrap();
@@ -208,7 +211,10 @@ async fn feedback_with_only_scores_defaults_to_an_external_source() {
     let client = offline_client(&server);
     let experiment = experiment(&client);
     experiment
-        .log_feedback("row-id", Feedback::builder().score("accuracy", 1.0).build())
+        .log_feedback(
+            &row("row-id"),
+            Feedback::builder().score("accuracy", 1.0).build(),
+        )
         .await
         .unwrap();
     experiment.flush().await.unwrap();
@@ -233,7 +239,7 @@ async fn feedback_with_only_a_comment_sends_no_update() {
     let experiment = experiment(&client);
     experiment
         .log_feedback(
-            "row-id",
+            &row("row-id"),
             Feedback::builder()
                 .comment("Looks wrong")
                 .source(FeedbackSource::Api)
@@ -266,7 +272,7 @@ async fn feedback_with_nothing_to_record_or_an_invalid_score_is_rejected() {
         .metadata(Map::from_iter([("user_id".into(), json!("alice"))]))
         .comment("")
         .build();
-    let attempt = experiment.log_feedback("row-id", empty);
+    let attempt = experiment.log_feedback(&row("row-id"), empty);
     assert!(attempt.is_err(), "rejected at issuance");
     assert!(matches!(
         attempt.await,
@@ -276,7 +282,7 @@ async fn feedback_with_nothing_to_record_or_an_invalid_score_is_rejected() {
         .score("accuracy", f64::NAN)
         .comment("note")
         .build();
-    let attempt = experiment.log_feedback("row-id", invalid);
+    let attempt = experiment.log_feedback(&row("row-id"), invalid);
     assert!(attempt.is_err(), "rejected at issuance");
     assert!(matches!(
         attempt.await,
@@ -293,7 +299,7 @@ async fn client_update_span_without_exported_ids_leaves_trace_identity_alone() {
     let mut components =
         braintrust_sdk_rust::SpanComponents::new(braintrust_sdk_rust::SpanObjectType::Experiment);
     components.object_id = Some("exp-id".into());
-    components.row_id = Some("row-id".into());
+    components.row_id = Some("row-id".parse().unwrap());
     client
         .update_span_with_credentials_tracked(
             "token",
@@ -318,7 +324,10 @@ async fn project_feedback_with_only_scores_defaults_to_an_external_source() {
     let client = logged_in_client(&server).await;
     client
         .project("demo-project")
-        .log_feedback("row-id", Feedback::builder().score("accuracy", 1.0).build())
+        .log_feedback(
+            &row("row-id"),
+            Feedback::builder().score("accuracy", 1.0).build(),
+        )
         .await
         .unwrap();
     client.flush().await.unwrap();
@@ -384,12 +393,12 @@ async fn span_feedback_with_only_a_comment_leaves_the_child_span_in_its_trace() 
         "a comment alone sends no update: {feedback:?}"
     );
     assert_eq!(
-        without_comment_identity(feedback[0].clone(), child.row_id()),
+        without_comment_identity(feedback[0].clone(), child.row_id().as_str()),
         json!({
             "project_id": "proj-id",
             "log_id": "g",
             "org_id": "org-id",
-            "origin": {"id": child.row_id()},
+            "origin": {"id": child.row_id().as_str()},
             "comment": {"text": "Looks wrong"},
             "_audit_source": "api",
         })
@@ -402,9 +411,9 @@ async fn exported_span_feedback_ignores_the_exported_trace_ids() {
     let client = logged_in_client(&server).await;
     let mut components = SpanComponents::new(SpanObjectType::Experiment);
     components.object_id = Some("exp-id".into());
-    components.row_id = Some("row-id".into());
-    components.span_id = Some("span-id".into());
-    components.root_span_id = Some("root-id".into());
+    components.row_id = Some("row-id".parse().unwrap());
+    components.span_id = Some("span-id".parse().unwrap());
+    components.root_span_id = Some("root-id".parse().unwrap());
     client
         .log_span_feedback(
             &components.to_str(),
@@ -444,7 +453,7 @@ async fn every_target_rejects_feedback_with_nothing_to_record_or_an_invalid_scor
     let project = client.project("demo-project");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.object_id = Some("proj-id".into());
-    components.row_id = Some("row-id".into());
+    components.row_id = Some("row-id".parse().unwrap());
     let exported = components.to_str();
 
     let empty = || {
@@ -461,9 +470,9 @@ async fn every_target_rejects_feedback_with_nothing_to_record_or_an_invalid_scor
     };
     for (feedback, nothing) in [(empty(), true), (invalid(), false)] {
         let attempts = [
-            experiment.log_feedback("row-id", feedback.clone()),
+            experiment.log_feedback(&row("row-id"), feedback.clone()),
             span.log_feedback(feedback.clone()),
-            project.log_feedback("row-id", feedback.clone()),
+            project.log_feedback(&row("row-id"), feedback.clone()),
             client.log_span_feedback(&exported, feedback.clone()),
         ];
         for attempt in attempts {
@@ -644,7 +653,7 @@ async fn span_feedback_is_queued_after_an_earlier_update_waiting_for_login() {
     let accuracy: Vec<_> = uploaded_rows(&server)
         .await
         .iter()
-        .filter(|row| row["id"] == span.row_id())
+        .filter(|row| row["id"] == span.row_id().as_str())
         .map(|row| row["scores"]["accuracy"].clone())
         .collect();
     assert_eq!(
@@ -652,4 +661,8 @@ async fn span_feedback_is_queued_after_an_earlier_update_waiting_for_login() {
         [json!(0.0), json!(1.0)],
         "the newer feedback lands last"
     );
+}
+
+fn row(id: &str) -> braintrust_sdk_rust::RowId {
+    id.parse().expect("row id")
 }
