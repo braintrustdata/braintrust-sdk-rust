@@ -221,21 +221,31 @@ impl Reservation {
             let notified = self.scope.cancelled.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let state = self.scope.shared.lock().unwrap();
-                if !state.pending.contains_key(&self.id) {
-                    return Err(ExecutionError::TimedOut.into());
-                }
-                let earlier = state
-                    .pending
-                    .range(..self.id)
-                    .any(|(_, (scope, _))| Arc::ptr_eq(scope, &self.scope.scope));
-                if !earlier {
-                    return Ok(());
-                }
+            if let Some(turn) = self.turn() {
+                return turn;
             }
             notified.await;
         }
+    }
+
+    /// Whether no write reserved earlier in this scope is still waiting, so
+    /// this one may be published now. Reservations made later never come
+    /// first, so once this is true it stays true.
+    pub(crate) fn is_turn(&self) -> bool {
+        matches!(self.turn(), Some(Ok(())))
+    }
+
+    /// `None` while an earlier write in this scope is still waiting.
+    fn turn(&self) -> Option<Result<(), BraintrustError>> {
+        let state = self.scope.shared.lock().unwrap();
+        if !state.pending.contains_key(&self.id) {
+            return Some(Err(ExecutionError::TimedOut.into()));
+        }
+        let earlier = state
+            .pending
+            .range(..self.id)
+            .any(|(_, (scope, _))| Arc::ptr_eq(scope, &self.scope.scope));
+        (!earlier).then_some(Ok(()))
     }
 
     /// Atomically move a reservation into the queue, so a flush covers it once.
@@ -316,6 +326,9 @@ pub(crate) async fn summarize(writes: Vec<Write>) -> Receipt {
     for result in results {
         match result {
             Ok(_) => delivered += 1,
+            // A write rejected for an invalid score was never queued, so it
+            // neither delivered nor failed delivery.
+            Err(WriteError::InvalidScore(_)) => {}
             Err(WriteError::Admission(error)) => return Err(error.into()),
             Err(WriteError::Execution(error)) => return Err(error.into()),
             Err(WriteError::Delivery(error)) => {
