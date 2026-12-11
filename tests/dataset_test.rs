@@ -307,6 +307,68 @@ async fn overlapping_dataset_flushes_share_the_covered_failure() {
 }
 
 #[tokio::test]
+async fn overlapping_dataset_flushes_both_report_a_write_that_already_failed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/apikey/login"))
+        .respond_with(mock_login_response(&[("org-id", "Test Org")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/dataset/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "project": { "id": "p", "name": "project" },
+            "dataset": { "id": "d", "name": "dataset" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = BraintrustClient::builder()
+        .api_key("key")
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .blocking_login(true)
+        .build()
+        .await
+        .unwrap();
+    let dataset = client
+        .dataset_builder()
+        .await
+        .unwrap()
+        .project_name("project")
+        .dataset_name("dataset")
+        .build()
+        .unwrap();
+    dataset
+        .insert(DatasetInsert::builder().input(json!(1)).build())
+        .await
+        .unwrap();
+    // Rows are sent without a flush; let the rejection land first.
+    while !server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|request| request.url.path() == "/logs3")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let first = dataset.flush();
+    let second = dataset.flush();
+    assert!(first.await.is_err());
+    assert!(second.await.is_err());
+    dataset.flush().await.unwrap();
+}
+
+#[tokio::test]
 async fn dataset_summarize_returns_summary() {
     let server = MockServer::start().await;
 
@@ -516,4 +578,75 @@ async fn datasets_built_from_clones_flush_independently() {
     let successful = second.flush();
     successful.await.unwrap();
     assert!(failed.await.is_err());
+}
+
+#[tokio::test]
+async fn dataset_writes_are_delivered_in_call_order_without_a_flush() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/apikey/login"))
+        .respond_with(mock_login_response(&[("org-id", "Test Org")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/dataset/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "project": { "id": "p", "name": "project" },
+            "dataset": { "id": "d", "name": "dataset" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .api_key("key")
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .blocking_login(true)
+        .build()
+        .await
+        .unwrap();
+    let dataset = client
+        .dataset_builder()
+        .await
+        .unwrap()
+        .project_name("project")
+        .dataset_name("dataset")
+        .build()
+        .unwrap();
+    for value in 0..5 {
+        drop(dataset.insert(DatasetInsert::builder().input(json!(value)).build()));
+    }
+    // No flush: accepted rows are sent once the dataset is registered.
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let inputs: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|request| request.url.path() == "/logs3")
+                .flat_map(|request| {
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["rows"]
+                        .as_array()
+                        .unwrap()
+                        .clone()
+                })
+                .map(|row| row["input"].clone())
+                .collect();
+            if inputs.len() == 5 {
+                return inputs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rows were delivered without a flush");
+    assert_eq!(
+        delivered,
+        (0..5).map(|value| json!(value)).collect::<Vec<_>>()
+    );
 }
