@@ -31,15 +31,13 @@ async fn flush_rows(rows: usize) -> (Vec<usize>, Duration) {
         .expect("client");
 
     for i in 0..rows {
-        let exported = SpanComponents {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-id".to_string()),
-            compute_object_metadata_args: None,
-            row_id: Some(format!("row-{i}")),
-            span_id: Some(format!("span-{i}")),
-            root_span_id: Some(format!("root-{i}")),
-            span_parents: None,
-            propagated_event: None,
+        let exported = {
+            let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+            components.object_id = Some("proj-id".to_string());
+            components.row_id = Some(format!("row-{i}").parse().unwrap());
+            components.span_id = Some(format!("span-{i}").parse().unwrap());
+            components.root_span_id = Some(format!("root-{i}").parse().unwrap());
+            components
         }
         .to_str();
         client
@@ -120,15 +118,13 @@ async fn rate_limited_project_does_not_block_other_projects() {
         .map(|i| ("healthy-project", i))
         .chain(std::iter::once(("throttled-project", 25)));
     for (project, i) in destinations {
-        let exported = SpanComponents {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some(project.to_string()),
-            compute_object_metadata_args: None,
-            row_id: Some(format!("row-{i}")),
-            span_id: Some(format!("span-{i}")),
-            root_span_id: Some(format!("root-{i}")),
-            span_parents: None,
-            propagated_event: None,
+        let exported = {
+            let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+            components.object_id = Some(project.to_string());
+            components.row_id = Some(format!("row-{i}").parse().unwrap());
+            components.span_id = Some(format!("span-{i}").parse().unwrap());
+            components.root_span_id = Some(format!("root-{i}").parse().unwrap());
+            components
         }
         .to_str();
         client

@@ -332,7 +332,7 @@ async fn reporter_failure_preserves_recorded_results_and_does_not_poison_shutdow
     for case in partial.results() {
         assert!(rows
             .iter()
-            .any(|r| r["span_id"] == *case.span_id().as_ref().unwrap()
+            .any(|r| r["span_id"] == case.span_id().unwrap().as_str()
                 && r["metrics"]["end"].is_number()));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);

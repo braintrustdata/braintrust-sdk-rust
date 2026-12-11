@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 use crate::error::{BraintrustError, Result};
+use crate::ids::{lower_hex, RowId, SpanId, TraceId};
 use crate::types::{ParentSpanInfo, SpanObjectType};
 
 const ENCODING_VERSION_V3: u8 = 3;
@@ -55,10 +56,48 @@ struct ProjectLogsMetadataArgs {
     project_name: Option<String>,
 }
 
-/// SpanComponents represents the serialized form of parent span information
-/// that can be passed in HTTP headers or exported/imported between SDKs.
+/// A reference to a span, or to a destination for new spans, that can be passed
+/// between services and SDKs as an opaque string.
 ///
-/// This supports both V3 and V4 encoding formats for compatibility.
+/// # Format
+///
+/// [`SpanComponents::to_str`] writes the V4 encoding shared with the Python and
+/// TypeScript SDKs. W3C-form span and trace IDs (see [`SpanId::is_w3c`]) are
+/// stored as 8 and 16 raw bytes. Every other field, including legacy IDs and
+/// all row IDs, is stored in a JSON remainder and read back verbatim.
+///
+/// [`SpanComponents::parse`] accepts V4 and the earlier V3 encoding, where IDs
+/// may be dashed UUIDs. The V1 and V2 encodings are rejected.
+///
+/// # Identities
+///
+/// Braintrust gives each logged span three separate identities:
+///
+/// - a [`RowId`] names the stored row, and is what feedback and updates target;
+/// - a [`SpanId`] names the span within its trace, and is what children list in
+///   `span_parents`;
+/// - a [`TraceId`] names the whole trace, and is written as `root_span_id`.
+///
+/// An exported span carries all three. A destination-only reference, such as
+/// an exported experiment, carries none of them.
+///
+/// The SDK generates span IDs as 8 random bytes and trace IDs as UUIDv7 bytes,
+/// both as lowercase hex without dashes (16 and 32 characters). These are the
+/// W3C trace-context `parent-id` and `trace-id` forms used by the other
+/// Braintrust SDKs, so they can be carried in a `traceparent` header. A root
+/// span gets a trace ID distinct from its span ID. Row IDs are UUIDv4 strings
+/// and are otherwise opaque.
+///
+/// Spans written by older SDKs, or with caller-chosen IDs, may use other forms,
+/// such as dashed UUIDs where a root span's ID doubles as the trace ID. These
+/// are accepted as legacy IDs and kept verbatim. [`SpanId::is_w3c`] and
+/// [`TraceId::is_w3c`] tell the two apart.
+///
+/// # Persistence
+///
+/// The exported string, and each ID's [`as_str`](SpanId::as_str) value, are
+/// safe to persist. Parsing a persisted value yields an equal ID, and later SDK
+/// versions keep reading the V3 and V4 encodings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpanComponents {
     /// The type of object this span belongs to
@@ -72,21 +111,21 @@ pub struct SpanComponents {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute_object_metadata_args: Option<Map<String, Value>>,
 
-    /// Row ID (for multi-tenant logging)
+    /// The stored row, targeted by feedback and updates.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub row_id: Option<String>,
+    pub row_id: Option<RowId>,
 
-    /// Span ID (8-byte hex string, 16 characters)
+    /// The span within its trace.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub span_id: Option<String>,
+    pub span_id: Option<SpanId>,
 
-    /// Root span ID / Trace ID (16-byte hex string, 32 characters)
+    /// The trace, written as `root_span_id`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_span_id: Option<String>,
+    pub root_span_id: Option<TraceId>,
 
     /// Direct parent span IDs for this span.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub span_parents: Option<Vec<String>>,
+    pub span_parents: Option<Vec<SpanId>>,
 
     /// Event data to propagate to child spans (e.g., prompt versions, metadata)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,8 +147,10 @@ impl SpanComponents {
         }
     }
 
-    /// Parse SpanComponents from a base64-encoded string
-    /// Supports V3 and V4 encoding formats
+    /// Parse an exported string in the V3 or V4 encoding.
+    ///
+    /// IDs are validated as [`RowId`], [`SpanId`] and [`TraceId`]. Legacy IDs
+    /// are kept verbatim.
     pub fn parse(s: &str) -> Result<Self> {
         let bytes = BASE64
             .decode(s)
@@ -126,10 +167,9 @@ impl SpanComponents {
         match version {
             ENCODING_VERSION_V3 => Self::parse_v3(&bytes),
             ENCODING_VERSION_V4 => Self::parse_v4(&bytes),
-            v if v < ENCODING_VERSION_V3 => {
-                // V1/V2 - delegate to V3 parser for now
-                Self::parse_v3(&bytes)
-            }
+            v if v < ENCODING_VERSION_V3 => Err(BraintrustError::InvalidConfig(format!(
+                "Unsupported legacy SpanComponents encoding version: {v}. This SDK reads versions {ENCODING_VERSION_V3} and {ENCODING_VERSION_V4}"
+            ))),
             _ => Err(BraintrustError::InvalidConfig(format!(
                 "Unsupported SpanComponents encoding version: {}. This SDK supports versions up to {}",
                 version, ENCODING_VERSION_V4
@@ -137,7 +177,7 @@ impl SpanComponents {
         }
     }
 
-    /// Serialize to a V4-encoded base64 string
+    /// Encode in the V4 format, which the Python and TypeScript SDKs read.
     pub fn to_str(&self) -> String {
         let mut buffers: Vec<Vec<u8>> = Vec::new();
 
@@ -154,30 +194,30 @@ impl SpanComponents {
         }
 
         if let Some(ref row_id) = self.row_id {
-            json_obj.insert("row_id".to_string(), Value::String(row_id.clone()));
+            json_obj.insert("row_id".to_string(), Value::String(row_id.to_string()));
         }
 
-        // Try to encode span_id as hex (8-byte, 16 hex chars)
+        // Only canonical W3C IDs use the binary form, so that every ID decodes to
+        // exactly the string that was encoded.
         if let Some(ref span_id) = self.span_id {
-            if let Some(hex_bytes) = try_parse_hex_span_id(span_id) {
+            if let Some(hex_bytes) = span_id.w3c_bytes() {
                 let mut entry = vec![FieldId::SpanId as u8];
                 entry.extend_from_slice(&hex_bytes);
                 hex_entries.push(entry);
             } else {
-                json_obj.insert("span_id".to_string(), Value::String(span_id.clone()));
+                json_obj.insert("span_id".to_string(), Value::String(span_id.to_string()));
             }
         }
 
-        // Try to encode root_span_id as hex (16-byte, 32 hex chars)
         if let Some(ref root_span_id) = self.root_span_id {
-            if let Some(hex_bytes) = try_parse_hex_trace_id(root_span_id) {
+            if let Some(hex_bytes) = root_span_id.w3c_bytes() {
                 let mut entry = vec![FieldId::RootSpanId as u8];
                 entry.extend_from_slice(&hex_bytes);
                 hex_entries.push(entry);
             } else {
                 json_obj.insert(
                     "root_span_id".to_string(),
-                    Value::String(root_span_id.clone()),
+                    Value::String(root_span_id.to_string()),
                 );
             }
         }
@@ -203,7 +243,12 @@ impl SpanComponents {
         if let Some(ref span_parents) = self.span_parents {
             json_obj.insert(
                 "span_parents".to_string(),
-                Value::Array(span_parents.iter().cloned().map(Value::String).collect()),
+                Value::Array(
+                    span_parents
+                        .iter()
+                        .map(|parent| Value::String(parent.to_string()))
+                        .collect(),
+                ),
             );
         }
 
@@ -314,7 +359,7 @@ impl SpanComponents {
                         ));
                     }
                     let hex_bytes = &bytes[offset..offset + 8];
-                    (format_hex(hex_bytes), 8)
+                    (lower_hex(hex_bytes), 8)
                 }
                 FieldId::RootSpanId => {
                     // 16-byte trace ID
@@ -324,7 +369,7 @@ impl SpanComponents {
                         ));
                     }
                     let hex_bytes = &bytes[offset..offset + 16];
-                    (format_hex(hex_bytes), 16)
+                    (lower_hex(hex_bytes), 16)
                 }
                 _ => {
                     // UUID fields (16 bytes)
@@ -368,22 +413,16 @@ impl SpanComponents {
             compute_object_metadata_args: json_obj
                 .remove("compute_object_metadata_args")
                 .and_then(|v| v.as_object().cloned()),
-            row_id: json_obj
-                .remove("row_id")
-                .and_then(|v| v.as_str().map(String::from)),
-            span_id: json_obj
-                .remove("span_id")
-                .and_then(|v| v.as_str().map(String::from)),
-            root_span_id: json_obj
-                .remove("root_span_id")
-                .and_then(|v| v.as_str().map(String::from)),
+            row_id: take_id(&mut json_obj, "row_id")?,
+            span_id: take_id(&mut json_obj, "span_id")?,
+            root_span_id: take_id(&mut json_obj, "root_span_id")?,
             span_parents: match json_obj.remove("span_parents") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(Value::Array(values)) => Some(
                     values
                         .into_iter()
                         .map(|value| match value {
-                            Value::String(value) => Ok(value),
+                            Value::String(value) => Ok(SpanId::new(value)?),
                             _ => Err(BraintrustError::InvalidConfig(
                                 "span_parents must be an array of strings".to_string(),
                             )),
@@ -591,47 +630,25 @@ impl std::str::FromStr for SpanComponents {
     }
 }
 
-/// Try to parse an 8-byte span ID (16 hex characters)
-fn try_parse_hex_span_id(s: &str) -> Option<Vec<u8>> {
-    if s.len() != 16 {
-        return None;
+/// Read an optional ID field. A null or missing field is absent; any other
+/// non-string or invalid value is an error.
+fn take_id<T>(json_obj: &mut Map<String, Value>, field: &str) -> Result<Option<T>>
+where
+    T: TryFrom<String, Error = crate::InvalidId>,
+{
+    match json_obj.remove(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => Ok(Some(T::try_from(id)?)),
+        Some(_) => Err(BraintrustError::InvalidConfig(format!(
+            "{field} must be a string"
+        ))),
     }
-
-    let mut bytes = Vec::with_capacity(8);
-    for i in 0..8 {
-        let hex = &s[i * 2..i * 2 + 2];
-        let byte = u8::from_str_radix(hex, 16).ok()?;
-        bytes.push(byte);
-    }
-
-    Some(bytes)
-}
-
-/// Try to parse a 16-byte trace ID (32 hex characters)
-fn try_parse_hex_trace_id(s: &str) -> Option<Vec<u8>> {
-    if s.len() != 32 {
-        return None;
-    }
-
-    let mut bytes = Vec::with_capacity(16);
-    for i in 0..16 {
-        let hex = &s[i * 2..i * 2 + 2];
-        let byte = u8::from_str_radix(hex, 16).ok()?;
-        bytes.push(byte);
-    }
-
-    Some(bytes)
-}
-
-/// Format bytes as lowercase hex string
-fn format_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// Format 16 bytes as a UUID string with hyphens
 fn format_uuid(bytes: &[u8]) -> String {
     if bytes.len() != 16 {
-        return format_hex(bytes);
+        return lower_hex(bytes);
     }
 
     format!(
@@ -647,6 +664,7 @@ fn format_uuid(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     fn project_metadata(key: &str, value: &str) -> Map<String, Value> {
         Map::from_iter([(key.to_string(), Value::String(value.to_string()))])
@@ -656,9 +674,9 @@ mod tests {
     fn test_span_components_roundtrip() {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.object_id = Some("550e8400-e29b-41d4-a716-446655440000".to_string());
-        components.span_id = Some("0123456789abcdef".to_string());
-        components.root_span_id = Some("0123456789abcdef0123456789abcdef".to_string());
-        components.span_parents = Some(vec!["parent-a".to_string()]);
+        components.span_id = Some("0123456789abcdef".parse().unwrap());
+        components.root_span_id = Some("0123456789abcdef0123456789abcdef".parse().unwrap());
+        components.span_parents = Some(vec!["parent-a".parse().unwrap()]);
 
         let encoded = components.to_str();
         let decoded = SpanComponents::parse(&encoded).unwrap();
@@ -674,7 +692,7 @@ mod tests {
     fn test_v4_uuid_fields_use_json_encoding() {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.object_id = Some("550e8400-e29b-41d4-a716-446655440000".to_string());
-        components.row_id = Some("123e4567-e89b-12d3-a456-426614174000".to_string());
+        components.row_id = Some("123e4567-e89b-12d3-a456-426614174000".parse().unwrap());
 
         let bytes = BASE64.decode(components.to_str()).unwrap();
 
@@ -711,9 +729,123 @@ mod tests {
             Some("550e8400-e29b-41d4-a716-446655440000")
         );
         assert_eq!(
-            decoded.row_id.as_deref(),
+            decoded.row_id.as_ref().map(|id| id.as_str()),
             Some("123e4567-e89b-12d3-a456-426614174000")
         );
+    }
+
+    // Produced by the Python SDK and pinned in the TypeScript SDK's
+    // `span_identifier_v4.test.ts` ("parse interop with python slug").
+    const PYTHON_V4_SLUG: &str =
+        "BAICAxI0VniQq83vBKGyw9Tl9niQEjRWeKvN7wF7Im9iamVjdF9pZCI6InRlc3QtcHJvamVjdC1pZCIsInJvd19pZCI6InRlc3Qtcm93LWlkIn0=";
+
+    #[test]
+    fn v4_encoding_matches_the_other_sdks_byte_for_byte() {
+        let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+        components.object_id = Some("test-project-id".to_string());
+        components.row_id = Some("test-row-id".parse().unwrap());
+        components.span_id = Some("1234567890abcdef".parse().unwrap());
+        components.root_span_id = Some("a1b2c3d4e5f6789012345678abcdef01".parse().unwrap());
+
+        assert_eq!(components.to_str(), PYTHON_V4_SLUG);
+
+        let decoded = SpanComponents::parse(PYTHON_V4_SLUG).unwrap();
+        assert_eq!(decoded.object_type, SpanObjectType::ProjectLogs);
+        assert_eq!(decoded.object_id.as_deref(), Some("test-project-id"));
+        assert_eq!(decoded.row_id, components.row_id);
+        assert_eq!(decoded.span_id, components.span_id);
+        assert_eq!(decoded.root_span_id, components.root_span_id);
+        assert!(decoded.span_id.unwrap().is_w3c());
+        assert!(decoded.root_span_id.unwrap().is_w3c());
+    }
+
+    #[test]
+    fn legacy_v3_uuid_ids_parse_and_round_trip_verbatim() {
+        // A V3 export from an SDK using legacy UUID ids, where the root span's ID
+        // is also the trace ID. Layout: version, object type, entry count, then
+        // field id + 16 UUID bytes per entry.
+        let object = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let row = Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let span = Uuid::parse_str("9b2f4c1e-7a3d-4e5f-8a6b-1c2d3e4f5a6b").unwrap();
+        let mut bytes = vec![ENCODING_VERSION_V3, SpanObjectType::Experiment as u8, 4];
+        for (field, uuid) in [
+            (FieldId::ObjectId, object),
+            (FieldId::RowId, row),
+            (FieldId::SpanId, span),
+            (FieldId::RootSpanId, span),
+        ] {
+            bytes.push(field as u8);
+            bytes.extend_from_slice(uuid.as_bytes());
+        }
+
+        let decoded = SpanComponents::parse(&BASE64.encode(bytes)).unwrap();
+
+        let span_id = decoded.span_id.clone().unwrap();
+        let root_span_id = decoded.root_span_id.clone().unwrap();
+        assert_eq!(span_id, "9b2f4c1e-7a3d-4e5f-8a6b-1c2d3e4f5a6b");
+        assert_eq!(root_span_id, "9b2f4c1e-7a3d-4e5f-8a6b-1c2d3e4f5a6b");
+        assert!(!span_id.is_w3c());
+        assert_eq!(
+            decoded.row_id.as_ref().map(|id| id.as_str()),
+            Some("123e4567-e89b-12d3-a456-426614174000")
+        );
+
+        // Re-exported as V4, legacy ids travel verbatim in the JSON remainder.
+        let reencoded = SpanComponents::parse(&decoded.to_str()).unwrap();
+        assert_eq!(reencoded.span_id, decoded.span_id);
+        assert_eq!(reencoded.root_span_id, decoded.root_span_id);
+        assert_eq!(reencoded.row_id, decoded.row_id);
+        assert_eq!(reencoded.object_id, decoded.object_id);
+    }
+
+    #[test]
+    fn only_canonical_w3c_ids_use_the_binary_form() {
+        let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+        components.object_id = Some("project".to_string());
+        // Uppercase hex would decode as lowercase from the binary form.
+        components.span_id = Some("0123456789ABCDEF".parse().unwrap());
+        components.root_span_id = Some("0123456789abcdef0123456789abcdef".parse().unwrap());
+
+        let bytes = BASE64.decode(components.to_str()).unwrap();
+        assert_eq!(bytes[..3], [ENCODING_VERSION_V4, 2, 1]);
+        assert_eq!(bytes[3], FieldId::RootSpanId as u8);
+
+        let decoded = SpanComponents::parse(&components.to_str()).unwrap();
+        assert_eq!(decoded.span_id, components.span_id);
+        assert_eq!(decoded.root_span_id, components.root_span_id);
+    }
+
+    #[test]
+    fn parse_rejects_pre_v3_encodings_and_invalid_ids() {
+        let v2 = BASE64.encode([2u8, 1, 0, 0, 0, 0]);
+        assert!(matches!(
+            SpanComponents::parse(&v2),
+            Err(BraintrustError::InvalidConfig(message)) if message.contains("legacy")
+        ));
+
+        let encode = |payload: serde_json::Value| {
+            BASE64.encode(
+                [
+                    vec![ENCODING_VERSION_V4, SpanObjectType::ProjectLogs as u8, 0],
+                    serde_json::to_vec(&payload).unwrap(),
+                ]
+                .concat(),
+            )
+        };
+        for payload in [
+            serde_json::json!({ "object_id": "p", "row_id": "" }),
+            serde_json::json!({ "object_id": "p", "span_id": 7 }),
+            serde_json::json!({ "object_id": "p", "root_span_id": "0".repeat(32) }),
+        ] {
+            assert!(
+                SpanComponents::parse(&encode(payload.clone())).is_err(),
+                "{payload}"
+            );
+        }
+        // A zero span id in the binary form is rejected too.
+        let mut bytes = vec![ENCODING_VERSION_V4, 2, 1, FieldId::SpanId as u8];
+        bytes.extend([0u8; 8]);
+        assert!(SpanComponents::parse(&BASE64.encode(bytes)).is_err());
     }
 
     #[test]
@@ -741,23 +873,12 @@ mod tests {
     }
 
     #[test]
-    fn test_hex_parsing() {
-        // 8-byte span ID
-        assert!(try_parse_hex_span_id("0123456789abcdef").is_some());
-        assert!(try_parse_hex_span_id("0123456789abcde").is_none()); // too short
-
-        // 16-byte trace ID
-        assert!(try_parse_hex_trace_id("0123456789abcdef0123456789abcdef").is_some());
-        assert!(try_parse_hex_trace_id("0123456789abcdef").is_none()); // too short
-    }
-
-    #[test]
     fn test_to_parent_span_info() {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.object_id = Some("project-123".to_string());
-        components.span_id = Some("span-456".to_string());
-        components.root_span_id = Some("root-789".to_string());
-        components.span_parents = Some(vec!["parent-a".to_string()]);
+        components.span_id = Some("span-456".parse().unwrap());
+        components.root_span_id = Some("root-789".parse().unwrap());
+        components.span_parents = Some(vec!["parent-a".parse().unwrap()]);
 
         let mut propagated = Map::new();
         propagated.insert(
@@ -782,7 +903,7 @@ mod tests {
                 assert_eq!(object_id, Some("project-123".to_string()));
                 assert_eq!(span_id, "span-456");
                 assert_eq!(root_span_id, "root-789");
-                assert_eq!(span_parents, Some(vec!["parent-a".to_string()]));
+                assert_eq!(span_parents, Some(vec!["parent-a".parse().unwrap()]));
                 assert!(propagated_event.is_some());
                 let event = propagated_event.unwrap();
                 assert_eq!(
@@ -840,8 +961,8 @@ mod tests {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.compute_object_metadata_args =
             Some(project_metadata("project_id", "project-id"));
-        components.span_id = Some("span-456".to_string());
-        components.root_span_id = Some("root-789".to_string());
+        components.span_id = Some("span-456".parse().unwrap());
+        components.root_span_id = Some("root-789".parse().unwrap());
 
         match components.to_parent_span_info_resolving_metadata().unwrap() {
             ParentSpanInfo::FullSpan { object_id, .. } => {
@@ -856,8 +977,8 @@ mod tests {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.compute_object_metadata_args =
             Some(project_metadata("project_name", "project-name"));
-        components.span_id = Some("span-456".to_string());
-        components.root_span_id = Some("root-789".to_string());
+        components.span_id = Some("span-456".parse().unwrap());
+        components.root_span_id = Some("root-789".parse().unwrap());
 
         match components.to_parent_span_info_resolving_metadata().unwrap() {
             ParentSpanInfo::FullSpan {
@@ -883,10 +1004,10 @@ mod tests {
         let parent = ParentSpanInfo::FullSpan {
             object_type: SpanObjectType::Experiment,
             object_id: Some("exp-123".to_string()),
-            span_id: "span-456".to_string(),
-            root_span_id: "root-789".to_string(),
+            span_id: "span-456".parse().unwrap(),
+            root_span_id: "root-789".parse().unwrap(),
             compute_object_metadata_args: None,
-            span_parents: Some(vec!["parent-a".to_string()]),
+            span_parents: Some(vec!["parent-a".parse().unwrap()]),
             propagated_event: Some(propagated),
         };
 
@@ -894,9 +1015,12 @@ mod tests {
 
         assert_eq!(components.object_type, SpanObjectType::Experiment);
         assert_eq!(components.object_id, Some("exp-123".to_string()));
-        assert_eq!(components.span_id, Some("span-456".to_string()));
-        assert_eq!(components.root_span_id, Some("root-789".to_string()));
-        assert_eq!(components.span_parents, Some(vec!["parent-a".to_string()]));
+        assert_eq!(components.span_id, Some("span-456".parse().unwrap()));
+        assert_eq!(components.root_span_id, Some("root-789".parse().unwrap()));
+        assert_eq!(
+            components.span_parents,
+            Some(vec!["parent-a".parse().unwrap()])
+        );
         assert!(components.propagated_event.is_some());
     }
 
@@ -920,7 +1044,10 @@ mod tests {
 
         let decoded = SpanComponents::parse(&encoded).unwrap();
 
-        assert_eq!(decoded.span_parents, Some(vec!["parent-a".to_string()]));
+        assert_eq!(
+            decoded.span_parents,
+            Some(vec!["parent-a".parse().unwrap()])
+        );
     }
 
     #[test]
