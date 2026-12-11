@@ -27,7 +27,7 @@ pub struct ServiceConfig {
     /// Maximum duration of one [`crate::TokenProvider::token`] call.
     #[builder(default = Duration::from_secs(30))]
     pub token_provider_timeout: Duration,
-    /// The Tokio runtime that runs SDK work. See [`ServiceRuntime`].
+    /// The Tokio runtime that runs asynchronous SDK work. See [`ServiceRuntime`].
     #[builder(default)]
     pub runtime: ServiceRuntime,
 }

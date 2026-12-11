@@ -1,5 +1,6 @@
 //! Observation of work submitted when an SDK method is called.
 use crate::ExecutionError;
+use std::cell::Cell;
 use std::{
     any::Any,
     future::Future,
@@ -10,6 +11,25 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+
+thread_local! {
+    /// Set while a synchronous SDK callback runs on a blocking pool thread.
+    /// That thread enters the runtime's context for spawns and timers but never
+    /// drives the runtime, so waiting there cannot stall it.
+    static MAY_BLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Allow pending blocking waits while `work` runs on this thread.
+pub(crate) fn allow_blocking_waits<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAY_BLOCK.with(|allowed| allowed.set(self.0));
+        }
+    }
+    let _restore = Restore(MAY_BLOCK.with(|allowed| allowed.replace(true)));
+    work()
+}
 
 /// Failure to wait synchronously, distinct from the operation's own result.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -96,6 +116,8 @@ impl<T, E> Completion<T, E> {
     /// Pending waits return [`BlockingWaitError::InRuntime`] whenever a Tokio
     /// runtime context is entered, including contexts where blocking might happen
     /// to work. Await instead there. Refusing a wait does not cancel accepted work.
+    /// Synchronous evaluation tasks and scorers are the exception: they run on a
+    /// separate blocking pool that never drives the runtime, so they may wait.
     ///
     /// Outside Tokio this blocks until the result arrives. If the SDK runs on a
     /// current-thread runtime, another thread must be driving it, or this waits
@@ -164,7 +186,7 @@ impl<T, E> Completion<T, E> {
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if tokio::runtime::Handle::try_current().is_ok() && !MAY_BLOCK.with(Cell::get) {
             return Ok(Err(BlockingWaitError::InRuntime));
         }
         Err((self.receiver, self.panic))
