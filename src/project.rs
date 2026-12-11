@@ -26,7 +26,7 @@ impl Project {
     /// are admitted together.
     pub fn log_feedback(
         &self,
-        id: &str,
+        id: &crate::RowId,
         feedback: crate::Feedback,
     ) -> crate::Completion<(), crate::BraintrustError> {
         self.client.log_project_feedback(&self.name, id, feedback)
