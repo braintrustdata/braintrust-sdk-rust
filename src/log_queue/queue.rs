@@ -211,7 +211,9 @@ impl LogQueue {
     }
     pub(crate) fn account_closed(&self, count: usize) {
         for _ in 0..count {
-            self.core.observation.queue_full();
+            self.core
+                .observation
+                .queue_full(crate::EnqueueError::Closed);
         }
     }
 

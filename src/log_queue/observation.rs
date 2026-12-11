@@ -3,7 +3,7 @@ use crate::{
     Completion, EnqueueError, ExecutionError, FlushError, FlushFailure, FlushReport, WriteError,
 };
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
 
 /// Cumulative counts of rows the log queue discarded instead of uploading.
@@ -47,10 +47,37 @@ struct Waiter {
     error: Option<WriteError>,
     sender: oneshot::Sender<Result<FlushReport, FlushError>>,
 }
+/// The first failure among writes admitted to, or rejected by, a scope after
+/// the watch opened. Unlike a flush, it keeps failures of writes that finished
+/// before anyone asked about them.
+#[derive(Default)]
+pub(crate) struct FailureWatch {
+    state: Mutex<WatchState>,
+}
+#[derive(Default)]
+struct WatchState {
+    pending: HashSet<u64>,
+    error: Option<WriteError>,
+}
+impl FailureWatch {
+    /// The first recorded failure, if any.
+    pub(crate) fn error(&self) -> Option<WriteError> {
+        self.state.lock().unwrap().error.clone()
+    }
+    fn fail(&self, error: &WriteError) {
+        self.state
+            .lock()
+            .unwrap()
+            .error
+            .get_or_insert_with(|| error.clone());
+    }
+}
+
 #[derive(Default)]
 struct State {
     pending: BTreeSet<u64>,
     waiters: Vec<Waiter>,
+    watches: Vec<Weak<FailureWatch>>,
     drops: DroppedRows,
     closed: bool,
     terminal: Option<ExecutionError>,
@@ -92,8 +119,25 @@ impl Observation {
         self.state.lock().unwrap().terminal = Some(ExecutionError::TimedOut);
     }
 
+    /// Watch writes admitted to or rejected by this scope from now on.
+    pub fn watch(&self) -> Arc<FailureWatch> {
+        let watch = Arc::new(FailureWatch::default());
+        let mut state = self.state.lock().unwrap();
+        state.watches.retain(|watch| watch.strong_count() > 0);
+        state.watches.push(Arc::downgrade(&watch));
+        watch
+    }
+    fn live_watches(state: &State) -> impl Iterator<Item = Arc<FailureWatch>> + '_ {
+        state.watches.iter().filter_map(Weak::upgrade)
+    }
+
     pub fn accept(&self, sequence: u64) {
-        self.state.lock().unwrap().pending.insert(sequence);
+        let mut state = self.state.lock().unwrap();
+        state.pending.insert(sequence);
+        for watch in Self::live_watches(&state) {
+            watch.state.lock().unwrap().pending.insert(sequence);
+        }
+        drop(state);
         if let Some(parent) = &self.parent {
             parent.accept(sequence);
         }
@@ -130,6 +174,12 @@ impl Observation {
         let mut state = self.state.lock().unwrap();
         if !state.pending.remove(&sequence) {
             return;
+        }
+        for watch in Self::live_watches(&state) {
+            let watched = watch.state.lock().unwrap().pending.remove(&sequence);
+            if let (true, Some(error)) = (watched, error) {
+                watch.fail(error);
+            }
         }
         let waiters = std::mem::take(&mut state.waiters);
         for mut waiter in waiters {
@@ -183,10 +233,16 @@ impl Observation {
             parent.record_loss(preparation, visited);
         }
     }
-    pub fn queue_full(&self) {
-        self.state.lock().unwrap().drops.queue_full += 1;
+    /// Count a write rejected at admission.
+    pub fn queue_full(&self, error: EnqueueError) {
+        let mut state = self.state.lock().unwrap();
+        state.drops.queue_full += 1;
+        for watch in Self::live_watches(&state) {
+            watch.fail(&WriteError::Admission(error));
+        }
+        drop(state);
         if let Some(parent) = &self.parent {
-            parent.queue_full();
+            parent.queue_full(error);
         }
     }
     pub fn dropped_rows(&self) -> DroppedRows {
@@ -222,5 +278,47 @@ impl Observation {
             });
         }
         completion
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed() -> WriteError {
+        DeliveryError::new(anyhow::anyhow!("rejected")).write_error()
+    }
+
+    #[test]
+    fn a_watch_keeps_failures_of_writes_admitted_or_rejected_after_it_opened() {
+        let observation = Observation::new(None);
+        observation.accept(1);
+        let watch = observation.watch();
+        observation.retire(1, Some(&failed()), &mut Vec::new());
+        assert!(watch.error().is_none(), "write 1 started before the watch");
+
+        observation.accept(2);
+        observation.retire(2, None, &mut Vec::new());
+        assert!(watch.error().is_none());
+        observation.accept(3);
+        observation.retire(3, Some(&failed()), &mut Vec::new());
+        assert!(matches!(watch.error(), Some(WriteError::Delivery(_))));
+
+        let rejected = observation.watch();
+        observation.queue_full(EnqueueError::Closed);
+        assert!(matches!(
+            rejected.error(),
+            Some(WriteError::Admission(EnqueueError::Closed))
+        ));
+    }
+
+    #[test]
+    fn a_parent_watch_sees_failures_of_its_child_scopes() {
+        let parent = Arc::new(Observation::new(None));
+        let child = Observation::new(Some(parent.clone()));
+        let watch = parent.watch();
+        child.accept(1);
+        child.retire(1, Some(&failed()), &mut Vec::new());
+        assert!(watch.error().is_some());
     }
 }

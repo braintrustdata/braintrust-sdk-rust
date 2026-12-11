@@ -192,6 +192,11 @@ impl<T, E> Completion<T, E> {
         let _ = sender.send(result);
         completion
     }
+    pub(crate) fn rejected(error: E) -> Self {
+        let (_, mut completion) = Self::pair();
+        completion.record_issuance(Err(error));
+        completion
+    }
     pub(crate) fn record_issuance(&mut self, result: Result<(), E>) {
         self.issued = result;
     }

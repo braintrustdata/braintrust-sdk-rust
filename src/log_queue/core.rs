@@ -57,15 +57,19 @@ impl LogQueueCore {
         (endpoint, name)
     }
 
-    pub(crate) fn rejected(&self, cmd: SubmitCommand) {
-        self.record_full(1);
+    pub(crate) fn rejected(&self, cmd: SubmitCommand, error: crate::EnqueueError) {
+        self.record_rejected(1, error);
         self.dump_dropped_row_if_configured(cmd);
     }
 
     pub(crate) fn record_full(&self, count: usize) {
+        self.record_rejected(count, crate::EnqueueError::Full);
+    }
+
+    fn record_rejected(&self, count: usize, error: crate::EnqueueError) {
         self.dropped_count.fetch_add(count, Ordering::Relaxed);
         for _ in 0..count {
-            self.observation.queue_full();
+            self.observation.queue_full(error);
         }
         self.log_drop_warning();
     }
