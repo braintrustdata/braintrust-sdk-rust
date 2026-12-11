@@ -32,27 +32,87 @@ pub(crate) mod pending_auth;
 pub use builder::BraintrustClientBuilder;
 pub use login_state::{LoginState, OrgInfo};
 
+/// How long a background login may retry before it fails.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_LOGIN_ATTEMPTS: usize = 10;
 pub const DEFAULT_APP_URL: &str = "https://www.braintrust.dev";
 pub const DEFAULT_API_URL: &str = "https://api.braintrust.dev";
 
-/// A background login that resumes if its runtime stops before it finishes.
+/// The client's shared login. Every operation that needs login observes the
+/// same outcome: the [`LoginState`] once it succeeds, or the stored failure.
 #[derive(Default)]
 struct BackgroundLogin {
-    /// The API key and organization, until the login succeeds or gives up.
-    pending: std::sync::Mutex<Option<(String, Option<String>)>>,
+    phase: std::sync::Mutex<LoginPhase>,
     running: std::sync::atomic::AtomicBool,
+    /// Woken whenever the phase or the login state changes, or a task stops.
+    notify: Notify,
 }
-struct LoginRunning {
-    login: Arc<BackgroundLogin>,
-    notify: Arc<Notify>,
+
+#[derive(Default)]
+enum LoginPhase {
+    /// No background login is pending: login was skipped, blocked the build,
+    /// or already succeeded.
+    #[default]
+    Idle,
+    /// A login is pending. A task dropped with its runtime leaves it pending,
+    /// so the next wait restarts it.
+    Pending {
+        api_key: String,
+        org_name: Option<String>,
+    },
+    /// The login ended in a terminal failure. It is never retried.
+    Failed(Arc<BraintrustError>),
 }
+
+impl BackgroundLogin {
+    fn phase(&self) -> std::sync::MutexGuard<'_, LoginPhase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_pending_for(&self, token: &str) -> bool {
+        matches!(&*self.phase(), LoginPhase::Pending { api_key, .. } if api_key == token)
+    }
+
+    /// End a pending login with `error`. A login that already ended keeps its outcome.
+    fn fail(&self, error: BraintrustError) {
+        let mut phase = self.phase();
+        if matches!(*phase, LoginPhase::Pending { .. }) {
+            *phase = LoginPhase::Failed(Arc::new(error));
+            drop(phase);
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Resolve once the login is no longer pending.
+    async fn settled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if !matches!(*self.phase(), LoginPhase::Pending { .. }) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// A successful login, before it is recorded in [`LoginState`].
+struct LoggedIn {
+    api_key: String,
+    org_id: String,
+    org_name: String,
+    api_url: String,
+    app_url: String,
+}
+
+struct LoginRunning(Arc<BackgroundLogin>);
 impl Drop for LoginRunning {
     fn drop(&mut self) {
-        self.login
+        self.0
             .running
             .store(false, std::sync::atomic::Ordering::Release);
-        self.notify.notify_waiters();
+        self.0.notify.notify_waiters();
     }
 }
 
@@ -67,7 +127,6 @@ struct ClientInner {
     settings: Arc<ClientSettings>,
     queue: LogQueue,
     login_state: LoginState,
-    login_notify: Arc<Notify>,
     background_login: Arc<BackgroundLogin>,
     default_project: Option<String>,
     resource_org: Option<String>,
@@ -76,7 +135,10 @@ struct ClientInner {
 struct ClientSettings {
     explicit_api_url: bool,
     login_skipped: bool,
+    /// The environment set with [`BraintrustClientBuilder::environment`].
     environment: Option<SpanOriginEnvironment>,
+    /// The environment detected when the client was built without one set.
+    detected_environment: Option<SpanOriginEnvironment>,
     span_origin: Option<SpanOrigin>,
 }
 
@@ -115,9 +177,28 @@ impl BraintrustClient {
         self.inner.login_state.is_logged_in()
     }
 
-    /// Wait for login to complete (useful if using background login).
+    /// Wait for the client's login to finish.
     ///
-    /// Returns the login state once available, or an error if login times out.
+    /// A client built without [`BraintrustClientBuilder::blocking_login`] logs in
+    /// once, in the background, and every operation that needs login observes
+    /// that one outcome: this method, [`Self::span_builder`],
+    /// [`Self::dataset_builder`], [`Self::experiment_builder`],
+    /// [`Self::with_organization`], and writes such as [`Self::log_rows`] and
+    /// [`Self::update_span`] accepted before login finished.
+    ///
+    /// - Transient failures (network errors, request timeouts, and 408, 425,
+    ///   429 and 5xx responses) are retried with backoff for up to 30 seconds.
+    ///   Callers keep waiting while a retry is pending.
+    /// - Any other failure, such as a rejected API key or an organization the
+    ///   key cannot use, ends the login at once.
+    /// - A failed login is not retried. This and every later operation that
+    ///   needs login return the same failure as [`BraintrustError::Resource`],
+    ///   and writes waiting for login fail with it, as do flushes that cover
+    ///   them. Re-create the client to log in again.
+    /// - If this client shuts down before login finishes, the login ends once
+    ///   shutdown no longer needs it for pending writes, and its waiters fail.
+    ///   Shutting down a derived facade, such as a [`Self::project`], leaves
+    ///   the shared login running.
     #[must_use = "await or call blocking_wait to obtain the result"]
     pub fn wait_for_login(&self) -> crate::Completion<LoginState, BraintrustError> {
         let client = self.clone();
@@ -274,28 +355,13 @@ impl BraintrustClient {
         let client = self.clone();
         let exported = exported.to_owned();
         crate::operation::submit(async move {
-            let auth = reservation.wait(async {
-                let login_state = if client.inner.login_state.is_logged_in() {
-                client.inner.login_state.clone()
-            } else if client.inner.settings.login_skipped {
-                return Err(BraintrustError::InvalidConfig(
-                "update_span() requires credentials; call span_builder_with_credentials() or experiment_builder_with_credentials() first when skip_login is enabled".into(),
-            ));
-            } else {
-                client.wait_for_login_state().await?
-            };
-
-            let api_key = login_state
-                .api_key()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-            let org_id = login_state
-                .org_id()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-                Ok((api_key, org_id, login_state.org_name()))
-            }).await?;
+            let (api_key, org_id, org_name) = reservation
+                .wait(client.login_credentials(
+                    "update_span() requires credentials; call span_builder_with_credentials() or experiment_builder_with_credentials() first when skip_login is enabled",
+                ))
+                .await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                let (api_key, org_id, org_name) = auth;
                 client
                     .update_span_internal(api_key, org_id, org_name, &exported, event, capacity)
                     .map(|write| vec![write])
@@ -477,15 +543,7 @@ impl BraintrustClient {
         let wants_endpoint = self.inner.resource_org.is_some()
             && !self.inner.settings.explicit_api_url
             && !self.inner.login_state.is_logged_in();
-        let pending_same_key = wants_endpoint
-            && self
-                .inner
-                .background_login
-                .pending
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(key, _)| key == token);
+        let pending_same_key = wants_endpoint && self.inner.background_login.is_pending_for(token);
         if pending_same_key {
             // Explicit credentials can still use the configured route if discovery fails.
             let _ = self.wait_for_login_state().await;
@@ -538,16 +596,27 @@ impl BraintrustClient {
         crate::scheduler::Scope::new(endpoint, org.scope_key())
     }
 
-    /// Log in and discover the selected organization's API endpoint.
+    /// Log in, select the organization, and record this client's login state.
     async fn perform_login(&self, api_key: &str, org_name: Option<&str>) -> Result<()> {
+        let login = self.login(api_key, org_name).await?;
+        self.record_login(login)
+    }
+
+    /// Log in and discover the selected organization's API endpoint.
+    async fn login(&self, api_key: &str, org_name: Option<&str>) -> Result<LoggedIn> {
         let mut builder = crate::api::Client::builder()
             .api_key(api_key)
             .app_url(self.inner.queue.core.settings.app_url.as_str())
             .http_client(self.inner.queue.core.settings.client.client())
             .upload_http_client(self.inner.queue.core.settings.client.client());
-        if self.inner.settings.explicit_api_url {
-            builder = builder.api_url(self.inner.queue.core.settings.api_url.as_str());
-        }
+        // Reuse the URL resolved at build time: an ambient lookup here could
+        // see a different working directory or `.env.braintrust`.
+        let api_url = self.inner.queue.core.settings.api_url.as_str();
+        builder = if self.inner.settings.explicit_api_url {
+            builder.api_url(api_url)
+        } else {
+            builder.default_api_url(api_url)
+        };
         if let Some(org_name) = org_name {
             builder = builder.org_name(org_name);
         }
@@ -560,43 +629,82 @@ impl BraintrustClient {
         let client = match result {
             Ok(client) => client,
             Err(crate::api::ClientInitError::Login(error)) => {
-                return api_result::<()>(Err(*error)).await;
+                return api_result(Err(*error)).await;
             }
             Err(error) => return Err(BraintrustError::InvalidConfig(error.to_string())),
         };
         let org = client.organization().ok_or_else(|| {
             BraintrustError::InvalidConfig("login did not select an organization".into())
         })?;
+        Ok(LoggedIn {
+            api_key: api_key.to_owned(),
+            org_id: org.id.clone(),
+            org_name: org.name.clone(),
+            api_url: client.baseurl().to_owned(),
+            app_url: client.app_url().to_owned(),
+        })
+    }
+
+    fn record_login(&self, login: LoggedIn) -> Result<()> {
         let did_set = self.inner.login_state.set(
-            api_key.to_owned(),
-            org.id.clone(),
-            org.name.clone(),
-            client.baseurl().to_owned(),
-            client.app_url().to_owned(),
+            login.api_key,
+            login.org_id.clone(),
+            login.org_name.clone(),
+            login.api_url.clone(),
+            login.app_url,
         );
         if !did_set {
             return Err(BraintrustError::InvalidConfig(
                 "Login state already set".to_string(),
             ));
         }
-        crate::resolution::remember_org(client.baseurl(), &org.id, &org.name);
-        self.inner.login_notify.notify_waiters();
+        crate::resolution::remember_org(&login.api_url, &login.org_id, &login.org_name);
+        self.inner.background_login.notify.notify_waiters();
         Ok(())
+    }
+
+    /// Retry transient login failures with backoff, for at most [`LOGIN_TIMEOUT`].
+    ///
+    /// Network errors, timeouts, and 408, 425, 429 and 5xx responses are
+    /// retried. Anything else, such as a rejected API key, an unknown
+    /// organization, or invalid configuration, cannot succeed on retry and
+    /// ends the login at once.
+    async fn login_with_retries(&self, api_key: &str, org_name: Option<&str>) -> Result<LoggedIn> {
+        let last_error = std::sync::Mutex::new(None);
+        let attempts = (|| self.login(api_key, org_name))
+            .retry(
+                ExponentialBuilder::default()
+                    .with_min_delay(Duration::from_millis(100))
+                    .with_max_delay(Duration::from_secs(5))
+                    .with_max_times(MAX_LOGIN_ATTEMPTS - 1),
+            )
+            .when(crate::internal::request::retryable)
+            .notify(|error, delay| {
+                tracing::warn!(%error, ?delay, "Background login failed, retrying");
+                *last_error.lock().unwrap() = Some(error.to_string());
+            });
+        let Ok(result) = tokio::time::timeout(LOGIN_TIMEOUT, attempts).await else {
+            let mut message = format!("login did not finish within {LOGIN_TIMEOUT:?}");
+            if let Some(error) = last_error.lock().unwrap().take() {
+                message = format!("{message}; last error: {error}");
+            }
+            return Err(BraintrustError::Network(message));
+        };
+        result
     }
 
     /// Start login in a background task with retry logic.
     fn start_background_login(&self, api_key: String, org_name: Option<String>) {
-        *self.inner.background_login.pending.lock().unwrap() = Some((api_key, org_name));
+        *self.inner.background_login.phase() = LoginPhase::Pending { api_key, org_name };
         self.resume_background_login();
     }
 
-    /// Run the pending background login unless it is already running. A login
-    /// dropped with its runtime stays pending, so the next wait restarts it.
+    /// Run the pending background login unless it is already running.
     fn resume_background_login(&self) {
         let login = &self.inner.background_login;
         let (api_key, org_name) = {
-            let pending = login.pending.lock().unwrap();
-            let Some(credentials) = pending.as_ref() else {
+            let phase = login.phase();
+            let LoginPhase::Pending { api_key, org_name } = &*phase else {
                 return;
             };
             if login
@@ -605,66 +713,98 @@ impl BraintrustClient {
             {
                 return;
             }
-            credentials.clone()
+            (api_key.clone(), org_name.clone())
         };
-        let running = LoginRunning {
-            login: login.clone(),
-            notify: self.inner.login_notify.clone(),
-        };
+        let running = LoginRunning(login.clone());
         let client = self.clone();
-        crate::service::global().expect("initialized service").spawn_operation(async move {
-            let _running = running;
-            const MAX_ATTEMPTS: usize = 10;
-            let result = (|| client.perform_login(&api_key, org_name.as_deref()))
-                .retry(ExponentialBuilder::default()
-                    .with_min_delay(Duration::from_millis(100))
-                    .with_max_delay(Duration::from_secs(5))
-                    .with_max_times(MAX_ATTEMPTS - 1))
-                .notify(|error, delay| tracing::warn!(%error, ?delay, "Background login failed, retrying"))
-                .await;
-            client.inner.background_login.pending.lock().unwrap().take();
-            match result {
-                Ok(()) => tracing::debug!("Background login completed successfully"),
-                Err(error) => tracing::error!(
-                    "Background login failed after {} attempts: {}. \
-                     Spans will not be uploaded until the client is re-created.",
-                    MAX_ATTEMPTS,
-                    error
-                ),
-            }
-        });
+        crate::service::global()
+            .expect("initialized service")
+            .spawn_operation(async move {
+                let _running = running;
+                let login = &client.inner.background_login;
+                let result = tokio::select! {
+                    result = client.login_with_retries(&api_key, org_name.as_deref()) => result,
+                    // Shutdown ended the login and recorded its outcome.
+                    () = login.settled() => return,
+                };
+                let mut phase = login.phase();
+                if !matches!(*phase, LoginPhase::Pending { .. }) {
+                    return;
+                }
+                match result.and_then(|logged_in| client.record_login(logged_in)) {
+                    Ok(()) => {
+                        *phase = LoginPhase::Idle;
+                        tracing::debug!("Background login completed successfully");
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "Background login failed. Operations that need login return \
+                             this error until the client is re-created."
+                        );
+                        *phase = LoginPhase::Failed(Arc::new(error));
+                    }
+                }
+            });
     }
 
-    /// Wait for login state to be available.
+    /// End a pending login when the client that owns it shuts down, so its
+    /// waiters fail now instead of waiting for an outcome no one can use.
+    /// Derived facades share their parent's login and leave it running.
+    fn end_login_at_shutdown(&self) {
+        if self.inner.pending_auth.is_root() {
+            self.inner
+                .background_login
+                .fail(BraintrustError::Background(
+                    "the client shut down before login finished".into(),
+                ));
+        }
+    }
+
+    /// The logged-in API key, org ID and org name, once login finishes.
+    /// `skipped` explains the failure when this client skipped login.
+    async fn login_credentials(
+        &self,
+        skipped: &'static str,
+    ) -> Result<(String, String, Option<String>)> {
+        if self.inner.settings.login_skipped && !self.inner.login_state.is_logged_in() {
+            return Err(BraintrustError::InvalidConfig(skipped.into()));
+        }
+        let state = self.wait_for_login_state().await?;
+        let (Some(api_key), Some(org_id)) = (state.api_key(), state.org_id()) else {
+            return Err(BraintrustError::InvalidConfig("Not logged in".into()));
+        };
+        Ok((api_key, org_id, state.org_name()))
+    }
+
+    /// Wait for the shared login outcome.
     async fn wait_for_login_state(&self) -> Result<LoginState> {
-        tokio::time::timeout(LOGIN_TIMEOUT, async {
-            loop {
-                // Register before checking state so a task dropping concurrently
-                // wakes this waiter even if its runtime has already stopped.
-                let notified = self.inner.login_notify.notified();
-                self.resume_background_login();
-                let is_pending = self
-                    .inner
-                    .background_login
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .is_some();
+        let login = &self.inner.background_login;
+        loop {
+            // Register before checking, so a change made between the check and
+            // the wait still wakes this waiter, even from a task that dropped
+            // with its runtime.
+            let notified = login.notify.notified();
+            self.resume_background_login();
+            {
+                let phase = login.phase();
                 if self.inner.login_state.is_logged_in() {
                     return Ok(self.inner.login_state.clone());
                 }
-                if !is_pending {
-                    return Err(BraintrustError::InvalidConfig(
-                        "Login notification received but state not set".into(),
-                    ));
+                match &*phase {
+                    LoginPhase::Failed(error) => {
+                        return Err(BraintrustError::Resource(error.clone()));
+                    }
+                    LoginPhase::Idle => {
+                        return Err(BraintrustError::InvalidConfig(
+                            "this client has not started a login".into(),
+                        ));
+                    }
+                    LoginPhase::Pending { .. } => {}
                 }
-                notified.await;
             }
-        })
-        .await
-        .map_err(|_| {
-            BraintrustError::InvalidConfig("Timeout waiting for login to complete".into())
-        })?
+            notified.await;
+        }
     }
 
     /// Create an experiment builder with explicit credentials.
@@ -750,24 +890,13 @@ impl BraintrustClient {
         let client = self.clone();
         let rows = retained;
         crate::operation::submit(async move {
-            let auth = reservation.wait(async {
-            if client.inner.settings.login_skipped {
-                return Err(BraintrustError::InvalidConfig(
-                "log_rows() requires login; use log_rows_with_credentials() when skip_login is enabled".into(),
-            ));
-            }
-            let state = client.wait_for_login_state().await?;
-            let api_key = state
-                .api_key()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-            let org_id = state
-                .org_id()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-                Ok((api_key, org_id, state.org_name()))
-            }).await?;
+            let (api_key, org_id, org_name) = reservation
+                .wait(client.login_credentials(
+                    "log_rows() requires login; use log_rows_with_credentials() when skip_login is enabled",
+                ))
+                .await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                let (api_key, org_id, org_name) = auth;
                 Ok(client.inner.queue.submit_rows_tracked(
                     &api_key,
                     &org_id,
@@ -870,7 +999,6 @@ impl BraintrustClient {
                 settings: self.inner.settings.clone(),
                 queue,
                 login_state,
-                login_notify: self.inner.login_notify.clone(),
                 background_login: self.inner.background_login.clone(),
                 default_project,
                 resource_org: self.inner.resource_org.clone(),
@@ -888,6 +1016,9 @@ impl BraintrustClient {
     /// service are unaffected. A timeout fails the remaining completions and
     /// discards their rows. While a shutdown is draining writes, another call
     /// returns [`crate::EnqueueError::Full`].
+    ///
+    /// On the client itself, a background login that has not finished ends
+    /// once accepted writes are settled; see [`Self::wait_for_login`].
     pub fn shutdown(
         &self,
         timeout: std::time::Duration,
@@ -906,7 +1037,10 @@ impl BraintrustClient {
             }
         });
         let barrier = match result {
-            Ok(shutdown) => return shutdown,
+            Ok(shutdown) => {
+                self.end_login_at_shutdown();
+                return shutdown;
+            }
             Err(barrier) => barrier,
         };
         let client = self.clone();
@@ -919,6 +1053,7 @@ impl BraintrustClient {
             .await
             {
                 Ok(result) => {
+                    client.end_login_at_shutdown();
                     client
                         .inner
                         .queue
@@ -932,6 +1067,7 @@ impl BraintrustClient {
                 }
                 Err(_) => {
                     client.inner.pending_auth.abort();
+                    client.end_login_at_shutdown();
                     let _ = client.inner.queue.shutdown(std::time::Duration::ZERO).await;
                     Err(crate::ExecutionError::TimedOut.into())
                 }
@@ -1010,7 +1146,11 @@ impl SpanSubmitter for BraintrustClient {
 
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
         (
-            self.inner.settings.environment.clone(),
+            self.inner
+                .settings
+                .environment
+                .clone()
+                .or_else(|| self.inner.settings.detected_environment.clone()),
             self.inner.settings.span_origin.clone(),
         )
     }
@@ -1639,14 +1779,14 @@ mod tests {
             .await
             .unwrap();
         let login = &client.inner.background_login;
-        *login.pending.lock().unwrap() = Some(("test-api-key".into(), None));
+        *login.phase() = LoginPhase::Pending {
+            api_key: "test-api-key".into(),
+            org_name: None,
+        };
         login
             .running
             .store(true, std::sync::atomic::Ordering::Release);
-        let stopped = LoginRunning {
-            login: login.clone(),
-            notify: client.inner.login_notify.clone(),
-        };
+        let stopped = LoginRunning(login.clone());
         let mut wait = std::pin::pin!(client.wait_for_login_state());
         assert!(futures::poll!(wait.as_mut()).is_pending());
         drop(stopped);

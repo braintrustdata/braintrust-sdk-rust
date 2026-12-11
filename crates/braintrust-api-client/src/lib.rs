@@ -2,6 +2,8 @@
 
 pub mod backend;
 mod client;
+#[doc(hidden)]
+pub mod env_config;
 #[allow(dead_code, clippy::all, rustdoc::bare_urls)]
 #[rustfmt::skip]
 mod generated;

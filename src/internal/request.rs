@@ -155,7 +155,7 @@ impl RetryBudget {
     }
 }
 
-fn retryable(error: &BraintrustError) -> bool {
+pub(crate) fn retryable(error: &BraintrustError) -> bool {
     match error {
         BraintrustError::Http(error) => !error.is_builder(),
         // A transport failure other than a reqwest error, such as a timeout.

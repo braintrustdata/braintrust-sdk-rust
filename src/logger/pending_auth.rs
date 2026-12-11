@@ -84,6 +84,11 @@ impl PendingAuth {
         }
     }
 
+    /// Whether this is a client's own scope rather than a derived facade's.
+    pub(super) fn is_root(&self) -> bool {
+        self.scope.parent.is_none()
+    }
+
     pub(super) fn try_drain(self: &Arc<Self>) -> Option<Drain> {
         self.draining
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -278,7 +283,8 @@ impl Drop for Reservation {
 }
 
 /// Report a write that failed before it reached the queue. API failures keep
-/// their status, including a shared failure such as an experiment's registration.
+/// their status, including a shared failure such as the client's login or
+/// an experiment's registration.
 fn delivery_failure(error: &BraintrustError) -> FlushError {
     let mut root = error;
     while let BraintrustError::Resource(inner) = root {

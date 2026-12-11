@@ -101,6 +101,11 @@ login endpoint. These also read `BRAINTRUST_API_URL` and `BRAINTRUST_APP_URL`,
 respectively. Explicit settings take precedence over environment variables.
 Defaults are `https://api.braintrust.dev` and `https://www.braintrust.dev`.
 
+Empty or whitespace-only variables count as unset. An unset key or URL is then
+read from the nearest `.env.braintrust` file in the working directory or its
+parents, if that file sets it. The client never copies these values into the
+process environment.
+
 Configure timeouts, proxies, or trusted certificates with a reqwest builder:
 
 ```rust,no_run
