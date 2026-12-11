@@ -37,7 +37,7 @@ where
         Err(error) => return Completion::rejected(error.into()),
     };
     submission::local(plan, reporter, || {
-        Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
+        Ok((std::future::ready(Ok(())), std::future::ready, |_| {}))
     })
 }
 
@@ -55,7 +55,7 @@ impl BraintrustClient {
     {
         let reporter = options.take_reporter();
         submission::recorded(self.clone(), options, reporter, || {
-            Ok((std::future::ready(Ok(())), std::convert::identity, |_| {}))
+            Ok((std::future::ready(Ok(())), std::future::ready, |_| {}))
         })
     }
 }

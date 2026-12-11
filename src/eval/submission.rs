@@ -11,7 +11,8 @@ use std::future::Future;
 pub(crate) type RunReporter<I, O, E> = Box<dyn EvalReporter<I, O, E>>;
 
 // Reserve CLI order at the call boundary and finalize it after result publication.
-pub(crate) fn local<I, O, E, T, X, M, B, A, C>(
+// `after` may wait, such as for CLI output, without blocking the runtime.
+pub(crate) fn local<I, O, E, T, X, M, B, A, F, C>(
     plan: EvalPlan<I, O, E>,
     mut reporter: RunReporter<I, O, E>,
     make: M,
@@ -24,7 +25,8 @@ where
     X: From<EvalRunError<I, O, E>> + From<ExecutionError> + From<EnqueueError> + Send + 'static,
     M: FnOnce() -> Result<(B, A, C), X>,
     B: Future<Output = Result<(), X>> + Send + 'static,
-    A: FnOnce(Result<EvalSummary<I, O, E>, X>) -> Result<T, X> + Send + 'static,
+    A: FnOnce(Result<EvalSummary<I, O, E>, X>) -> F + Send + 'static,
+    F: Future<Output = Result<T, X>> + Send,
     C: FnOnce(bool) + Send + 'static,
 {
     let submitted = (|| {
@@ -38,7 +40,7 @@ where
                     Err(error) => Err(error),
                 };
                 drop(reporter);
-                after(result)
+                after(result).await
             }),
             finalized,
         ))
@@ -49,7 +51,7 @@ where
     }
 }
 
-pub(crate) fn recorded<I, O, E, T, X, M, B, A, C>(
+pub(crate) fn recorded<I, O, E, T, X, M, B, A, F, C>(
     client: BraintrustClient,
     mut options: EvalOpts<I, O, E>,
     mut reporter: RunReporter<I, O, E>,
@@ -63,7 +65,8 @@ where
     X: From<EvalRunError<I, O, E>> + From<ExecutionError> + From<EnqueueError> + Send + 'static,
     M: FnOnce() -> Result<(B, A, C), X>,
     B: Future<Output = Result<(), X>> + Send + 'static,
-    A: FnOnce(Result<EvalSummary<I, O, E>, X>) -> Result<T, X> + Send + 'static,
+    A: FnOnce(Result<EvalSummary<I, O, E>, X>) -> F + Send + 'static,
+    F: Future<Output = Result<T, X>> + Send,
     C: FnOnce(bool) + Send + 'static,
 {
     let project = options.project_name.clone();
@@ -92,7 +95,7 @@ where
                     Err(error) => Err(error),
                 };
                 drop(reporter);
-                after(result)
+                after(result).await
             }),
             finalized,
         ))
