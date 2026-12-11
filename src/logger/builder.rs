@@ -519,7 +519,7 @@ mod tests {
             .unwrap();
         std::env::set_var("BRAINTRUST_ENVIRONMENT_TYPE", "server");
         assert_eq!(
-            environment(&client).and_then(|e| e.environment_type),
+            environment(&client).and_then(|e| e.environment_type().map(str::to_owned)),
             Some("ci".into())
         );
         std::fs::remove_dir_all(dir).unwrap();

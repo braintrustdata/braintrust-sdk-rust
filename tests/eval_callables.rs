@@ -231,7 +231,7 @@ fn duplicate_names_are_rejected_across_custom_tuple_and_builtin_scorers() {
             vec![Box::new(ExactMatch::new()), callback],
         );
         assert!(
-            matches!(definition, Err(EvalConfigError::DuplicateScorerName { name }) if name == "exact_match")
+            matches!(definition, Err(EvalConfigError::DuplicateScorerName { name, .. }) if name == "exact_match")
         );
     }
 }

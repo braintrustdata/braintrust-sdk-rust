@@ -6,11 +6,13 @@ use serde::{ser::SerializeStruct, Serialize, Serializer};
 #[non_exhaustive]
 pub enum CaseError {
     #[error("task failed: {source}")]
+    #[non_exhaustive]
     Task {
         #[source]
         source: anyhow::Error,
     },
     #[error("scorer {name} failed: {source}")]
+    #[non_exhaustive]
     Scorer {
         name: String,
         #[source]
@@ -46,8 +48,10 @@ pub enum EvalConfigError {
     #[error("evaluation concurrency must be greater than zero")]
     ZeroConcurrency,
     #[error("scorer at index {index} must have a nonblank name")]
+    #[non_exhaustive]
     EmptyScorerName { index: usize },
     #[error("duplicate scorer name: {name}")]
+    #[non_exhaustive]
     DuplicateScorerName { name: String },
     /// The definition has nothing to score cases with. Runs reject this when
     /// they start; definitions may still be built without scorers.
@@ -65,18 +69,21 @@ pub enum EvalRunFailure {
     #[error(transparent)]
     Config(#[from] EvalConfigError),
     #[error("case source failed at index {case_index}: {source}")]
+    #[non_exhaustive]
     Source {
         case_index: usize,
         #[source]
         source: super::SourceError,
     },
     #[error("recording failed for case {case_index:?}: {source}")]
+    #[non_exhaustive]
     Recording {
         case_index: Option<usize>,
         #[source]
         source: crate::BraintrustError,
     },
     #[error("reporting failed at {stage:?} for case {case_index:?}: {source}")]
+    #[non_exhaustive]
     Reporting {
         stage: super::ReportStage,
         case_index: Option<usize>,

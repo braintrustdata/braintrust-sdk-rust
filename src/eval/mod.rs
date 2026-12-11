@@ -41,6 +41,36 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Compatibility
+//!
+//! The evaluation API is designed so routine additions do not break existing
+//! tasks, scorers or reporters:
+//!
+//! - Tasks receive [`TaskHooks`] and scorers receive [`ScorerArgs`]. Both have
+//!   private fields and accessor methods, so new per-case context, such as a
+//!   trial index, parameters, trace access or a cancellation signal, arrives as
+//!   new accessors without changing callback signatures.
+//! - Optional trait methods have defaults ([`Task::run_blocking`],
+//!   [`Scorer::score_blocking`] and every [`EvalReporter`] method), so new
+//!   optional hooks are added the same way.
+//! - Cases, options, results and summaries are built through constructors or
+//!   builders and read through accessors. Public enums, and error variants with
+//!   fields, are `#[non_exhaustive]`, so match them with a wildcard arm or `..`.
+//! - Expected values have their own type parameter, `E`, which defaults to the
+//!   output type `O` on tasks, scorers, hooks, results, options and reporters.
+//!   Cases and sources are typed by input and expected value only. Code written
+//!   for `E = O` keeps compiling when another evaluation uses a different
+//!   expected type through [`EvalDefinition::with_expected`].
+//! - A [`Score`] can be [skipped](Score::skipped) to say a scorer could not judge
+//!   a case. Classifiers or other non-numeric results would be a separate trait
+//!   beside [`Scorer`] rather than a change to its return type.
+//! - Recording targets and case provenance are run options and sources
+//!   ([`EvalOpts`], [`CaseSource`], [`DatasetCaseSource`]), so new targets and
+//!   sources are additional options.
+//!
+//! Runs have no public cancellation. Dropping a run's completion does not cancel
+//! it: admitted cases finish and their recordings are finalized.
 
 mod blocking;
 mod bt_runner;
