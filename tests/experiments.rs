@@ -3,7 +3,8 @@ mod support;
 use support::MockServer;
 
 use braintrust_sdk_rust::{
-    BraintrustClient, BraintrustError, ExperimentLogOptions, Feedback, SpanLog,
+    BraintrustClient, BraintrustError, ExperimentBuilderError, ExperimentLogOptions, Feedback,
+    SpanLog,
 };
 use serde_json::{json, Map, Value};
 use wiremock::matchers::{method, path};
@@ -116,6 +117,35 @@ async fn experiment_builder_requires_project_name() {
         .build();
 
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn experiment_tags_are_registered_and_must_be_unique() {
+    let server = experiment_server(registered()).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let builder = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project");
+
+    let duplicate = builder.clone().tags(vec!["a".into()]).tag("a").build();
+    assert!(matches!(
+        duplicate,
+        Err(ExperimentBuilderError::DuplicateTag { tag, .. }) if tag == "a"
+    ));
+
+    let experiment = builder.tags(vec!["a".into()]).tag("b").build().unwrap();
+    experiment.project().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let registration: Value = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/experiment/register")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .unwrap();
+    assert_eq!(registration["tags"], json!(["a", "b"]));
 }
 
 #[tokio::test]

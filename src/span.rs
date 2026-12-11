@@ -563,6 +563,14 @@ pub struct SpanHandle<S: SpanSubmitter> {
     inner: Arc<Mutex<SpanData>>,
 }
 
+impl<S: SpanSubmitter> std::fmt::Debug for SpanHandle<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpanHandle")
+            .field("row_id", &self.row_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: SpanSubmitter> Clone for SpanHandle<S> {
     fn clone(&self) -> Self {
         Self {
@@ -1123,7 +1131,7 @@ fn braintrust_env_file_value(key: &str) -> Option<String> {
     None
 }
 
-fn epoch_secs() -> f64 {
+pub(crate) fn epoch_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

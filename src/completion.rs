@@ -31,6 +31,11 @@ pub(crate) fn allow_blocking_waits<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Whether this thread is running a synchronous SDK callback.
+pub(crate) fn blocking_waits_allowed() -> bool {
+    MAY_BLOCK.with(Cell::get)
+}
+
 /// Failure to wait synchronously, distinct from the operation's own result.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

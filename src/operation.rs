@@ -41,6 +41,26 @@ where
     T: Send + 'static,
     E: From<ExecutionError> + Send + 'static,
 {
+    submit_finalized(operation, |_| {})
+}
+
+pub(crate) fn submit_finalized<T, E>(
+    operation: impl Future<Output = Result<T, E>> + Send + 'static,
+    finalized: impl FnOnce(bool) + Send + 'static,
+) -> Completion<T, E>
+where
+    T: Send + 'static,
+    E: From<ExecutionError> + Send + 'static,
+{
+    struct Finalize<F: FnOnce(bool)>(Option<F>);
+    impl<F: FnOnce(bool)> Drop for Finalize<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f(false);
+            }
+        }
+    }
+    let mut finalized = Finalize(Some(finalized));
     let (sender, mut completion) = Completion::pair();
     match crate::runtime::handle() {
         Ok(runtime) => {
@@ -49,6 +69,9 @@ where
                 match std::panic::AssertUnwindSafe(operation).catch_unwind().await {
                     Ok(result) => {
                         let _ = sender.send(result);
+                        if let Some(done) = finalized.0.take() {
+                            done(true);
+                        }
                     }
                     // Store the payload before closing the channel so the waiter can re-raise it.
                     Err(payload) => *panic.lock().unwrap() = Some(payload),

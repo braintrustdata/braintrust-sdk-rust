@@ -2,30 +2,76 @@
 //!
 //! The eval module provides a type-safe framework for running evaluations on AI systems.
 //! It allows you to:
-//! - Define test datasets with input/expected output pairs
+//! - Define test datasets with inputs and expected values
 //! - Run tasks (LLM calls, model inference, etc.) on each input
 //! - Score outputs using built-in or custom scorers
 //! - Aggregate results and track experiments
+//!
+//! # Example
+//!
+//! ```no_run
+//! use braintrust_sdk_rust::*;
+//! use braintrust_sdk_rust::eval::*;
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! let client = BraintrustClient::builder()
+//!     .api_key("sk-...")
+//!     .build()
+//!     .await?;
+//!
+//! let cases = vec![
+//!     Case::builder().input("hello".to_string()).expected("HELLO".to_string()).build(),
+//! ];
+//!
+//! // Reuse this definition with a fresh source and options for every run.
+//! let definition = EvalDefinition::new(
+//!     Box::new(task(|input: &String, _hooks| Box::pin(async move {
+//!         Ok(input.to_uppercase())
+//!     }))),
+//!     vec![Box::new(ExactMatch::new())],
+//! )?;
+//! let completion = client.eval(EvalOpts::builder()
+//!             .name("uppercase-eval".to_string())
+//!             .source(cases.into())
+//!             .definition(definition.clone())
+//!             .build());
+//! let result = completion.await?;
+//!
+//! println!("Results: {:?}", result);
+//! # Ok(())
+//! # }
+//! ```
 
 mod blocking;
-// The local run executor in the next change is the first caller.
-#[allow(dead_code)]
 mod case_runner;
 mod definition;
 mod error;
+mod executor;
 mod into_scores;
+mod options;
+mod recorder;
+mod reporter;
+mod run;
 mod scorer;
+mod source;
+mod submission;
 mod task;
 mod types;
 
 pub use definition::EvalDefinition;
-pub use error::{CaseError, EvalConfigError, InvalidScore};
+pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure, InvalidScore};
 
 // Re-export public API
 pub use into_scores::IntoScores;
+pub use options::{EvalOpts, EvalOptsBuilder};
+pub use reporter::{
+    EvalReporter, JsonlReporter, ReportError, ReportStage, SilentReporter, TerminalReporter,
+};
+pub use run::run;
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
+pub use source::{CaseSource, SourceError};
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
-    Case, CaseBuilder, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs, ScorerArgsBuilder,
-    Scores, TaskHooks,
+    Case, CaseBuilder, EvalRecording, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs,
+    ScorerArgsBuilder, Scores, TaskHooks,
 };
