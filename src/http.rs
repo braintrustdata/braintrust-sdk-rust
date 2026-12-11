@@ -73,7 +73,10 @@ pub(crate) enum CaBundleConfig {
 
 impl CaBundleConfig {
     pub(crate) fn from_environment() -> Option<Self> {
-        std::env::var_os(CUSTOM_CA_BUNDLE_ENV).map(Self::Environment)
+        // A blank value is unset, like other Braintrust settings.
+        std::env::var_os(CUSTOM_CA_BUNDLE_ENV)
+            .filter(|pem| pem.to_str().is_none_or(|pem| !pem.trim().is_empty()))
+            .map(Self::Environment)
     }
 
     pub(crate) fn from_pem(contents: impl AsRef<[u8]>, source: impl Into<String>) -> Self {
