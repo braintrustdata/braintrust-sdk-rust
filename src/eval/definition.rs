@@ -61,7 +61,7 @@ where
     /// string label with a structured answer:
     ///
     /// ```
-    /// use braintrust_sdk_rust::eval::*;
+    /// use braintrust_sdk_rust::eval::{self, *};
     /// struct Answer { label: String, confidence: f64 }
     ///
     /// # fn main() -> anyhow::Result<()> {
@@ -77,7 +77,15 @@ where
     ///         },
     ///     ))],
     /// )?;
-    /// # let _ = definition;
+    /// let cases = vec![Case::builder().input("yes".to_string()).expected("YES".to_string()).build()];
+    /// let summary = futures::executor::block_on(eval::run(
+    ///     EvalOpts::builder().name("labels".into()).definition(definition)
+    ///         .source(cases.into()).quiet(true).build(),
+    /// ))?;
+    /// let result = &summary.results()[0];
+    /// assert_eq!(result.expected().map(String::as_str), Some("YES"));
+    /// assert_eq!(result.output().map(|answer| answer.confidence), Some(0.9));
+    /// assert_eq!(result.scores()[0].score(), Some(1.0));
     /// # Ok(())
     /// # }
     /// ```

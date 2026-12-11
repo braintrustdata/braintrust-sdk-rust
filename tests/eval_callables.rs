@@ -1,12 +1,17 @@
-use braintrust_sdk_rust::eval::{
-    scorer, task, EvalConfigError, EvalDefinition, ExactMatch, Score, Scorer, ScorerArgs, Scores,
-    SimpleFnTask, Task, TaskHooks,
+mod support;
+use braintrust_sdk_rust::{
+    eval::{
+        scorer, task, CaseSource, EvalConfigError, EvalDefinition, EvalOpts, ExactMatch, Score,
+        Scorer, ScorerArgs, Scores, SimpleFnTask, Task, TaskHooks,
+    },
+    BraintrustClient,
 };
 use futures::future::BoxFuture;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
+use support::MockServer;
 
 // No Clone, serde or equality implementations are needed to adapt callables.
 struct Input(usize);
@@ -127,6 +132,80 @@ async fn scorer_helpers_accept_borrowed_and_owned_names_and_captured_state() {
         );
     }
     assert_eq!(observed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn invalid_concurrency_and_names_fail_before_login_recording_or_source_access() {
+    let server = MockServer::start().await;
+    let client = BraintrustClient::builder()
+        .skip_login(true)
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build()
+        .await
+        .unwrap();
+
+    let accessed = Arc::new(AtomicBool::new(false));
+    // Variants with fields are non-exhaustive, so they are matched, not built.
+    type Expected = fn(&EvalConfigError) -> bool;
+    let cases: [(usize, Vec<&str>, Expected); 4] = [
+        (0, vec!["one"], |error| {
+            matches!(error, EvalConfigError::ZeroConcurrency)
+        }),
+        (1, vec![" \t"], |error| {
+            matches!(error, EvalConfigError::EmptyScorerName { index: 0, .. })
+        }),
+        (
+            1,
+            vec!["same", "same"],
+            |error| matches!(error, EvalConfigError::DuplicateScorerName { name, .. } if name == "same"),
+        ),
+        // Definitions may be built without scorers, but runs reject them.
+        (1, vec![], |error| {
+            matches!(error, EvalConfigError::NoScorers { .. })
+        }),
+    ];
+    for (concurrency, names, expected) in cases {
+        let scorers: Vec<Box<dyn Scorer<usize, usize>>> = names
+            .into_iter()
+            .map(|name| {
+                Box::new(scorer(name, |_args| Box::pin(async { Ok(vec![]) })))
+                    as Box<dyn Scorer<usize, usize>>
+            })
+            .collect();
+        let definition = EvalDefinition::new(
+            Box::new(SimpleFnTask::new(|input: &usize| Ok(*input))),
+            scorers,
+        );
+        if let Err(actual) = &definition {
+            assert!(expected(actual));
+            continue;
+        }
+        let opts = EvalOpts::builder()
+            .name("invalid".into())
+            .source(CaseSource::from_stream(futures::stream::poll_fn({
+                let accessed = accessed.clone();
+                move |_| {
+                    accessed.store(true, Ordering::SeqCst);
+                    panic!("invalid options must not read cases")
+                }
+            })))
+            .definition(definition.unwrap())
+            .max_concurrency(concurrency)
+            .quiet(true)
+            .build();
+        assert!(matches!(opts.validate(), Err(actual) if expected(&actual)));
+        let completion = client.eval(opts);
+        assert!(
+            completion.is_err(),
+            "configuration must fail before admission"
+        );
+        assert!(
+            matches!(completion.await, Err(error) if matches!(&error.failures()[0], braintrust_sdk_rust::eval::EvalRunFailure::Config(actual) if expected(actual)) && error.partial().is_none())
+        );
+    }
+    assert!(!accessed.load(Ordering::SeqCst));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[test]
