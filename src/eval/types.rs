@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 
-use super::CaseError;
+use super::{CaseError, DatasetVersionRef};
 use crate::SpanHandle;
 
 /// A single test case for evaluation: an input and an optional expected value.
@@ -209,6 +209,9 @@ pub struct EvalSummary<I, O, E = O> {
     pub(crate) successful_cases: usize,
     /// Cases with task/scorer errors, independently of recording status.
     pub(crate) failed_cases: usize,
+    /// Full dataset provenance captured before source consumption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dataset: Option<DatasetVersionRef>,
     /// Resolved recording target; absent for local runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) recording: Option<EvalRecording>,
@@ -486,6 +489,9 @@ impl<I, O, E> EvalSummary<I, O, E> {
     }
     pub fn failed_cases(&self) -> usize {
         self.failed_cases
+    }
+    pub fn dataset(&self) -> Option<&DatasetVersionRef> {
+        self.dataset.as_ref()
     }
     pub fn recording(&self) -> Option<&EvalRecording> {
         self.recording.as_ref()
