@@ -27,6 +27,9 @@ pub enum BraintrustError {
          with ExperimentLogOptions"
     )]
     LogMixedWithSpans,
+    /// The call carried an invalid score and was rejected before queuing.
+    #[error(transparent)]
+    InvalidScore(#[from] crate::InvalidScore),
 }
 
 pub type Result<T> = std::result::Result<T, BraintrustError>;
@@ -56,6 +59,9 @@ impl From<crate::ExecutionError> for BraintrustError {
 
 impl From<crate::WriteError> for BraintrustError {
     fn from(error: crate::WriteError) -> Self {
+        if let crate::WriteError::InvalidScore(invalid) = error {
+            return Self::InvalidScore(invalid);
+        }
         if let crate::WriteError::Delivery(cause) = &error {
             if let Some(Self::Api { status, message }) = cause.cause().downcast_ref::<Self>() {
                 return Self::Api {

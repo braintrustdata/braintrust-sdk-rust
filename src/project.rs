@@ -15,6 +15,22 @@ impl Project {
     pub fn name(&self) -> &str {
         &self.name
     }
+    /// Log feedback on a row of this project's logs, by its row ID, using the
+    /// logged-in credentials.
+    ///
+    /// Scores, expected and tags are merged into the row without changing its
+    /// span, root span or parents, and a comment is recorded as a comment on
+    /// it; see [`Feedback`](crate::Feedback). Feedback with an invalid score
+    /// or nothing to record is rejected when this is called, and nothing from
+    /// it is queued. Otherwise the completion resolves once all of its rows
+    /// are admitted together.
+    pub fn log_feedback(
+        &self,
+        id: &str,
+        feedback: crate::Feedback,
+    ) -> crate::Completion<(), crate::BraintrustError> {
+        self.client.log_project_feedback(&self.name, id, feedback)
+    }
     /// Wait for this handle's accepted project work, excluding sibling projects.
     #[must_use = "await or call blocking_wait to observe delivery"]
     pub fn flush(&self) -> crate::Completion<crate::FlushReport, crate::FlushError> {

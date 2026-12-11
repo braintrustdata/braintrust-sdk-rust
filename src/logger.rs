@@ -26,6 +26,7 @@ use backon::{ExponentialBuilder, Retryable};
 
 mod builder;
 mod facades;
+mod feedback;
 mod login_state;
 pub(crate) mod pending_auth;
 
@@ -333,11 +334,16 @@ impl BraintrustClient {
     /// Update an existing span using the output of `SpanHandle::export()`.
     ///
     /// Validation happens before queuing. The actual upload remains asynchronous.
+    /// An update with an invalid score is rejected when this is called with
+    /// [`BraintrustError::InvalidScore`], and nothing from it is queued.
     pub fn update_span(
         &self,
         exported: &str,
         event: crate::span::SpanLog,
     ) -> crate::Completion<(), BraintrustError> {
+        if let Err(invalid) = check_update_scores(exported, &event) {
+            return crate::Completion::rejected(self.reject_invalid_score(invalid).into());
+        }
         let mut reservation = match self.inner.pending_auth.reserve() {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
@@ -392,6 +398,8 @@ impl BraintrustClient {
     ///
     /// Validation and admission are performed before this method returns. The
     /// returned completion observes delivery even if it finishes before a flush.
+    /// An update with an invalid score returns [`BraintrustError::InvalidScore`]
+    /// and nothing from it is queued.
     pub fn update_span_with_credentials_tracked(
         &self,
         token: impl Into<String>,
@@ -399,12 +407,24 @@ impl BraintrustClient {
         exported: &str,
         event: crate::span::SpanLog,
     ) -> Result<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        if let Err(invalid) = check_update_scores(exported, &event) {
+            return Err(self.reject_invalid_score(invalid).into());
+        }
         self.inner
             .pending_auth
             .direct(|| {
                 self.update_span_internal(token.into(), org_id.into(), None, exported, event, None)
             })
             .unwrap_or_else(|| Err(pending_auth::closed()))
+    }
+
+    /// Report a write rejected for an invalid score to failure watches, such as
+    /// an enclosing [`Experiment::traced`](crate::Experiment::traced) call,
+    /// without reserving or queuing anything.
+    fn reject_invalid_score(&self, invalid: crate::InvalidScore) -> crate::WriteError {
+        let error = crate::WriteError::InvalidScore(invalid);
+        self.inner.queue.core.observation.reject(&error);
+        error
     }
 
     fn update_span_internal(
@@ -416,40 +436,10 @@ impl BraintrustClient {
         event: crate::span::SpanLog,
         capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
     ) -> Result<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
-        let components = SpanComponents::parse(exported)?;
-        let row_id = components.row_id.clone().ok_or_else(|| {
-            BraintrustError::InvalidConfig("Exported span must have a row_id".into())
-        })?;
+        let (components, row_id) = exported_row(exported)?;
 
-        if components.root_span_id.is_some() != components.span_id.is_some() {
-            return Err(BraintrustError::InvalidConfig(
-                "both root_span_id and span_id must be set, or neither".into(),
-            ));
-        }
-
-        if components.object_id.is_none() {
-            match components.object_type {
-                SpanObjectType::ProjectLogs => {
-                    if components.project_logs_identifier().is_none() {
-                        return Err(BraintrustError::InvalidConfig(
-                            "project-log compute_object_metadata_args must include project_id or project_name".into(),
-                        ));
-                    }
-                }
-                SpanObjectType::Experiment => {
-                    return Err(BraintrustError::InvalidConfig(
-                        "Exported experiment span must include object_id".into(),
-                    ));
-                }
-                SpanObjectType::PlaygroundLogs => {
-                    return Err(BraintrustError::InvalidConfig(
-                        "Exported playground span must include object_id".into(),
-                    ));
-                }
-            }
-        }
-
-        let span_id = components.span_id.clone().unwrap_or_else(|| row_id.clone());
+        // Without exported span ids the update leaves the row's trace identity alone.
+        let span_id = components.span_id.clone();
         let mut event_data = SpanEventData {
             input: event.input,
             output: event.output,
@@ -491,6 +481,7 @@ impl BraintrustClient {
             row_id,
             span_id,
             is_merge: true,
+            feedback: None,
             span_components: Some(components),
             org_id,
             org_name,
@@ -1109,14 +1100,16 @@ impl SpanSubmitter for BraintrustClient {
         self.submit_payload(credential, payload, parent_info, outcome)
     }
 
-    fn reserve_pending(&self) -> Result<Option<pending_auth::Reservation>> {
+    fn reserve_pending(&self, rows: usize) -> Result<Option<pending_auth::Reservation>> {
         let mut capacity = self
             .inner
             .queue
             .pending_capacity(self.inner.resource_org.as_deref());
-        if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
-            self.inner.queue.account_rejected(1, error);
-            return Err(BraintrustError::Background(error.to_string()));
+        for _ in 0..rows {
+            if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
+                self.inner.queue.account_rejected(rows, error);
+                return Err(BraintrustError::Background(error.to_string()));
+            }
         }
         let mut reservation = self.inner.pending_auth.reserve()?;
         reservation.set_capacity(capacity);
@@ -1136,12 +1129,28 @@ impl SpanSubmitter for BraintrustClient {
             .submit_reserved(credential, payload, parent_info, outcome, capacity)
     }
 
+    fn submit_group(
+        &self,
+        credential: Credential,
+        payloads: Vec<SpanPayload>,
+        parent_info: Option<ParentSpanInfo>,
+        capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        self.inner
+            .queue
+            .submit_group(credential, payloads, parent_info, capacity)
+    }
+
     fn tracks_pending(&self) -> bool {
         true
     }
 
     fn watch_failures(&self) -> Option<Arc<crate::log_queue::observation::FailureWatch>> {
         Some(self.inner.queue.core.observation.watch())
+    }
+
+    fn report_rejected(&self, error: &crate::WriteError) {
+        self.inner.queue.core.observation.reject(error);
     }
 
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
@@ -1365,6 +1374,28 @@ impl MutableSpanEvent {
     }
 }
 
+/// Check the scores an update would record: its own merged with any the
+/// exported span propagates, which take precedence. An exported span that does
+/// not parse is reported when the update is prepared.
+fn check_update_scores(
+    exported: &str,
+    event: &crate::span::SpanLog,
+) -> std::result::Result<(), crate::InvalidScore> {
+    event.check_scores()?;
+    let Some(propagated) = SpanComponents::parse(exported)
+        .ok()
+        .and_then(|components| components.propagated_event)
+    else {
+        return Ok(());
+    };
+    let mut combined = SpanEventData {
+        scores: event.scores.clone(),
+        ..Default::default()
+    };
+    combined.apply_propagated_event(&propagated);
+    crate::score::check_all(combined.scores.as_ref())
+}
+
 #[allow(dead_code)]
 fn numeric_map_to_value(map: &HashMap<String, f64>) -> Value {
     Value::Object(Map::from_iter(
@@ -1428,6 +1459,45 @@ fn parse_string_array(value: Value) -> Option<Vec<String>> {
         ),
         _ => None,
     }
+}
+
+/// Parse an exported span and check that it names a row and a destination,
+/// before anything is queued against it.
+fn exported_row(exported: &str) -> Result<(SpanComponents, String)> {
+    let components = SpanComponents::parse(exported)?;
+    let row_id = components
+        .row_id
+        .clone()
+        .ok_or_else(|| BraintrustError::InvalidConfig("Exported span must have a row_id".into()))?;
+
+    if components.root_span_id.is_some() != components.span_id.is_some() {
+        return Err(BraintrustError::InvalidConfig(
+            "both root_span_id and span_id must be set, or neither".into(),
+        ));
+    }
+
+    if components.object_id.is_none() {
+        match components.object_type {
+            SpanObjectType::ProjectLogs => {
+                if components.project_logs_identifier().is_none() {
+                    return Err(BraintrustError::InvalidConfig(
+                            "project-log compute_object_metadata_args must include project_id or project_name".into(),
+                        ));
+                }
+            }
+            SpanObjectType::Experiment => {
+                return Err(BraintrustError::InvalidConfig(
+                    "Exported experiment span must include object_id".into(),
+                ));
+            }
+            SpanObjectType::PlaygroundLogs => {
+                return Err(BraintrustError::InvalidConfig(
+                    "Exported playground span must include object_id".into(),
+                ));
+            }
+        }
+    }
+    Ok((components, row_id))
 }
 
 #[cfg(test)]
