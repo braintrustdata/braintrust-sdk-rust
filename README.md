@@ -161,8 +161,48 @@ See the [async](examples/eval_async.rs) and [sync](examples/eval_sync.rs) exampl
 ## REST API and usage metrics
 
 Typed endpoint requests are available through `braintrust_sdk_rust::api` and the
-standalone [API client crate](crates/braintrust-api-client/README.md). Provider
-responses can be inspected with `extract_openai_usage` and `extract_anthropic_usage`.
+standalone [API client crate](crates/braintrust-api-client/README.md).
+
+`extract_openai_usage` and `extract_anthropic_usage` read a provider response's
+`usage` object into `UsageMetrics`. Its accessors use the Braintrust metric
+names, such as `prompt_tokens`, `completion_tokens`, `tokens`,
+`prompt_cached_tokens` and `completion_reasoning_tokens`. A count the provider
+did not report is `None`, never 0. Anthropic's `prompt_tokens` and `tokens`
+include cache reads and writes. Anthropic cache writes are split into
+`prompt_cache_creation_5m_tokens` and `prompt_cache_creation_1h_tokens` when the
+response includes the per-TTL breakdown. Otherwise the total is in
+`prompt_cache_creation_tokens`.
+
+## Recording streamed LLM responses
+
+`wrap_stream_with_span` yields a provider stream's items unchanged and records
+them on an LLM span: the assembled output (one choice per `index`, with tool
+calls passed through as streamed), usage metrics, `time_to_first_token` measured
+from the span's start, `metadata.model` and `metadata.provider`. Items can be raw
+JSON values or typed SDK chunks that implement `Serialize`; a provider error's
+`Display` message becomes the span's error. Start the span before sending the
+request.
+
+```rust,no_run
+use braintrust_sdk_rust::{wrap_stream_with_span, SpanHandle, StreamRecording};
+use futures::{Stream, StreamExt};
+
+async fn forward<E: std::fmt::Display>(
+    span: SpanHandle,
+    chunks: impl Stream<Item = Result<serde_json::Value, E>>,
+) -> Result<(), E> {
+    let recording = StreamRecording::openai_chat_completions();
+    let mut stream = wrap_stream_with_span(chunks, span, recording);
+    while let Some(chunk) = stream.next().await {
+        let _chunk = chunk?; // Forward each chunk to the caller.
+    }
+    Ok(())
+}
+```
+
+For an OpenAI-compatible gateway, record its pricing provider with
+`StreamRecording::openai_chat_completions().with_provider("groq")`. Use
+`ChatCompletionAccumulator` to assemble chunks without a span.
 
 ## Preserving existing span provenance
 

@@ -716,6 +716,13 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         }
         completion
     }
+    /// The span's start time in seconds since the Unix epoch.
+    pub fn start_time(&self) -> Option<f64> {
+        self.inner
+            .lock()
+            .expect("span mutex should not be poisoned")
+            .start_time
+    }
     /// The chosen end time, including while final admission needs retrying.
     pub fn end_time(&self) -> Option<f64> {
         self.inner
@@ -1161,7 +1168,6 @@ pub(crate) fn epoch_secs() -> f64 {
 mod tests {
     use super::*;
     use crate::test_utils::{build_test_span, mock_span_builder};
-    use crate::types::{usage_metrics_to_map, UsageMetrics};
     use crate::ProjectLogsIdentifier;
     use serde_json::json;
 
@@ -1245,13 +1251,12 @@ mod tests {
         span.log(
             SpanLog::builder()
                 .metadata([("foo".to_string(), json!("bar"))].into_iter().collect())
-                .metrics(usage_metrics_to_map(UsageMetrics {
-                    prompt_tokens: Some(10),
-                    completion_tokens: Some(5),
-                    total_tokens: Some(15),
-                    reasoning_tokens: None,
-                    ..Default::default()
-                }))
+                .metrics(
+                    crate::extract_openai_usage(&json!({
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }))
+                    .to_metrics(),
+                )
                 .build(),
         );
         span.flush().await.expect("flush");

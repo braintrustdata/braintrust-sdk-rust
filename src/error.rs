@@ -17,8 +17,6 @@ pub enum BraintrustError {
     ChannelClosed,
     #[error("background task failed: {0}")]
     Background(String),
-    #[error("stream aggregation error: {0}")]
-    StreamAggregation(String),
     /// Top-level `Experiment::log` was called after
     /// spans were started on the experiment, and was rejected before queuing.
     #[error(

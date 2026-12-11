@@ -4,7 +4,6 @@ mod delivery;
 mod error;
 pub mod eval;
 mod experiments;
-mod extractors;
 mod http;
 mod internal;
 mod json_merge;
@@ -23,6 +22,7 @@ mod stream;
 #[cfg(test)]
 pub(crate) mod test_utils;
 mod types;
+mod usage;
 
 /// Generated client for the public Braintrust REST API.
 pub use braintrust_api_client as api;
@@ -42,7 +42,6 @@ pub use experiments::{
     ExportedExperiment, Feedback, FeedbackBuilder, GitMetadataCollect, GitMetadataField,
     GitMetadataSettings, MetricSummary, ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
-pub use extractors::{extract_anthropic_usage, extract_openai_usage};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, OrgInfo, DEFAULT_API_URL,
@@ -52,16 +51,13 @@ pub use logs3::{Logs3BatchUploader, Logs3UploadResult};
 pub use span::{SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginBuilder, SpanOriginEnvironment};
 pub use span_components::{project_logs_identifier, ProjectLogsIdentifier, SpanComponents};
 pub use stream::{
-    wrap_stream_with_span, BraintrustStream, ChatMessage, ChatMessageBuilder,
-    ChatMessageBuilderError, FinalizedStream, FinalizedStreamBuilder, FinalizedStreamBuilderError,
-    FunctionCall, FunctionCallBuilder, FunctionCallBuilderError, OutputChoice, OutputChoiceBuilder,
-    OutputChoiceBuilderError, StreamMetadata, StreamMetadataBuilder, StreamMetadataBuilderError,
-    ToolCall, ToolCallBuilder, ToolCallBuilderError,
+    wrap_stream_with_span, AccumulatedChatCompletion, AccumulatedChatCompletionBuilder,
+    ChatCompletionAccumulator, ChatMessage, ChatMessageBuilder, FunctionCall, FunctionCallBuilder,
+    MessageContent, OutputChoice, OutputChoiceBuilder, RecordedStream, StreamFormat,
+    StreamMetadata, StreamMetadataBuilder, StreamRecording, ToolCall, ToolCallBuilder,
 };
-pub use types::{
-    CompletionTokensDetails, InvalidSpanObjectType, ParentSpanInfo, PromptTokensDetails,
-    SpanObjectType, SpanType, Usage, UsageMetrics,
-};
+pub use types::{InvalidSpanObjectType, ParentSpanInfo, SpanObjectType, SpanType};
+pub use usage::{extract_anthropic_usage, extract_openai_usage, UsageMetrics};
 
 pub use runtime::ServiceRuntime;
 pub use service::{configure_service, ServiceConfig};
