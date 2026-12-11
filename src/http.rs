@@ -257,6 +257,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::TlsAcceptor;
@@ -329,7 +330,10 @@ cb0bfZ7fHHs=
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.key_pair.serialize_der(),
         ));
-        let server_config = ServerConfig::builder()
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("configure TLS protocol versions")
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der], private_key)
             .expect("configure TLS server");
