@@ -33,9 +33,7 @@ impl std::error::Error for ExperimentBuilderError {}
 
 /// Builder for creating experiments with lazy registration.
 ///
-/// Note: This builder uses `experiment_builder_with_credentials` naming to indicate
-/// that API credentials must be passed explicitly. This will be deprecated in favor
-/// of `experiment_builder()` once the login-flow branch lands.
+/// Create one through `BraintrustClient::experiment_builder()`.
 #[allow(private_bounds)]
 pub struct ExperimentBuilder<S: SpanSubmitter> {
     submitter: Arc<S>,

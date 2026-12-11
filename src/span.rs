@@ -185,6 +185,17 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         false
     }
 
+    /// Watch writes made through this submitter from now on, keeping the
+    /// first failure even after the write is gone from the queue.
+    fn watch_failures(&self) -> Option<Arc<crate::log_queue::observation::FailureWatch>> {
+        None
+    }
+
+    /// Client provenance defaults shared by every span factory.
+    fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
+        (None, None)
+    }
+
     /// Derive an independent delivery observer for a newly built resource.
     fn for_resource(self: Arc<Self>, _org_id: &str) -> Arc<Self> {
         self
@@ -350,6 +361,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         credential: Credential,
         org_id: impl Into<String>,
     ) -> Self {
+        let (environment, span_origin) = submitter.span_origin_defaults();
         Self {
             name: None,
             submitter,
@@ -361,10 +373,10 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             span_type: SpanType::default(),
             purpose: None,
             start_time_override: None,
-            environment: detected_environment(),
+            environment: environment.or_else(detected_environment),
             span_id_override: None,
             row_id_override: None,
-            span_origin: None,
+            span_origin,
             span_attributes_extra: HashMap::new(),
         }
     }
@@ -456,11 +468,6 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         self
     }
 
-    pub(crate) fn span_origin_environment(mut self, environment: SpanOriginEnvironment) -> Self {
-        self.environment = Some(environment);
-        self
-    }
-
     pub fn build(self) -> SpanHandle<S> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -525,6 +532,27 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
     }
 }
 
+/// A live span. Clones share one span: logging through any clone merges into the
+/// same row, and ending any clone ends it for all of them.
+///
+/// # Lifecycle
+///
+/// - A span ends only when [`SpanHandle::end`] is called. Dropping handles neither
+///   ends the span nor cancels writes it has already submitted, so a span whose
+///   handles are all dropped without `end` keeps its last logged data and has no
+///   end time.
+/// - `end` is idempotent. The first call fixes the end time and submits the final
+///   snapshot. Later calls observe that same write. Logging after `end` is ignored
+///   with a warning, and finishing a parent does not finish its children.
+/// - Each returned [`Completion`](crate::Completion) only observes an outcome.
+///   Dropping it does not cancel the accepted write.
+/// - Delivery failures reach whoever awaits the write's completion or a later
+///   `flush`. If the SDK runtime stops, pending completions report
+///   [`ExecutionError::WorkerLost`](crate::ExecutionError::WorkerLost) instead of
+///   waiting forever.
+///
+/// For a scope that always ends its root span, including when the callback
+/// panics, use [`Experiment::traced`](crate::Experiment::traced).
 #[allow(private_bounds)]
 pub struct SpanHandle<S: SpanSubmitter> {
     submitter: Arc<S>,

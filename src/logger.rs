@@ -179,12 +179,6 @@ impl BraintrustClient {
             if let Some(name) = state.org_name() {
                 builder = builder.org_name(name);
             }
-            if let Some(environment) = &client.inner.settings.environment {
-                builder = builder.span_origin_environment(environment.clone());
-            }
-            if let Some(span_origin) = &client.inner.settings.span_origin {
-                builder = builder.span_origin(span_origin.clone());
-            }
             if let Some(ref project) = client.inner.default_project {
                 builder = builder.project_name(project);
             }
@@ -249,12 +243,6 @@ impl BraintrustClient {
         let submitter = Arc::new(self.clone());
         let mut builder =
             crate::span::SpanBuilder::new_with_credential(submitter, credential, org_id);
-        if let Some(environment) = &self.inner.settings.environment {
-            builder = builder.span_origin_environment(environment.clone());
-        }
-        if let Some(span_origin) = &self.inner.settings.span_origin {
-            builder = builder.span_origin(span_origin.clone());
-        }
         if let Some(project) = &self.inner.default_project {
             builder = builder.project_name(project);
         }
@@ -271,7 +259,7 @@ impl BraintrustClient {
     ) -> crate::Completion<(), BraintrustError> {
         let mut reservation = match self.inner.pending_auth.reserve() {
             Ok(reservation) => reservation,
-            Err(error) => return pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let mut capacity = self
             .inner
@@ -280,7 +268,7 @@ impl BraintrustClient {
         if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
             self.inner.queue.account_rejected(1, error);
             reservation.reject(error);
-            return pending_auth::rejected(BraintrustError::Background(error.to_string()));
+            return crate::Completion::rejected(BraintrustError::Background(error.to_string()));
         }
         reservation.set_capacity(capacity);
         let client = self.clone();
@@ -304,10 +292,10 @@ impl BraintrustClient {
                 .org_id()
                 .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
                 Ok((api_key, org_id, login_state.org_name()))
-            }).await;
+            }).await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                let (api_key, org_id, org_name) = auth?;
+                let (api_key, org_id, org_name) = auth;
                 client
                     .update_span_internal(api_key, org_id, org_name, &exported, event, capacity)
                     .map(|write| vec![write])
@@ -728,7 +716,7 @@ impl BraintrustClient {
             })
             .unwrap_or_else(|| {
                 self.inner.queue.account_closed(1);
-                pending_auth::rejected(crate::EnqueueError::Closed.into())
+                crate::Completion::rejected(crate::EnqueueError::Closed.into())
             })
     }
 
@@ -743,7 +731,7 @@ impl BraintrustClient {
     ) -> crate::Completion<(), BraintrustError> {
         let mut reservation = match self.inner.pending_auth.reserve() {
             Ok(reservation) => reservation,
-            Err(error) => return pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let mut capacity = self
             .inner
@@ -754,7 +742,7 @@ impl BraintrustClient {
             if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
                 self.inner.queue.account_rejected(retained.len() + 1, error);
                 reservation.reject(error);
-                return pending_auth::rejected(BraintrustError::Background(error.to_string()));
+                return crate::Completion::rejected(BraintrustError::Background(error.to_string()));
             }
             retained.push(row);
         }
@@ -776,10 +764,10 @@ impl BraintrustClient {
                 .org_id()
                 .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
                 Ok((api_key, org_id, state.org_name()))
-            }).await;
+            }).await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                let (api_key, org_id, org_name) = auth?;
+                let (api_key, org_id, org_name) = auth;
                 Ok(client.inner.queue.submit_rows_tracked(
                     &api_key,
                     &org_id,
@@ -1016,6 +1004,17 @@ impl SpanSubmitter for BraintrustClient {
         true
     }
 
+    fn watch_failures(&self) -> Option<Arc<crate::log_queue::observation::FailureWatch>> {
+        Some(self.inner.queue.core.observation.watch())
+    }
+
+    fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
+        (
+            self.inner.settings.environment.clone(),
+            self.inner.settings.span_origin.clone(),
+        )
+    }
+
     fn for_resource(self: Arc<Self>, org_id: &str) -> Arc<Self> {
         // Use the shared login snapshot. Only a matching org may use its route.
         let mut scoped = self.scoped();
@@ -1037,8 +1036,7 @@ impl ExperimentRegistrar for BraintrustClient {
         token: &str,
         request: ExperimentRegisterRequest,
     ) -> Result<ExperimentRegisterResponse> {
-        // Experiment::traced runs its callback on the caller's task, but its
-        // registration request still uses the shared SDK runtime.
+        // Registration shares the selected SDK runtime and request scheduler.
         let handle = self.clone();
         let token = token.to_owned();
         crate::operation::submit(async move {

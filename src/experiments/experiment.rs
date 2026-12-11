@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::FutureExt;
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
-use uuid::Uuid;
 
 use crate::experiments::api::{
     BaseExperimentFetcher, ExperimentComparisonFetcher, ExperimentRegisterRequest,
@@ -48,7 +48,8 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) public: Option<bool>,
     pub(crate) update: Option<bool>,
     pub(crate) repo_info: Option<RepoInfo>,
-    pub(crate) lazy_metadata: Arc<OnceCell<ExperimentMetadata>>,
+    pub(crate) lazy_metadata:
+        Arc<OnceCell<Result<ExperimentMetadata, Arc<crate::BraintrustError>>>>,
     /// Last start time for sequential log() calls (stored as bits).
     pub(crate) last_start_time: Arc<AtomicU64>,
     /// Whether start_span() has been called (prevents mixing with log()).
@@ -105,6 +106,35 @@ impl Drop for Write {
     }
 }
 
+/// Options for `Experiment::log_with_options`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExperimentLogOptions {
+    allow_concurrent_with_spans: bool,
+}
+
+impl ExperimentLogOptions {
+    /// Allow top-level `log` on an experiment that has also started spans.
+    ///
+    /// Rarely needed: it lets separate code paths log rows directly while
+    /// others trace spans on the same experiment.
+    pub fn allow_concurrent_with_spans(mut self, allow: bool) -> Self {
+        self.allow_concurrent_with_spans = allow;
+        self
+    }
+}
+
+/// The text of a panic payload, for recording on the span the panic ended.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    match (
+        payload.downcast_ref::<&str>(),
+        payload.downcast_ref::<String>(),
+    ) {
+        (Some(message), _) => format!("callback panicked: {message}"),
+        (_, Some(message)) => format!("callback panicked: {message}"),
+        _ => "callback panicked".to_owned(),
+    }
+}
+
 impl<S: SpanSubmitter> Clone for Experiment<S> {
     fn clone(&self) -> Self {
         Self {
@@ -141,20 +171,28 @@ impl<
     ///
     /// Returns the span ID which can be used with `log_feedback()`.
     ///
-    /// # Panics
-    ///
-    /// Panics if `start_span()` has already been called on this experiment,
-    /// as mixing `log()` and `start_span()` is not supported.
+    /// An event is rejected when this is called, with
+    /// [`BraintrustError::LogMixedWithSpans`](crate::BraintrustError::LogMixedWithSpans)
+    /// and nothing queued, if [`start_span`](Self::start_span) or
+    /// [`traced`](Self::traced) was already called on this experiment. Log on
+    /// the span instead, or see [`Self::log_with_options`].
     pub fn log(&self, event: SpanLog) -> crate::Completion<String, crate::BraintrustError> {
-        if self.called_start_span.load(Ordering::Acquire) {
-            panic!(
-                "Cannot use log() after start_span() has been called. \
-                 Use start_span() consistently or log() consistently, but not both."
-            );
+        self.log_with_options(event, ExperimentLogOptions::default())
+    }
+
+    /// [`Self::log`] with options, such as
+    /// [`ExperimentLogOptions::allow_concurrent_with_spans`].
+    pub fn log_with_options(
+        &self,
+        event: SpanLog,
+        options: ExperimentLogOptions,
+    ) -> crate::Completion<String, crate::BraintrustError> {
+        if self.called_start_span.load(Ordering::Acquire) && !options.allow_concurrent_with_spans {
+            return crate::Completion::rejected(crate::BraintrustError::LogMixedWithSpans);
         }
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let write = self.writes.start();
@@ -211,7 +249,7 @@ impl<
     ) -> Result<ExperimentMetadata, crate::BraintrustError> {
         let prepare = async {
             write.0.wait(write.1).await;
-            Ok(self.ensure_registered().await)
+            self.ensure_registered().await
         };
         match reservation {
             Some(reservation) => reservation.wait(prepare).await,
@@ -226,19 +264,19 @@ impl<
     /// IDs are fresh by default; explicit IDs follow [`SpanBuilder::row_id`]'s
     /// new-span write semantics.
     ///
-    /// Use this for more control over span lifecycle. Once called,
-    /// you cannot use `log()` on this experiment.
+    /// Use this for more control over span lifecycle. Once called, `log()` on
+    /// this experiment is rejected unless it allows concurrent spans.
     #[must_use = "await or call blocking_wait to obtain the result"]
     pub fn start_span(&self) -> crate::Completion<SpanBuilder<S>, crate::BraintrustError> {
         self.called_start_span.store(true, Ordering::Release);
         let experiment = self.clone();
-        crate::operation::submit(async move { Ok(experiment.registered_span_builder().await) })
+        crate::operation::submit(async move { experiment.registered_span_builder().await })
     }
 
     /// Register the experiment and switch it to explicit spans.
-    async fn registered_span_builder(&self) -> SpanBuilder<S> {
+    async fn registered_span_builder(&self) -> crate::Result<SpanBuilder<S>> {
         self.called_start_span.store(true, Ordering::Release);
-        let metadata = self.ensure_registered().await;
+        let metadata = self.ensure_registered().await?;
         {
             let mut builder = SpanBuilder::new(
                 self.submitter.clone(),
@@ -252,7 +290,7 @@ impl<
             if let Some(org) = &self.org_name {
                 builder = builder.org_name(org.clone());
             }
-            builder
+            Ok(builder)
         }
     }
 
@@ -266,7 +304,7 @@ impl<
     ) -> crate::Completion<(), crate::BraintrustError> {
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let id = id.to_owned();
@@ -358,7 +396,7 @@ impl<
             // Flush all pending data first
             experiment.flush().await?;
 
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
 
             // Try to get base experiment for comparison
             let base_exp_id = experiment
@@ -458,13 +496,17 @@ impl<
 
     /// Get the experiment ID (after registration).
     pub fn experiment_id(&self) -> Option<String> {
-        self.lazy_metadata.get().map(|m| m.experiment_id.clone())
+        self.lazy_metadata
+            .get()
+            .and_then(|m| m.as_ref().ok())
+            .map(|m| m.experiment_id.clone())
     }
 
     /// Get the experiment name (after registration).
     pub fn experiment_name(&self) -> String {
         self.lazy_metadata
             .get()
+            .and_then(|m| m.as_ref().ok())
             .map(|m| m.experiment_name.clone())
             .unwrap_or_else(|| {
                 self.experiment_name
@@ -478,7 +520,7 @@ impl<
     pub fn project(&self) -> crate::Completion<ProjectMetadata, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             Ok(ProjectMetadata {
                 id: metadata.project_id.clone(),
                 name: experiment.project_name.clone(),
@@ -486,35 +528,119 @@ impl<
         })
     }
 
-    /// Execute a callback within a traced root span.
+    /// Start a traced callback immediately, in a root span named `root`. Use
+    /// [`Self::traced_with`] to name or otherwise configure the span.
     ///
-    /// The callback runs in the caller's task, so dropping the returned future
-    /// cancels it. When the callback returns, the span is ended and its data is
-    /// flushed. Flush errors are ignored, and a callback that panics leaves the
-    /// span open.
+    /// Awaiting observes the callback's result once its writes are delivered:
+    /// after the callback, `traced` flushes as [`Self::flush`] does, so the
+    /// root span and every other write through this experiment have been
+    /// sent, including child spans started with [`Self::start_span`]. It fails
+    /// if any of those writes failed while the callback ran, even one whose
+    /// completion the callback dropped or that failed before the callback
+    /// ended. A span built from a client or project handle belongs to that
+    /// handle even when its parent is the root, so flush that handle to wait
+    /// for it.
     ///
-    /// # Example
+    /// The callback receives a root span that `traced` always ends:
+    ///
+    /// - The callback's return value is passed through unchanged. An application
+    ///   error inside it is not inspected, so log it on the span if it should be
+    ///   recorded as the span's error.
+    /// - If the callback panics, the root span records the panic message as its
+    ///   error and ends, the experiment's writes are flushed, and then the panic
+    ///   resumes in whoever awaits the completion. A root span the callback
+    ///   already ended is finished, so it does not record the panic message.
+    /// - Dropping the completion does not cancel the callback or its writes.
+    /// - If the SDK runtime stops before the callback finishes, the completion
+    ///   reports [`ExecutionError::WorkerLost`](crate::ExecutionError::WorkerLost)
+    ///   and the root span is left without an end time.
     ///
     /// ```no_run
     /// use braintrust_sdk_rust::{Experiment, SpanLog};
     /// use serde_json::json;
-    /// # async fn example(experiment: &Experiment) {
-    /// let _result = experiment.traced(|span| async move {
+    /// # async fn example(experiment: &Experiment) -> anyhow::Result<()> {
+    /// let result = experiment.traced(|span| async move {
     ///     span.log(SpanLog::builder().input(json!({"x": 1})).build());
     ///     1
-    /// }).await;
+    /// }).await?;
+    /// assert_eq!(result, 1);
+    /// # Ok(())
     /// # }
     /// ```
-    pub async fn traced<F, Fut, R>(&self, callback: F) -> R
+    pub fn traced<F, Fut, R>(&self, callback: F) -> crate::Completion<R, crate::BraintrustError>
     where
-        F: FnOnce(SpanHandle<S>) -> Fut,
-        Fut: std::future::Future<Output = R>,
+        F: FnOnce(SpanHandle<S>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = R> + Send,
+        R: Send + 'static,
     {
-        let span = self.registered_span_builder().await.name("root").build();
-        let result = callback(span.clone()).await;
-        span.end();
-        let _ = span.flush().await;
-        result
+        self.traced_with(|span| span, callback)
+    }
+
+    /// [`Self::traced`], with the root span configured by `configure` before
+    /// it starts. The builder is the one [`Self::start_span`] returns, already
+    /// named `root`.
+    ///
+    /// ```no_run
+    /// use braintrust_sdk_rust::{Experiment, SpanType};
+    /// # async fn example(experiment: &Experiment) -> anyhow::Result<()> {
+    /// let result = experiment
+    ///     .traced_with(
+    ///         |span| span.name("checkout").span_type(SpanType::Task),
+    ///         |_span| async move { 1 },
+    ///     )
+    ///     .await?;
+    /// assert_eq!(result, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn traced_with<C, F, Fut, R>(
+        &self,
+        configure: C,
+        callback: F,
+    ) -> crate::Completion<R, crate::BraintrustError>
+    where
+        C: FnOnce(SpanBuilder<S>) -> SpanBuilder<S> + Send + 'static,
+        F: FnOnce(SpanHandle<S>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = R> + Send,
+        R: Send + 'static,
+    {
+        // Reject top-level logs from the call, as `start_span` does, rather
+        // than once the operation starts.
+        self.called_start_span.store(true, Ordering::Release);
+        let experiment = self.clone();
+        crate::operation::submit(async move {
+            let builder = experiment.registered_span_builder().await?.name("root");
+            let span = configure(builder).build();
+            let root = span.clone();
+            // Keep failures of writes that finish before the flush below starts.
+            let failures = experiment.submitter.watch_failures();
+            let result = std::panic::AssertUnwindSafe(async move { callback(root).await })
+                .catch_unwind()
+                .await;
+            if let Err(payload) = &result {
+                span.log(
+                    SpanLog::builder()
+                        .error(serde_json::json!(panic_message(payload.as_ref())))
+                        .build(),
+                );
+            }
+            let end = span.end();
+            // Capture all accepted experiment writes before awaiting delivery, and
+            // drain them even if the root's final write fails.
+            let flushed = experiment.flush().await;
+            let result = match result {
+                Ok(result) => result,
+                // The span and its writes are finished; the operation re-raises
+                // the panic for whoever awaits this completion.
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            end.await?;
+            flushed?;
+            if let Some(error) = failures.and_then(|failures| failures.error()) {
+                return Err(error.into());
+            }
+            Ok(result)
+        })
     }
 
     /// Update an existing span by ID, merging new data with existing data.
@@ -528,7 +654,7 @@ impl<
     ) -> crate::Completion<(), crate::BraintrustError> {
         let reservation = match self.submitter.reserve_pending() {
             Ok(reservation) => reservation,
-            Err(error) => return crate::logger::pending_auth::rejected(error),
+            Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
         let id = id.to_owned();
@@ -602,7 +728,7 @@ impl<
     ) -> crate::Completion<Option<BaseExperimentInfo>, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             experiment
                 .submitter
                 .fetch_base_experiment(&experiment.token, &metadata.experiment_id)
@@ -618,7 +744,7 @@ impl<
     pub fn export(&self) -> crate::Completion<ExportedExperiment, crate::BraintrustError> {
         let experiment = self.clone();
         crate::operation::submit(async move {
-            let metadata = experiment.ensure_registered().await;
+            let metadata = experiment.ensure_registered().await?;
             Ok(ExportedExperiment {
                 object_type: "experiment".to_string(),
                 object_id: metadata.experiment_id.clone(),
@@ -627,9 +753,8 @@ impl<
     }
 
     /// Ensure the experiment is registered, returning cached metadata.
-    pub(crate) async fn ensure_registered(&self) -> ExperimentMetadata {
-        // A failure is cached as a placeholder too, as on main: registering
-        // again after an ambiguous failure could create a second experiment.
+    pub(crate) async fn ensure_registered(&self) -> crate::Result<ExperimentMetadata> {
+        // Cache failures too: retrying an ambiguous registration could create duplicates.
         self.lazy_metadata
             .get_or_init(|| async {
                 let mut request =
@@ -653,31 +778,19 @@ impl<
                     value
                 });
 
-                match self
-                    .submitter
+                self.submitter
                     .register_experiment(&self.token, request)
                     .await
-                {
-                    Ok(response) => ExperimentMetadata {
+                    .map(|response| ExperimentMetadata {
                         project_id: response.project.id,
                         experiment_id: response.experiment.id,
                         experiment_name: response.experiment.name,
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "experiment registration failed");
-                        ExperimentMetadata {
-                            project_id: String::new(),
-                            experiment_id: Uuid::new_v4().to_string(),
-                            experiment_name: self
-                                .experiment_name
-                                .clone()
-                                .unwrap_or_else(|| "unnamed".into()),
-                        }
-                    }
-                }
+                    })
+                    .map_err(Arc::new)
             })
             .await
             .clone()
+            .map_err(crate::BraintrustError::Resource)
     }
 
     /// Create an internal span for log() calls.
@@ -706,5 +819,124 @@ impl<
         }
 
         builder.build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BraintrustClient, TokenProvider};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, Notify, Semaphore};
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn traced_waits_for_child_delivery_and_reports_child_failure() {
+        struct GatedToken {
+            entered: Notify,
+            release: Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl TokenProvider for GatedToken {
+            async fn token(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+                self.entered.notify_one();
+                self.release.acquire().await?.forget();
+                Ok("child-token".into())
+            }
+        }
+
+        for (fail_root, fail_child) in [(false, false), (false, true), (true, false)] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/experiment/register"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "project": {"id": "project", "name": "project"},
+                    "experiment": {"id": "experiment", "name": "experiment"}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/logs3"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            if fail_root || fail_child {
+                let token = if fail_root {
+                    "root-token"
+                } else {
+                    "child-token"
+                };
+                Mock::given(method("POST"))
+                    .and(path("/logs3"))
+                    .and(header("authorization", format!("Bearer {token}")))
+                    .respond_with(ResponseTemplate::new(400).set_body_string("write rejected"))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            let client = BraintrustClient::builder()
+                .skip_login(true)
+                .api_url(server.uri())
+                .app_url(server.uri())
+                .build()
+                .await
+                .unwrap();
+            let experiment = client
+                .experiment_builder_with_credentials("root-token", "org")
+                .project_name("project")
+                .build()
+                .unwrap();
+            let gate = Arc::new(GatedToken {
+                entered: Notify::new(),
+                release: Semaphore::new(0),
+            });
+            let child_gate = gate.clone();
+            // A child in the experiment's scope, as `start_span` creates, but with
+            // separate credentials so its preparation can stall without delaying
+            // the root batch. No public builder sets other credentials in this
+            // scope, so the test uses the experiment's submitter directly.
+            let submitter = experiment.submitter.clone();
+            let (root_sender, root_receiver) = oneshot::channel();
+            let mut traced = experiment.traced(move |root| async move {
+                let child = submitter
+                    .span_builder_with_token_provider(child_gate, "org")
+                    .parent_info(root.export().unwrap().to_parent_span_info().unwrap())
+                    .name("child")
+                    .build();
+                drop(child.end());
+                assert!(root_sender.send(root).is_ok());
+                42
+            });
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            let root = root_receiver.await.unwrap();
+            let root_result = tokio::time::timeout(Duration::from_secs(5), root.end())
+                .await
+                .unwrap();
+            assert_eq!(root_result.is_err(), fail_root);
+            let premature = tokio::time::timeout(Duration::from_millis(100), &mut traced).await;
+            gate.release.add_permits(1);
+            let returned_early = premature.is_ok();
+            let result = match premature {
+                Ok(result) => result,
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), traced)
+                    .await
+                    .unwrap(),
+            };
+            // Drain the gated write even when running against the broken implementation.
+            let _ = experiment.flush().await;
+            assert!(
+                !returned_early,
+                "traced returned before its child was delivered"
+            );
+            assert_eq!(result.is_err(), fail_root || fail_child);
+            if !fail_root && !fail_child {
+                assert_eq!(result.unwrap(), 42);
+            }
+        }
     }
 }

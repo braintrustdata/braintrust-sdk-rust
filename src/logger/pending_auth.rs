@@ -174,15 +174,29 @@ impl PendingAuth {
 }
 
 impl Reservation {
+    /// Wait for `prepare`, such as login or registration. If it fails, the
+    /// write fails with the same error, and flushes that cover it report it.
     pub(crate) async fn wait<T>(
         &self,
         prepare: impl std::future::Future<Output = Result<T, BraintrustError>>,
     ) -> Result<T, BraintrustError> {
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = self.scope.aborted() => Err(ExecutionError::TimedOut.into()),
+            _ = self.scope.aborted() => return Err(ExecutionError::TimedOut.into()),
             result = prepare => result,
+        };
+        if let Err(error) = &result {
+            self.fail(error);
         }
+        result
+    }
+
+    fn fail(&self, error: &BraintrustError) {
+        let pending = self.scope.shared.lock().unwrap().pending.remove(&self.id);
+        if let Some((_, pending)) = pending {
+            let _ = pending.sender.send(Err(delivery_failure(error)));
+        }
+        self.scope.cancelled.notify_waiters();
     }
 
     pub(super) fn reject(self, error: EnqueueError) {
@@ -249,18 +263,7 @@ impl Reservation {
                 })
             }
             Err(error) => {
-                let failure = match &error {
-                    BraintrustError::Api { status, message } => BraintrustError::Api {
-                        status: *status,
-                        message: message.clone(),
-                    }
-                    .into(),
-                    error => anyhow::anyhow!(error.to_string()),
-                };
-                let _ = sender.send(Err(FlushError::Delivery(FlushFailure {
-                    failed: 1,
-                    cause: Arc::new(DeliveryError { source: failure }),
-                })));
+                let _ = sender.send(Err(delivery_failure(&error)));
                 Err(error)
             }
         }
@@ -274,10 +277,25 @@ impl Drop for Reservation {
     }
 }
 
-pub(crate) fn rejected<T, E>(error: E) -> Completion<T, E> {
-    let (_, mut completion) = Completion::pair();
-    completion.record_issuance(Err(error));
-    completion
+/// Report a write that failed before it reached the queue. API failures keep
+/// their status, including a shared failure such as an experiment's registration.
+fn delivery_failure(error: &BraintrustError) -> FlushError {
+    let mut root = error;
+    while let BraintrustError::Resource(inner) = root {
+        root = inner;
+    }
+    let source = match root {
+        BraintrustError::Api { status, message } => BraintrustError::Api {
+            status: *status,
+            message: message.clone(),
+        }
+        .into(),
+        _ => anyhow::anyhow!(error.to_string()),
+    };
+    FlushError::Delivery(FlushFailure {
+        failed: 1,
+        cause: Arc::new(DeliveryError { source }),
+    })
 }
 
 pub(super) fn closed() -> BraintrustError {
@@ -332,6 +350,30 @@ pub(super) async fn join(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_preparation_is_reported_to_existing_snapshot() {
+        let pending = Arc::new(PendingAuth::default());
+        let reservation = pending.reserve().unwrap();
+        let (barrier, receipts) =
+            pending.snapshot(false, |_| Completion::finished(Ok(FlushReport::default())));
+        let registration = Arc::new(BraintrustError::Api {
+            status: 403,
+            message: "denied".into(),
+        });
+        let prepared = reservation
+            .wait(async { Err::<(), _>(BraintrustError::Resource(registration)) })
+            .await;
+        assert!(matches!(prepared, Err(BraintrustError::Resource(_))));
+        drop(reservation);
+        let Err(FlushError::Delivery(failure)) = join(barrier, receipts).await else {
+            panic!("the snapshot must report the failed write");
+        };
+        assert!(matches!(
+            failure.cause().cause().downcast_ref::<BraintrustError>(),
+            Some(BraintrustError::Api { status: 403, .. })
+        ));
+    }
 
     #[tokio::test]
     async fn rejected_reservation_is_reported_to_existing_snapshot() {
