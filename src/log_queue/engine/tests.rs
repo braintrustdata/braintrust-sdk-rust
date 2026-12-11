@@ -844,9 +844,7 @@ async fn feedback_rows_are_never_merged_into_queued_rows_for_the_same_id() {
                 credential: Credential::token_value("token".into()),
                 item: crate::log_queue::submission::QueuedItem::Span {
                     payload,
-                    parent_info: Some(crate::ParentSpanInfo::ProjectLogs {
-                        object_id: "project".into(),
-                    }),
+                    parent_info: Some(crate::ParentSpanInfo::project_logs("project")),
                 },
             },
         );
@@ -887,9 +885,7 @@ fn feedback_commands(feedback: crate::Feedback) -> Vec<SubmitCommand> {
             credential: Credential::token_value("token".into()),
             item: crate::log_queue::submission::QueuedItem::Span {
                 payload,
-                parent_info: Some(crate::ParentSpanInfo::ProjectLogs {
-                    object_id: "project".into(),
-                }),
+                parent_info: Some(crate::ParentSpanInfo::project_logs("project")),
             },
         })
         .collect()

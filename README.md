@@ -288,8 +288,11 @@ evaluations.flush().await?;
 # }
 ```
 
-A project handle's `flush()` waits for writes through that handle. Flushing its
-client also covers writes through the client's project handles.
+Spans, experiments and datasets built from a project handle default to that
+project. A project handle's `flush()` waits for writes through that handle.
+Flushing its client also covers writes through the client's project handles.
+Client operations that have no project-scoped form, such as `log_rows` or
+`update_span`, stay on the client, and the client's `flush()` covers them.
 
 ## Service configuration
 

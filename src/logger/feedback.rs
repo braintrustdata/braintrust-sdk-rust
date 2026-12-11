@@ -38,9 +38,7 @@ impl BraintrustClient {
         id: &crate::RowId,
         feedback: Feedback,
     ) -> crate::Completion<(), BraintrustError> {
-        let parent = ParentSpanInfo::ProjectName {
-            project_name: project_name.to_owned(),
-        };
+        let parent = ParentSpanInfo::project_logs_by_name(project_name);
         self.submit_feedback(feedback, id.clone(), None, Some(parent))
     }
 

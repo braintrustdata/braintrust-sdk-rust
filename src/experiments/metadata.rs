@@ -189,6 +189,7 @@ pub struct GitMetadataSettings {
 /// The default is [`Self::None`]: with no caller option and no organization
 /// policy, no git metadata is collected.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum GitMetadataCollect {
     /// Collect all available git metadata.
     All,
@@ -201,6 +202,7 @@ pub enum GitMetadataCollect {
 
 /// Individual git metadata fields that can be collected.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum GitMetadataField {
     /// Git commit SHA.
     Commit,

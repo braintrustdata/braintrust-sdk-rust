@@ -328,18 +328,19 @@ async fn spans_reject_invalid_scores_inherited_from_their_parent() {
     let client = client(&server);
     let span = client
         .span_builder_with_credentials("token", "org-id")
-        .parent_info(braintrust_sdk_rust::ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-id".into()),
-            compute_object_metadata_args: None,
-            span_id: "parent-span".parse().unwrap(),
-            root_span_id: "root-span".parse().unwrap(),
-            span_parents: None,
-            propagated_event: Some(serde_json::Map::from_iter([(
+        .parent_info(
+            braintrust_sdk_rust::ParentSpanInfo::span(
+                SpanObjectType::ProjectLogs,
+                "parent-span".parse().unwrap(),
+                "root-span".parse().unwrap(),
+            )
+            .object_id("proj-id")
+            .propagated_event(serde_json::Map::from_iter([(
                 "scores".to_string(),
                 json!({"accuracy": 2.0}),
-            )])),
-        })
+            )]))
+            .build(),
+        )
         .build();
     // The inherited score would overwrite this valid one in every snapshot.
     match span

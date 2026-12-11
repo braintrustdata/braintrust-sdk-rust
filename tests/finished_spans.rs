@@ -24,9 +24,7 @@ async fn client(server: &MockServer) -> BraintrustClient {
 fn span(client: &BraintrustClient) -> SpanHandle {
     client
         .span_builder_with_credentials("token", "org")
-        .parent_info(ParentSpanInfo::ProjectLogs {
-            object_id: "project".into(),
-        })
+        .parent_info(ParentSpanInfo::project_logs("project"))
         .build()
 }
 async fn delivery_error(

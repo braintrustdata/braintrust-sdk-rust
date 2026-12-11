@@ -1,7 +1,9 @@
 //! Span routing and construction of logs3 rows.
 use super::{core::QueueSettings, observation::DeliveryError};
 use crate::span_components::{project_logs_identifier, ProjectLogsIdentifier};
-use crate::types::{LogDestination, Logs3Row, ParentSpanInfo, SpanObjectType, SpanPayload};
+use crate::types::{
+    LogDestination, Logs3Row, ParentSpanInfo, ParentSpanRepr, SpanObjectType, SpanPayload,
+};
 use anyhow::{anyhow, Result};
 use tokio::sync::OnceCell;
 
@@ -53,8 +55,8 @@ impl SpanRoute {
                 )?,
             });
         }
-        let destination = match parent {
-            Some(ParentSpanInfo::FullSpan {
+        let destination = match parent.map(ParentSpanInfo::repr) {
+            Some(ParentSpanRepr::FullSpan {
                 object_type,
                 object_id,
                 compute_object_metadata_args,
@@ -64,19 +66,19 @@ impl SpanRoute {
                 object_id.as_deref(),
                 compute_object_metadata_args.as_ref(),
             )?,
-            Some(ParentSpanInfo::Experiment { object_id }) => {
+            Some(ParentSpanRepr::Experiment { object_id }) => {
                 Destination::Known(LogDestination::experiment(object_id))
             }
-            Some(ParentSpanInfo::Dataset { object_id }) => {
+            Some(ParentSpanRepr::Dataset { object_id }) => {
                 Destination::Known(LogDestination::dataset(object_id))
             }
-            Some(ParentSpanInfo::ProjectLogs { object_id }) => {
+            Some(ParentSpanRepr::ProjectLogs { object_id }) => {
                 Destination::Known(LogDestination::project_logs(object_id))
             }
-            Some(ParentSpanInfo::PlaygroundLogs { object_id }) => {
+            Some(ParentSpanRepr::PlaygroundLogs { object_id }) => {
                 Destination::Known(LogDestination::playground_logs(object_id))
             }
-            Some(ParentSpanInfo::ProjectName { project_name }) => {
+            Some(ParentSpanRepr::ProjectName { project_name }) => {
                 Destination::ProjectName(project_name.clone())
             }
             None => Destination::ProjectName(payload.project_name.clone().ok_or_else(|| {
@@ -260,15 +262,13 @@ mod tests {
     }
 
     fn parent(metadata: serde_json::Value) -> ParentSpanInfo {
-        ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: None,
-            compute_object_metadata_args: Some(metadata.as_object().unwrap().clone()),
-            span_id: "parent".parse().unwrap(),
-            root_span_id: "root".parse().unwrap(),
-            span_parents: None,
-            propagated_event: None,
-        }
+        ParentSpanInfo::span(
+            SpanObjectType::ProjectLogs,
+            "parent".parse().unwrap(),
+            "root".parse().unwrap(),
+        )
+        .compute_object_metadata_args(metadata.as_object().unwrap().clone())
+        .build()
     }
 
     #[test]

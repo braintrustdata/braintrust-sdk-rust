@@ -256,9 +256,7 @@ impl<
                 self.token.clone(),
                 self.org_id.clone(),
             )
-            .parent_info(ParentSpanInfo::Experiment {
-                object_id: metadata.experiment_id.clone(),
-            })
+            .parent_info(ParentSpanInfo::experiment(metadata.experiment_id.clone()))
             .default_root_type(SpanType::Eval);
             if let Some(org) = &self.org_name {
                 builder = builder.org_name(org.clone());
@@ -309,9 +307,7 @@ impl<
             crate::feedback::publish(&*experiment.submitter, reservation, || {
                 Ok((
                     Credential::token_value(experiment.token.clone()),
-                    Some(ParentSpanInfo::Experiment {
-                        object_id: metadata.experiment_id,
-                    }),
+                    Some(ParentSpanInfo::experiment(metadata.experiment_id)),
                     feedback.into_payloads(target),
                 ))
             })
@@ -634,9 +630,7 @@ impl<
                 extra: HashMap::new(),
             };
 
-            let parent_info = ParentSpanInfo::Experiment {
-                object_id: metadata.experiment_id.clone(),
-            };
+            let parent_info = ParentSpanInfo::experiment(metadata.experiment_id.clone());
 
             let credential = Credential::token_value(experiment.token.clone());
             if let Some(reservation) = reservation {
@@ -745,11 +739,9 @@ impl<
         metadata: &ExperimentMetadata,
         start_time: f64,
     ) -> SpanHandle<S> {
-        let parent_info = ParentSpanInfo::Experiment {
-            object_id: metadata.experiment_id.clone(),
-        };
+        let parent_info = ParentSpanInfo::experiment(metadata.experiment_id.clone());
 
-        // Note: When using ParentSpanInfo::Experiment, we don't need project_name
+        // Note: When using ParentSpanInfo::experiment, we don't need project_name
         // because the destination is determined by the experiment_id.
         let mut builder = SpanBuilder::new(
             Arc::clone(&self.submitter),

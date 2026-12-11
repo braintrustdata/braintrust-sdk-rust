@@ -63,17 +63,12 @@ async fn github_actions_child() {
         .build();
     span.log(SpanLog::builder().name("normal").build());
     span.flush().await.unwrap();
-    let exported = SpanComponents {
-        object_type: SpanObjectType::ProjectLogs,
-        object_id: Some("project".into()),
-        compute_object_metadata_args: None,
-        row_id: Some("row".into()),
-        span_id: Some("span".into()),
-        root_span_id: Some("root".into()),
-        span_parents: None,
-        propagated_event: None,
-    }
-    .to_str();
+    let mut exported = SpanComponents::new(SpanObjectType::ProjectLogs);
+    exported.object_id = Some("project".into());
+    exported.row_id = Some("row".parse().unwrap());
+    exported.span_id = Some("span".parse().unwrap());
+    exported.root_span_id = Some("root".parse().unwrap());
+    let exported = exported.to_str();
     client
         .update_span_with_credentials(
             "token",

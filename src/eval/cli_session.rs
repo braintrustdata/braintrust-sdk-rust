@@ -24,12 +24,14 @@ pub enum BtInitError {
     #[error("invalid BT_EVAL_FILTER_PARSED: {0}")]
     Filters(#[source] serde_json::Error),
     #[error("invalid pattern in CLI filter {index}: {source}")]
+    #[non_exhaustive]
     FilterPattern {
         index: usize,
         #[source]
         source: regex::Error,
     },
     #[error("failed to connect to CLI SSE {transport}: {source}")]
+    #[non_exhaustive]
     Sse {
         transport: &'static str,
         #[source]
@@ -41,6 +43,7 @@ pub enum BtInitError {
 #[non_exhaustive]
 pub enum BtEvalError<I, O, E = O> {
     Run(EvalRunError<I, O, E>),
+    #[non_exhaustive]
     CaseFailures {
         summary: Box<EvalSummary<I, O, E>>,
     },
