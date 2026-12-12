@@ -17,6 +17,12 @@ use crate::span::SpanSubmitter;
 pub enum ExperimentBuilderError {
     /// Project name is required but was not provided.
     MissingProjectName,
+    /// An experiment tag was given more than once.
+    #[non_exhaustive]
+    DuplicateTag {
+        /// The repeated tag.
+        tag: String,
+    },
 }
 
 impl fmt::Display for ExperimentBuilderError {
@@ -25,6 +31,7 @@ impl fmt::Display for ExperimentBuilderError {
             Self::MissingProjectName => {
                 write!(f, "project_name is required but was not provided")
             }
+            Self::DuplicateTag { tag } => write!(f, "duplicate experiment tag: {tag}"),
         }
     }
 }
@@ -45,6 +52,7 @@ pub struct ExperimentBuilder<S: SpanSubmitter> {
     description: Option<String>,
     base_experiment: Option<String>,
     metadata: Option<Map<String, Value>>,
+    tags: Option<Vec<String>>,
     public: Option<bool>,
     update: Option<bool>,
     repo_info: Option<RepoInfo>,
@@ -62,6 +70,7 @@ impl<S: SpanSubmitter> Clone for ExperimentBuilder<S> {
             description: self.description.clone(),
             base_experiment: self.base_experiment.clone(),
             metadata: self.metadata.clone(),
+            tags: self.tags.clone(),
             public: self.public,
             update: self.update,
             repo_info: self.repo_info.clone(),
@@ -87,6 +96,7 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
             description: None,
             base_experiment: None,
             metadata: None,
+            tags: None,
             public: None,
             update: None,
             repo_info: None,
@@ -137,6 +147,20 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
         self
     }
 
+    /// Set the experiment's tags, replacing any set before.
+    ///
+    /// Tags must be unique; [`build`](Self::build) rejects a repeated tag.
+    pub fn tags(mut self, tags: Vec<String>) -> Self {
+        self.tags = Some(tags);
+        self
+    }
+
+    /// Add a single experiment tag.
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.tags.get_or_insert_with(Vec::new).push(tag.into());
+        self
+    }
+
     /// Set whether the experiment is public.
     pub fn public(mut self, public: bool) -> Self {
         self.public = Some(public);
@@ -161,11 +185,18 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
         self
     }
 
-    /// Build the experiment. Returns an error if required fields are missing.
+    /// Build the experiment. Returns an error if required fields are missing
+    /// or a tag is repeated.
     pub fn build(self) -> std::result::Result<Experiment<S>, ExperimentBuilderError> {
         let project_name = self
             .project_name
             .ok_or(ExperimentBuilderError::MissingProjectName)?;
+        if let Some(tags) = &self.tags {
+            let mut seen = std::collections::HashSet::with_capacity(tags.len());
+            if let Some(tag) = tags.iter().find(|tag| !seen.insert(tag.as_str())) {
+                return Err(ExperimentBuilderError::DuplicateTag { tag: tag.clone() });
+            }
+        }
 
         Ok(Experiment {
             submitter: self.submitter.for_resource(&self.org_id),
@@ -177,6 +208,7 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
             description: self.description,
             base_experiment: self.base_experiment,
             metadata: self.metadata,
+            tags: self.tags,
             public: self.public,
             update: self.update,
             repo_info: self.repo_info,

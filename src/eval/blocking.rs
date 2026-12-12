@@ -1,20 +1,57 @@
 //! Isolate user callbacks from delivery encoding, DNS, and other runtime work.
+use std::future::Future;
+
+tokio::task_local! {
+    /// Set while driving an evaluation started from a synchronous callback.
+    static NESTED: bool;
+}
+
+/// Drive an evaluation, noting whether it was started from a synchronous
+/// evaluation callback. That callback may hold a blocking pool thread while
+/// it waits for this evaluation, so this evaluation's own synchronous
+/// callbacks each get a dedicated thread instead of waiting for the pool.
+/// Call this where the evaluation is started, on the caller's thread.
+pub(crate) fn scope<F: Future>(evaluation: F) -> impl Future<Output = F::Output> {
+    NESTED.scope(crate::completion::blocking_waits_allowed(), evaluation)
+}
+
 pub(crate) async fn invoke<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     let runtime = crate::runtime::handle()?;
-    // Dropping the task cancels queued work. Running closures retain their owned
-    // data until they return; synchronous application code cannot be interrupted.
-    ::blocking::unblock(move || {
+    let call = move || {
         let _entered = runtime.enter();
-        // This pool never drives the runtime, so the callback may wait for SDK
-        // completions even though the runtime's context is entered.
+        // This thread never drives the runtime, so the callback may wait for
+        // SDK completions even though the runtime's context is entered.
         crate::completion::allow_blocking_waits(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
         })
-    })
-    .await
-    .map_err(panicked)?
+    };
+    // Dropping the task cancels work still queued for the pool. Running
+    // closures retain their owned data until they return; synchronous
+    // application code cannot be interrupted.
+    let called = if NESTED.try_with(|nested| *nested).unwrap_or(false) {
+        dedicated(call).await?
+    } else {
+        ::blocking::unblock(call).await
+    };
+    called.map_err(panicked)?
+}
+
+/// Run `call` on a new thread, which starts at once rather than waiting for
+/// a pool thread.
+async fn dedicated<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("braintrust-eval-callback".into())
+        .spawn(move || {
+            let _ = sender.send(call());
+        })?;
+    receiver
+        .await
+        .map_err(|_| anyhow::anyhow!("evaluation callback thread ended without a result"))
 }
 
 /// Run an async callback, turning a panic while creating or polling its
@@ -106,6 +143,63 @@ mod tests {
         .await
         .unwrap_err();
         assert!(polled.to_string().contains("while polling"));
+    }
+
+    #[test]
+    fn an_evaluation_started_from_a_synchronous_callback_finishes_with_one_pool_thread() {
+        // Limit the ecosystem pool in an isolated process, as below.
+        if std::env::var_os("BT_EVAL_NESTED_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "eval::blocking::tests::an_evaluation_started_from_a_synchronous_callback_finishes_with_one_pool_thread", "--nocapture"])
+                .env("BT_EVAL_NESTED_CHILD", "1")
+                .env("BLOCKING_MAX_THREADS", "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use crate::eval::{Case, EvalDefinition, EvalOpts, SyncFnTask, TaskHooks};
+        fn options(task: impl crate::eval::Task<usize, usize> + 'static) -> EvalOpts<usize, usize> {
+            EvalOpts::builder()
+                .name("nested".into())
+                .source(vec![Case::builder().input(1).build()].into())
+                .definition(
+                    EvalDefinition::new(
+                        Box::new(task),
+                        vec![Box::new(crate::eval::scorer(
+                            "unscored",
+                            |_: crate::eval::ScorerArgs<'_, usize, usize>| {
+                                Box::pin(async { Ok(Vec::new()) })
+                            },
+                        ))],
+                    )
+                    .unwrap(),
+                )
+                .quiet(true)
+                .build()
+        }
+        // The outer task holds the pool's only thread while it waits for the
+        // inner evaluation, whose task is synchronous too.
+        let outer = SyncFnTask::new(|input: &usize, _: &TaskHooks<'_, usize, usize>| {
+            let inner =
+                SyncFnTask::new(|input: &usize, _: &TaskHooks<'_, usize, usize>| Ok(input + 1));
+            let summary = crate::eval::run(options(inner))
+                .blocking_wait_timeout(std::time::Duration::from_secs(5))
+                .map_err(|error| anyhow::anyhow!("inner evaluation: {error}"))?;
+            let result = &summary.results()[0];
+            anyhow::ensure!(result.errors().is_empty(), "inner evaluation failed");
+            Ok(input + result.output().copied().unwrap_or_default())
+        });
+        let summary = crate::eval::run(options(outer))
+            .blocking_wait_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("outer evaluation: {error}"));
+        let result = &summary.results()[0];
+        assert!(result.errors().is_empty(), "{:?}", result.errors());
+        assert_eq!(result.output(), Some(&3));
     }
 
     #[test]
