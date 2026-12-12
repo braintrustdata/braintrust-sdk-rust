@@ -846,6 +846,16 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
                 .any(|tag| tag == "run"));
         }
     }
+    assert_eq!(
+        serde_json::to_value(summary.experiment_summary("chosen")).unwrap(),
+        json!({
+            "projectName": "chosen",
+            "experimentName": "resolved-name",
+            "projectId": "chosen-project",
+            "experimentId": "chosen-id",
+            "scores": {},
+        })
+    );
 }
 
 #[tokio::test]

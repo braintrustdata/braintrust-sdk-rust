@@ -496,6 +496,36 @@ impl<I, O, E> EvalSummary<I, O, E> {
     pub fn recording(&self) -> Option<&EvalRecording> {
         self.recording.as_ref()
     }
+    /// Summarize the run as an experiment, as the TypeScript SDK reports it
+    /// and the `bt` CLI reads it. Case inputs and outputs are left out.
+    ///
+    /// Each score is the mean of the scores the run produced; no comparison
+    /// with another experiment is made, so diffs, improvements and
+    /// regressions are absent. A run without recording is named after the
+    /// evaluation and has no IDs.
+    pub fn experiment_summary(&self, project_name: impl Into<String>) -> crate::ExperimentSummary {
+        let mut summary = match &self.recording {
+            Some(recording) => crate::ExperimentSummary::new(
+                project_name.into(),
+                recording.experiment_name.clone(),
+                Some(recording.project_id.clone()),
+                Some(recording.experiment_id.clone()),
+            ),
+            None => {
+                crate::ExperimentSummary::new(project_name.into(), self.name.clone(), None, None)
+            }
+        };
+        summary.set_scores(
+            self.score_stats
+                .iter()
+                .map(|stats| {
+                    let score = crate::ScoreSummary::new(stats.name.clone(), stats.mean);
+                    (stats.name.clone(), score)
+                })
+                .collect(),
+        );
+        summary
+    }
 }
 impl<'a, I, O, E> TaskHooks<'a, I, O, E> {
     pub fn span(&self) -> Option<&'a SpanHandle> {
