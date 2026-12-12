@@ -2,7 +2,9 @@ mod support;
 
 use support::MockServer;
 
-use braintrust_sdk_rust::{BraintrustClient, Feedback, SpanLog};
+use braintrust_sdk_rust::{
+    BraintrustClient, BraintrustError, ExperimentLogOptions, Feedback, SpanLog,
+};
 use serde_json::{json, Map, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -31,6 +33,12 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         .api_key("token")
         .app_url(server.uri())
         .api_url(server.uri())
+        .environment("ci", Some("test"))
+        .span_origin(
+            braintrust_sdk_rust::SpanOrigin::builder()
+                .name("experiment-client")
+                .build(),
+        )
         .build()
         .await
         .expect("client");
@@ -54,11 +62,6 @@ async fn experiment_log_flushes_to_logs_endpoint() {
                     "source".into(),
                     json!({"nested": [1, true]}),
                 )]))
-                .span_origin(
-                    braintrust_sdk_rust::SpanOrigin::builder()
-                        .name("experiment-test")
-                        .build(),
-                )
                 .span_attribute("custom_attribute", json!({"key": "value"}))
                 .build(),
         )
@@ -90,7 +93,11 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         json!({"key": "value"})
     );
     assert_eq!(row["context"]["source"], json!({"nested": [1, true]}));
-    assert_eq!(row["context"]["span_origin"]["name"], "experiment-test");
+    assert_eq!(row["context"]["span_origin"]["name"], "experiment-client");
+    assert_eq!(
+        row["context"]["span_origin"]["environment"],
+        json!({"type":"ci", "name":"test"})
+    );
 }
 
 #[tokio::test]
@@ -364,7 +371,7 @@ async fn a_failed_registration_is_not_retried_by_every_write() {
         experiment
             .log(SpanLog::builder().input(json!("row")).build())
             .await
-            .unwrap();
+            .unwrap_err();
     }
     let registrations = server
         .received_requests()
@@ -485,4 +492,231 @@ async fn experiment_flush_reports_failure_of_write_waiting_for_registration() {
     let flush = experiment.flush();
     write.await.unwrap();
     assert!(flush.await.is_err());
+}
+
+#[tokio::test]
+async fn traced_ends_and_flushes_its_root_span_when_the_callback_panics() {
+    use futures::FutureExt;
+    let server = experiment_server(registered()).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let traced = experiment.traced(|span| async move {
+        span.log(SpanLog::builder().input(json!("before panic")).build());
+        if true {
+            panic!("boom");
+        }
+    });
+    let payload = std::panic::AssertUnwindSafe(traced)
+        .catch_unwind()
+        .await
+        .expect_err("the callback's panic resumes in the awaiter");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
+    // The root was ended and flushed before the panic resumed.
+    let rows = uploaded_rows(&server).await;
+    let root = rows
+        .iter()
+        .find(|row| row["error"] == "callback panicked: boom")
+        .unwrap_or_else(|| panic!("no root row recorded the panic: {rows:?}"));
+    assert!(root["metrics"]["end"].is_number(), "{root:?}");
+    assert!(
+        rows.iter().any(|row| row["input"] == "before panic"),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn top_level_log_after_spans_is_rejected_unless_allowed() {
+    let server = experiment_server(registered()).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let span = experiment.start_span().await.unwrap().build();
+
+    let rejected = experiment.log(SpanLog::builder().input(json!("rejected")).build());
+    assert!(matches!(
+        rejected.submission(),
+        Err(BraintrustError::LogMixedWithSpans)
+    ));
+    assert!(matches!(
+        rejected.await,
+        Err(BraintrustError::LogMixedWithSpans)
+    ));
+    let allowed = ExperimentLogOptions::default().allow_concurrent_with_spans(true);
+    experiment
+        .log_with_options(SpanLog::builder().input(json!("allowed")).build(), allowed)
+        .await
+        .unwrap();
+    span.end().await.unwrap();
+    experiment.flush().await.unwrap();
+
+    let rows = uploaded_rows(&server).await;
+    assert!(
+        rows.iter().all(|row| row["input"] != "rejected"),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|row| row["input"] == "allowed"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn top_level_log_is_rejected_as_soon_as_traced_is_called() {
+    let server = experiment_server(registered()).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let traced = experiment.traced(|_span| async move {
+        let _ = released.await;
+    });
+    // Without yielding, so the traced operation may not have started yet.
+    let rejected = experiment.log(SpanLog::builder().input(json!("rejected")).build());
+    assert!(matches!(
+        rejected.submission(),
+        Err(BraintrustError::LogMixedWithSpans)
+    ));
+    let _ = release.send(());
+    traced.await.unwrap();
+
+    let rows = uploaded_rows(&server).await;
+    assert!(
+        rows.iter().all(|row| row["input"] != "rejected"),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_traced_completion_does_not_cancel_its_callback() {
+    let server = experiment_server(registered()).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let (finished, ran) = tokio::sync::oneshot::channel();
+    drop(experiment.traced(|span| async move {
+        span.log(SpanLog::builder().input(json!("unobserved")).build());
+        let _ = finished.send(());
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(5), ran)
+        .await
+        .unwrap()
+        .unwrap();
+    // The callback signals before `traced` ends its root, so keep flushing until
+    // the unobserved operation has delivered the finished span.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        client.flush().await.unwrap();
+        let rows = uploaded_rows(&server).await;
+        if rows
+            .iter()
+            .any(|row| row["input"] == "unobserved" && row["metrics"]["end"].is_number())
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{rows:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn client_flush_reports_the_registration_failure_of_a_waiting_write() {
+    let server = experiment_server(
+        ResponseTemplate::new(403)
+            .set_delay(std::time::Duration::from_millis(100))
+            .set_body_string("denied"),
+    )
+    .await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let write = experiment.log(SpanLog::builder().input(json!("pending")).build());
+    let flush = client.flush();
+    write.await.unwrap_err();
+    let Err(braintrust_sdk_rust::FlushError::Delivery(failure)) = flush.await else {
+        panic!("the flush must report the write that failed registration");
+    };
+    assert!(matches!(
+        failure
+            .cause()
+            .cause()
+            .downcast_ref::<braintrust_sdk_rust::BraintrustError>(),
+        Some(braintrust_sdk_rust::BraintrustError::Api { status: 403, .. })
+    ));
+}
+
+#[tokio::test]
+async fn traced_reports_a_callback_write_that_failed_before_its_flush() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experiment/register"))
+        .respond_with(registered())
+        .mount(&server)
+        .await;
+    // The callback's own write fails; the root's final write then succeeds.
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("rejected"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    let result = experiment
+        .traced(|span| async move {
+            // The callback ignores its write's failure, which finishes before
+            // `traced` flushes.
+            span.log(SpanLog::builder().input(json!("lost")).build())
+                .await
+                .unwrap_err();
+        })
+        .await;
+    assert!(result.is_err(), "traced must report the failed write");
+    assert_eq!(uploaded_rows(&server).await.len(), 2);
 }
