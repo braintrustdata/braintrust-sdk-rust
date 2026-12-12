@@ -50,6 +50,8 @@ pub struct ExperimentBuilder<S: SpanSubmitter> {
     project_name: Option<String>,
     experiment_name: Option<String>,
     description: Option<String>,
+    dataset_id: Option<String>,
+    dataset_version: Option<String>,
     base_experiment: Option<String>,
     metadata: Option<Map<String, Value>>,
     tags: Option<Vec<String>>,
@@ -68,6 +70,8 @@ impl<S: SpanSubmitter> Clone for ExperimentBuilder<S> {
             project_name: self.project_name.clone(),
             experiment_name: self.experiment_name.clone(),
             description: self.description.clone(),
+            dataset_id: self.dataset_id.clone(),
+            dataset_version: self.dataset_version.clone(),
             base_experiment: self.base_experiment.clone(),
             metadata: self.metadata.clone(),
             tags: self.tags.clone(),
@@ -94,6 +98,8 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
             project_name: None,
             experiment_name: None,
             description: None,
+            dataset_id: None,
+            dataset_version: None,
             base_experiment: None,
             metadata: None,
             tags: None,
@@ -118,6 +124,17 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
     /// Set the experiment name. If not provided, a name will be auto-generated.
     pub fn experiment_name(mut self, experiment_name: impl Into<String>) -> Self {
         self.experiment_name = Some(experiment_name.into());
+        self
+    }
+
+    /// Associate this experiment with a dataset.
+    pub fn dataset_id(mut self, id: impl Into<String>) -> Self {
+        self.dataset_id = Some(id.into());
+        self
+    }
+    /// Pin the associated dataset to a snapshot version.
+    pub fn dataset_version(mut self, version: impl Into<String>) -> Self {
+        self.dataset_version = Some(version.into());
         self
     }
 
@@ -206,6 +223,8 @@ impl<S: SpanSubmitter + 'static> ExperimentBuilder<S> {
             project_name,
             experiment_name: self.experiment_name,
             description: self.description,
+            dataset_id: self.dataset_id,
+            dataset_version: self.dataset_version,
             base_experiment: self.base_experiment,
             metadata: self.metadata,
             tags: self.tags,

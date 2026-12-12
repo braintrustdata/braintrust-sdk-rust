@@ -34,8 +34,8 @@ impl<I, O, E> EvalPlan<I, O, E> {
 
 #[async_trait]
 pub(crate) trait EvalRecorder<I, O, E = O>: Send + Sync {
-    /// Initialize recording before reading cases.
-    async fn prepare(&mut self) -> Result<()> {
+    /// Initialize recording only after source identity is frozen, before reading cases.
+    async fn prepare(&mut self, _dataset: Option<&super::DatasetVersionRef>) -> Result<()> {
         Ok(())
     }
     fn target(&self) -> Option<super::EvalRecording> {
@@ -104,19 +104,19 @@ impl EvalExecutor {
 
         let mut results = Vec::new();
         let mut failures = Vec::new();
-        let mut cases = match plan.source.prepare().await {
-            Ok(cases) => cases,
+        let (mut cases, dataset) = match plan.source.prepare().await {
+            Ok((cases, dataset)) => (cases, dataset),
             Err(source) => {
                 failures.push(EvalRunFailure::Source {
                     case_index: 0,
                     source,
                 });
-                futures::stream::empty().boxed()
+                (futures::stream::empty().boxed(), None)
             }
         };
         if failures.is_empty() {
             if let Some(recorder) = recorder.as_deref_mut() {
-                if let Err(source) = recorder.prepare().await {
+                if let Err(source) = recorder.prepare(dataset.as_ref()).await {
                     failures.push(EvalRunFailure::Recording {
                         case_index: None,
                         source,
@@ -215,6 +215,7 @@ impl EvalExecutor {
             total_cases: case_count,
             successful_cases,
             failed_cases: case_count - successful_cases,
+            dataset,
             recording: recorder.and_then(|recorder| recorder.target()),
         };
         if let Some(failure) = reporter.finished(&summary) {
