@@ -4,6 +4,7 @@ mod delivery;
 mod error;
 pub mod eval;
 mod experiments;
+mod feedback;
 mod http;
 mod internal;
 mod json_merge;
@@ -15,6 +16,7 @@ mod project;
 mod resolution;
 mod runtime;
 mod scheduler;
+mod score;
 mod service;
 mod span;
 mod span_components;
@@ -39,15 +41,17 @@ pub use delivery::{
 pub use error::{BraintrustError, Result};
 pub use experiments::{
     BaseExperimentInfo, ExperimentBuilderError, ExperimentLogOptions, ExperimentSummary,
-    ExportedExperiment, Feedback, FeedbackBuilder, GitMetadataCollect, GitMetadataField,
-    GitMetadataSettings, MetricSummary, ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
+    ExportedExperiment, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
+    ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
+pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, OrgInfo, DEFAULT_API_URL,
     DEFAULT_APP_URL,
 };
 pub use logs3::{Logs3BatchUploader, Logs3UploadResult};
+pub use score::InvalidScore;
 pub use span::{SpanLog, SpanLogBuilder, SpanOrigin, SpanOriginBuilder, SpanOriginEnvironment};
 pub use span_components::{project_logs_identifier, ProjectLogsIdentifier, SpanComponents};
 pub use stream::{
