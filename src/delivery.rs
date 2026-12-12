@@ -30,8 +30,11 @@ pub struct DeliveryError {
 }
 impl DeliveryError {
     /// Inspect the original preparation, encoding or transport error.
-    pub fn cause(&self) -> &anyhow::Error {
-        &self.source
+    ///
+    /// Use `downcast_ref` to check for SDK errors such as
+    /// [`BraintrustError`](crate::BraintrustError).
+    pub fn cause(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self.source.as_ref()
     }
 }
 #[derive(Debug, Clone, Error)]

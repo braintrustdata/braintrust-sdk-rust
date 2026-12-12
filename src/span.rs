@@ -12,8 +12,8 @@ use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
 use crate::span_components::SpanComponents;
 use crate::types::{
-    accepts_custom_span_attribute, ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType,
-    SpanPayload, SpanPosition, SpanType,
+    accepts_custom_span_attribute, ParentSpanInfo, ParentSpanRepr, SpanAttributes, SpanEventData,
+    SpanObjectType, SpanPayload, SpanPosition, SpanType,
 };
 
 /// Event data for span and experiment logging. All fields are optional.
@@ -325,7 +325,8 @@ enum SpanTypeChoice {
 /// ```
 /// use braintrust_sdk_rust::SpanOriginEnvironment;
 /// let environment = SpanOriginEnvironment::new("test", Some("test-environment"));
-/// assert_eq!(environment.environment_type.as_deref(), Some("test"));
+/// assert_eq!(environment.environment_type(), Some("test"));
+/// assert_eq!(environment.name(), Some("test-environment"));
 /// ```
 ///
 /// ```compile_fail
@@ -335,8 +336,8 @@ enum SpanTypeChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SpanOriginEnvironment {
-    pub environment_type: Option<String>,
-    pub name: Option<String>,
+    environment_type: Option<String>,
+    name: Option<String>,
 }
 
 impl SpanOriginEnvironment {
@@ -345,6 +346,16 @@ impl SpanOriginEnvironment {
             environment_type: Some(environment_type.into()),
             name: name.map(Into::into),
         }
+    }
+
+    /// The environment type, written as `span_origin.environment.type`.
+    pub fn environment_type(&self) -> Option<&str> {
+        self.environment_type.as_deref()
+    }
+
+    /// The environment name, written as `span_origin.environment.name`.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 }
 
@@ -483,7 +494,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
     /// span instead of a generated one.
     ///
     /// This applies only to a root span. A span built with a
-    /// [`ParentSpanInfo::FullSpan`] parent always joins the parent's trace, and
+    /// [parent span](ParentSpanInfo::span) always joins the parent's trace, and
     /// this value is ignored with a warning.
     pub fn root_span_id(mut self, root_span_id: TraceId) -> Self {
         self.root_span_id_override = Some(root_span_id);
@@ -595,12 +606,12 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         // span starts a new trace whose ID is distinct from the span's own ID.
         let row_id = self.row_id_override.unwrap_or_else(RowId::generate);
         let span_id = self.span_id_override.unwrap_or_else(SpanId::generate);
-        let position = match &self.parent_info {
-            Some(ParentSpanInfo::FullSpan {
-                span_id: parent_span_id,
-                root_span_id,
-                ..
-            }) => {
+        let parent_span = self
+            .parent_info
+            .as_ref()
+            .and_then(|parent| Some((parent.span_id()?, parent.root_span_id()?)));
+        let position = match parent_span {
+            Some((parent_span_id, root_span_id)) => {
                 if self.root_span_id_override.is_some() {
                     tracing::warn!(
                         "ignoring root_span_id override for a span with a parent span; it joins the parent's trace"
@@ -633,16 +644,11 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
         });
 
         // Extract propagated_event from parent if available
-        let propagated_event = self.parent_info.as_ref().and_then(|parent| {
-            if let ParentSpanInfo::FullSpan {
-                propagated_event, ..
-            } = parent
-            {
-                propagated_event.clone()
-            } else {
-                None
-            }
-        });
+        let propagated_event = self
+            .parent_info
+            .as_ref()
+            .and_then(ParentSpanInfo::propagated_event)
+            .cloned();
 
         SpanHandle {
             submitter: Arc::clone(&self.submitter),
@@ -1046,19 +1052,19 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         // Determine object_type and object_id from parent_info if available,
         // otherwise default to ProjectLogs
         let (object_type, object_id, inherited_compute_object_metadata_args) =
-            match &self.parent_info {
-                Some(ParentSpanInfo::Experiment { object_id }) => {
+            match self.parent_info.as_ref().map(ParentSpanInfo::repr) {
+                Some(ParentSpanRepr::Experiment { object_id }) => {
                     (SpanObjectType::Experiment, Some(object_id.clone()), None)
                 }
-                Some(ParentSpanInfo::ProjectLogs { object_id }) => {
+                Some(ParentSpanRepr::ProjectLogs { object_id }) => {
                     (SpanObjectType::ProjectLogs, Some(object_id.clone()), None)
                 }
-                Some(ParentSpanInfo::PlaygroundLogs { object_id }) => (
+                Some(ParentSpanRepr::PlaygroundLogs { object_id }) => (
                     SpanObjectType::PlaygroundLogs,
                     Some(object_id.clone()),
                     None,
                 ),
-                Some(ParentSpanInfo::FullSpan {
+                Some(ParentSpanRepr::FullSpan {
                     object_type,
                     object_id,
                     compute_object_metadata_args,
@@ -1583,9 +1589,7 @@ mod tests {
         let (builder, collector) = mock_span_builder();
         let span = builder
             .project_name("demo-project")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "proj-id".into(),
-            })
+            .parent_info(ParentSpanInfo::project_logs("proj-id"))
             .build();
         span.log(SpanLog::builder().input(json!("data")).build());
         span.flush().await.expect("flush");
@@ -1595,10 +1599,10 @@ mod tests {
             captured.payload.project_name.as_deref().expect("project"),
             "demo-project"
         );
-        assert!(matches!(
+        assert_eq!(
             captured.parent,
-            Some(ParentSpanInfo::ProjectLogs { .. })
-        ));
+            Some(ParentSpanInfo::project_logs("proj-id"))
+        );
     }
 
     #[tokio::test]
@@ -1832,15 +1836,14 @@ mod tests {
             json!({"purpose": "scorer", "skip_realtime": true}),
         );
 
-        let parent_info = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("project-123".to_string()),
-            span_id: "parent-span-id".parse().unwrap(),
-            root_span_id: "root-span-id".parse().unwrap(),
-            compute_object_metadata_args: None,
-            span_parents: None,
-            propagated_event: Some(parent_propagated),
-        };
+        let parent_info = ParentSpanInfo::span(
+            SpanObjectType::ProjectLogs,
+            "parent-span-id".parse().unwrap(),
+            "root-span-id".parse().unwrap(),
+        )
+        .object_id("project-123")
+        .propagated_event(parent_propagated)
+        .build();
 
         // Build child span with parent
         let (builder, collector) = mock_span_builder();
@@ -1886,15 +1889,14 @@ mod tests {
         let mut propagated = Map::new();
         propagated.insert("test_key".to_string(), json!("test_value"));
 
-        let parent_info = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::Experiment,
-            object_id: Some("exp-123".to_string()),
-            span_id: "span-456".parse().unwrap(),
-            root_span_id: "root-789".parse().unwrap(),
-            compute_object_metadata_args: None,
-            span_parents: None,
-            propagated_event: Some(propagated),
-        };
+        let parent_info = ParentSpanInfo::span(
+            SpanObjectType::Experiment,
+            "span-456".parse().unwrap(),
+            "root-789".parse().unwrap(),
+        )
+        .object_id("exp-123")
+        .propagated_event(propagated)
+        .build();
 
         let (builder, _collector) = mock_span_builder();
         let span = builder.parent_info(parent_info).build();
@@ -1991,15 +1993,13 @@ mod tests {
 
     #[tokio::test]
     async fn child_joins_its_parents_trace() {
-        let parent = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("proj-1".to_string()),
-            span_id: id("aaaaaaaaaaaaaaaa"),
-            root_span_id: id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-            compute_object_metadata_args: None,
-            span_parents: None,
-            propagated_event: None,
-        };
+        let parent = ParentSpanInfo::span(
+            SpanObjectType::ProjectLogs,
+            id("aaaaaaaaaaaaaaaa"),
+            id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        )
+        .object_id("proj-1")
+        .build();
         let (builder, _collector) = mock_span_builder();
         let child = builder
             .parent_info(parent)
@@ -2104,15 +2104,13 @@ mod tests {
 
     #[tokio::test]
     async fn only_root_spans_get_the_default_span_type() {
-        let parent = ParentSpanInfo::FullSpan {
-            object_type: SpanObjectType::ProjectLogs,
-            object_id: Some("project".into()),
-            compute_object_metadata_args: None,
-            span_id: SpanId::generate(),
-            root_span_id: TraceId::generate(),
-            span_parents: None,
-            propagated_event: None,
-        };
+        let parent = ParentSpanInfo::span(
+            SpanObjectType::ProjectLogs,
+            SpanId::generate(),
+            TraceId::generate(),
+        )
+        .object_id("project")
+        .build();
         let (builder, collector) = mock_span_builder();
         let builder = builder.name("span");
         let spans = [

@@ -9,6 +9,7 @@ use std::time::Duration;
 const DEFAULT_MAX_REQUEST_SIZE: usize = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Logs3UploadResult {
     pub rows_uploaded: usize,
     pub bytes_processed: usize,

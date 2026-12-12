@@ -33,7 +33,7 @@ mod login_state;
 pub(crate) mod pending_auth;
 
 pub use builder::BraintrustClientBuilder;
-pub use login_state::{LoginState, OrgInfo};
+pub use login_state::LoginState;
 
 /// How long a background login may retry before it fails.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2021,15 +2021,11 @@ mod tests {
         // project registration HTTP call is needed.
         let span_a = client
             .span_builder_with_credentials("token-a", "org-a")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "proj-a".into(),
-            })
+            .parent_info(ParentSpanInfo::project_logs("proj-a"))
             .build();
         let span_b = client
             .span_builder_with_credentials("token-b", "org-b")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "proj-b".into(),
-            })
+            .parent_info(ParentSpanInfo::project_logs("proj-b"))
             .build();
 
         span_a.log(SpanLog {
@@ -2328,9 +2324,7 @@ mod tests {
         });
         let builder = client
             .span_builder_with_token_provider(Arc::new(Rotating(state.clone())), "org")
-            .parent_info(ParentSpanInfo::ProjectLogs {
-                object_id: "project".into(),
-            });
+            .parent_info(ParentSpanInfo::project_logs("project"));
         for id in ["first", "second"] {
             let span = builder.clone().row_id(id.parse().unwrap()).build();
             span.log(crate::SpanLog::builder().name(id).build());
@@ -2676,5 +2670,44 @@ mod tests {
                 .unwrap();
             assert_eq!(experiment.submitter.uses_login_route("rotated"), matches);
         }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_login_api_url_does_not_stop_other_clients() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let client = || {
+            BraintrustClient::builder()
+                .app_url(server.uri())
+                .api_url(server.uri())
+                .checked_delivery(true)
+                .build_without_login()
+                .unwrap()
+        };
+        let bad = client();
+        bad.login_state().set(
+            "token".into(),
+            "org".into(),
+            "org".into(),
+            "invalid URL".into(),
+            server.uri(),
+        );
+        let failed = bad
+            .span_builder_with_credentials("token", "org")
+            .project_name("p")
+            .build()
+            .log(Default::default())
+            .await;
+        assert!(matches!(failed, Err(crate::WriteError::Delivery(_))));
+        bad.flush().await.unwrap();
+        assert_eq!(bad.dropped_rows().upload_failed, 1);
+        let good = client();
+        let row = serde_json::json!({"id": "good", "project_id": "p", "log_id": "g"});
+        good.log_rows_with_credentials("token", "org", None, [row.as_object().unwrap().clone()]);
+        good.flush().await.unwrap();
     }
 }
