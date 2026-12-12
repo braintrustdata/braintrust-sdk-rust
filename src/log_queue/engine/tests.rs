@@ -831,7 +831,7 @@ async fn feedback_rows_are_never_merged_into_queued_rows_for_the_same_id() {
         .score("accuracy", 1.0)
         .build()
         .into_payloads(crate::feedback::FeedbackTarget {
-            row_id: "same-row".into(),
+            row_id: "same-row".parse().unwrap(),
             org_id: "org".into(),
             org_name: None,
             project_name: None,
@@ -876,7 +876,7 @@ async fn feedback_rows_are_never_merged_into_queued_rows_for_the_same_id() {
 fn feedback_commands(feedback: crate::Feedback) -> Vec<SubmitCommand> {
     feedback
         .into_payloads(crate::feedback::FeedbackTarget {
-            row_id: "same-row".into(),
+            row_id: "same-row".parse().unwrap(),
             org_id: "org".into(),
             org_name: None,
             project_name: None,

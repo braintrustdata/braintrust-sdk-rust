@@ -168,7 +168,7 @@ pub struct EvalResult<I, O, E = O> {
     pub(crate) created: Option<String>,
     /// Span ID for this evaluation
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) span_id: Option<String>,
+    pub(crate) span_id: Option<crate::SpanId>,
 }
 
 /// Aggregated score statistics
@@ -435,8 +435,9 @@ impl<I, O, E> EvalResult<I, O, E> {
     pub fn created(&self) -> Option<&str> {
         self.created.as_deref()
     }
-    pub fn span_id(&self) -> Option<&str> {
-        self.span_id.as_deref()
+    /// The case's root span ID, when the case was traced.
+    pub fn span_id(&self) -> Option<&crate::SpanId> {
+        self.span_id.as_ref()
     }
 }
 impl ScoreStats {

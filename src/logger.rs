@@ -21,7 +21,9 @@ use crate::http::{api_client, api_result};
 use crate::log_queue::{Credential, DroppedRows, LogQueue, TokenProvider};
 use crate::span::{merge_span_origin_context, SpanOrigin, SpanOriginEnvironment, SpanSubmitter};
 use crate::span_components::SpanComponents;
-use crate::types::{ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType, SpanPayload};
+use crate::types::{
+    ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType, SpanPayload, SpanPosition,
+};
 use backon::{ExponentialBuilder, Retryable};
 
 mod builder;
@@ -439,7 +441,7 @@ impl BraintrustClient {
         let (components, row_id) = exported_row(exported)?;
 
         // Without exported span ids the update leaves the row's trace identity alone.
-        let span_id = components.span_id.clone();
+        let position = exported_position(&components);
         let mut event_data = SpanEventData {
             input: event.input,
             output: event.output,
@@ -478,8 +480,8 @@ impl BraintrustClient {
         }
 
         let payload = SpanPayload {
-            row_id,
-            span_id,
+            row_id: row_id.into(),
+            position,
             is_merge: true,
             feedback: None,
             span_components: Some(components),
@@ -1463,7 +1465,7 @@ fn parse_string_array(value: Value) -> Option<Vec<String>> {
 
 /// Parse an exported span and check that it names a row and a destination,
 /// before anything is queued against it.
-fn exported_row(exported: &str) -> Result<(SpanComponents, String)> {
+fn exported_row(exported: &str) -> Result<(SpanComponents, crate::RowId)> {
     let components = SpanComponents::parse(exported)?;
     let row_id = components
         .row_id
@@ -1498,6 +1500,16 @@ fn exported_row(exported: &str) -> Result<(SpanComponents, String)> {
         }
     }
     Ok((components, row_id))
+}
+
+/// The span an exported span names, if it carries span ids. [`exported_row`]
+/// has already checked that its span and root span ids come together.
+fn exported_position(components: &SpanComponents) -> Option<SpanPosition> {
+    Some(SpanPosition {
+        span_id: components.span_id.clone()?,
+        root_span_id: components.root_span_id.clone()?,
+        span_parents: components.span_parents.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -2320,7 +2332,7 @@ mod tests {
                 object_id: "project".into(),
             });
         for id in ["first", "second"] {
-            let span = builder.clone().row_id(id).build();
+            let span = builder.clone().row_id(id.parse().unwrap()).build();
             span.log(crate::SpanLog::builder().name(id).build());
         }
 

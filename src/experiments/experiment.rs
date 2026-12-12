@@ -19,6 +19,7 @@ use crate::experiments::metadata::{
 use crate::feedback::{Feedback, FeedbackTarget};
 
 use crate::experiments::summary::{ExperimentSummary, MetricSummary, ScoreSummary};
+use crate::ids::RowId;
 use crate::internal::writes::{Write, Writes};
 use crate::log_queue::Credential;
 use crate::span::{SpanBuilder, SpanHandle, SpanLog, SpanSubmitter};
@@ -126,9 +127,11 @@ impl<
             + 'static,
     > Experiment<S>
 {
-    /// Log an event to the experiment, creating and ending a span internally.
+    /// Log an event to the experiment as its own `eval` root span, which is
+    /// created and ended internally.
     ///
-    /// Returns the span ID which can be used with `log_feedback()`.
+    /// Returns the logged row's ID, for use with `log_feedback()` and
+    /// `update_span()`.
     ///
     /// An event is rejected when this is called, with nothing queued, if:
     ///
@@ -138,7 +141,7 @@ impl<
     ///   already called on this experiment, with
     ///   [`BraintrustError::LogMixedWithSpans`](crate::BraintrustError::LogMixedWithSpans).
     ///   Log on the span instead, or see [`Self::log_with_options`].
-    pub fn log(&self, event: SpanLog) -> crate::Completion<String, crate::BraintrustError> {
+    pub fn log(&self, event: SpanLog) -> crate::Completion<RowId, crate::BraintrustError> {
         self.log_with_options(event, ExperimentLogOptions::default())
     }
 
@@ -148,7 +151,7 @@ impl<
         &self,
         event: SpanLog,
         options: ExperimentLogOptions,
-    ) -> crate::Completion<String, crate::BraintrustError> {
+    ) -> crate::Completion<RowId, crate::BraintrustError> {
         if self.called_start_span.load(Ordering::Acquire) && !options.allow_concurrent_with_spans {
             return crate::Completion::rejected(crate::BraintrustError::LogMixedWithSpans);
         }
@@ -183,7 +186,7 @@ impl<
             let span = experiment.create_internal_span(&metadata, start_time).await;
 
             // Get the row_id before logging - it's stable from span creation
-            let row_id = span.row_id().to_string();
+            let row_id = span.row_id().clone();
 
             // End the span now, so a later flush sends nothing that could
             // overwrite feedback logged against it.
@@ -226,7 +229,10 @@ impl<
 
     /// Start a new root span for this experiment.
     ///
-    /// The builder starts with this experiment as its parent. Explicitly replacing
+    /// The builder starts with this experiment as its parent. A span built from
+    /// it without a parent span is typed `eval` unless
+    /// [`SpanBuilder::span_type`] chooses otherwise; one given a parent span
+    /// has no type by default. Explicitly replacing
     /// `parent_info` selects another destination under the same credentials.
     /// IDs are fresh by default; explicit IDs follow [`SpanBuilder::row_id`]'s
     /// new-span write semantics.
@@ -253,7 +259,7 @@ impl<
             .parent_info(ParentSpanInfo::Experiment {
                 object_id: metadata.experiment_id.clone(),
             })
-            .span_type(SpanType::Eval);
+            .default_root_type(SpanType::Eval);
             if let Some(org) = &self.org_name {
                 builder = builder.org_name(org.clone());
             }
@@ -271,7 +277,7 @@ impl<
     /// the completion resolves once all of its rows are admitted together.
     pub fn log_feedback(
         &self,
-        id: &str,
+        id: &RowId,
         feedback: Feedback,
     ) -> crate::Completion<(), crate::BraintrustError> {
         if let Err(error) = feedback.validate() {
@@ -286,7 +292,7 @@ impl<
             Err(error) => return crate::Completion::rejected(error),
         };
         let experiment = self.clone();
-        let id = id.to_owned();
+        let id = id.clone();
         let write = self.writes.start();
         crate::operation::submit(async move {
             let metadata = experiment
@@ -579,7 +585,7 @@ impl<
     /// and nothing from it is queued.
     pub fn update_span(
         &self,
-        id: &str,
+        id: &RowId,
         event: SpanLog,
     ) -> crate::Completion<(), crate::BraintrustError> {
         if let Err(invalid) = event.check_scores() {
@@ -603,7 +609,7 @@ impl<
             // No span id: the update leaves the row's trace identity alone.
             let payload = SpanPayload {
                 row_id: id.to_string(),
-                span_id: None,
+                position: None,
                 is_merge: true,
                 feedback: None,
                 span_components: None,
@@ -751,7 +757,7 @@ impl<
             self.org_id.clone(),
         )
         .parent_info(parent_info)
-        .span_type(SpanType::Eval)
+        .default_root_type(SpanType::Eval)
         .start_time(start_time);
 
         if let Some(org_name) = &self.org_name {

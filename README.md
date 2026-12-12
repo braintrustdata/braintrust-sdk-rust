@@ -44,6 +44,11 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+A root span is typed `task` by default, or `eval` when it comes from an
+experiment. A child span, built with a parent span's `ParentSpanInfo`, has no
+type unless you set one, as in `.span_type(SpanType::Llm)`; `.span_type(None)`
+leaves any span untyped.
+
 Writes are submitted when called. A flush covers every accepted write still
 pending when `flush()` is called, and fails if any of them fails. A batch that
 fails before the flush starts has already retired: its own write completions

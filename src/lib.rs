@@ -6,6 +6,7 @@ pub mod eval;
 mod experiments;
 mod feedback;
 mod http;
+mod ids;
 mod internal;
 mod json_merge;
 mod log_queue;
@@ -45,6 +46,7 @@ pub use experiments::{
     ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
+pub use ids::{InvalidId, RowId, SpanId, TraceId};
 pub use log_queue::{DroppedRows, LogQueueConfig, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, OrgInfo, DEFAULT_API_URL,
@@ -60,7 +62,7 @@ pub use stream::{
     MessageContent, OutputChoice, OutputChoiceBuilder, RecordedStream, StreamFormat,
     StreamMetadata, StreamMetadataBuilder, StreamRecording, ToolCall, ToolCallBuilder,
 };
-pub use types::{InvalidSpanObjectType, ParentSpanInfo, SpanObjectType, SpanType};
+pub use types::{InvalidSpanObjectType, ParentSpanInfo, SpanObjectType, SpanType, UnknownSpanType};
 pub use usage::{extract_anthropic_usage, extract_openai_usage, UsageMetrics};
 
 pub use runtime::ServiceRuntime;

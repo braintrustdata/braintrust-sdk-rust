@@ -160,15 +160,13 @@ async fn tracked_stateless_update_reports_automatic_delivery_failure() {
         .build()
         .await
         .unwrap();
-    let exported = SpanComponents {
-        object_type: SpanObjectType::ProjectLogs,
-        object_id: Some("project".into()),
-        compute_object_metadata_args: None,
-        row_id: Some("row".into()),
-        span_id: Some("span".into()),
-        root_span_id: Some("root".into()),
-        span_parents: None,
-        propagated_event: None,
+    let exported = {
+        let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+        components.object_id = Some("project".into());
+        components.row_id = Some("row".parse().unwrap());
+        components.span_id = Some("span".parse().unwrap());
+        components.root_span_id = Some("root".parse().unwrap());
+        components
     }
     .to_str();
     let completion = client
