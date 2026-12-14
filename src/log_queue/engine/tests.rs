@@ -1104,3 +1104,51 @@ async fn a_stopped_request_keeps_later_writes_of_its_rows_behind_it() {
         "the feedback is sent only after the original write"
     );
 }
+
+#[tokio::test]
+async fn a_linger_ended_early_stops_its_timer() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let engine = Arc::new(Engine::new(ServiceConfig::default()));
+    let queue = LogQueue::new(
+        LogQueueConfig::builder()
+            .sync_flush(true)
+            .checked_delivery(true)
+            .batch_linger(std::time::Duration::from_secs(60))
+            .build(),
+        LoginState::new(),
+        crate::http::build_http_client(std::time::Duration::from_secs(30), None, None).unwrap(),
+        32,
+        server.uri().parse().unwrap(),
+        server.uri().parse().unwrap(),
+    );
+    engine.submit(queue.core.clone(), SubmitCommand::test_row("row"));
+    assert!(
+        Arc::strong_count(&engine) > 1,
+        "the linger timer holds the engine"
+    );
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.barrier(&queue.core.observation),
+    )
+    .await
+    .expect("the flush ends the linger")
+    .expect("delivered");
+    assert_eq!(report.delivered(), 1);
+    // The upload is done, so only a timer still sleeping would hold it.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(&engine) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the timer stops once its linger ends early");
+}

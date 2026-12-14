@@ -16,6 +16,9 @@ type AwaitReceipt = Shared<BoxFuture<'static, Receipt>>;
 struct PendingReceipt {
     receipt: AwaitReceipt,
     sender: oneshot::Sender<Receipt>,
+    /// A flush or shutdown is waiting on this write, so it is sent as soon
+    /// as it is published rather than held back to batch with later rows.
+    flushed: bool,
 }
 
 #[derive(Default)]
@@ -139,6 +142,7 @@ impl PendingAuth {
             .boxed()
             .shared(),
             sender,
+            flushed: false,
         };
         state.pending.insert(id, (self.scope.clone(), pending));
         Ok(Reservation {
@@ -190,15 +194,18 @@ impl PendingAuth {
         close: bool,
         callback: impl FnOnce(bool) -> T,
     ) -> (T, Vec<AwaitReceipt>) {
-        let state = self.shared.lock().unwrap();
+        let mut state = self.shared.lock().unwrap();
         if close {
             self.scope.closed.store(true, Ordering::Relaxed);
         }
         let pending: Vec<_> = state
             .pending
-            .values()
+            .values_mut()
             .filter(|(scope, _)| scope.includes(&self.scope))
-            .map(|(_, pending)| pending.receipt.clone())
+            .map(|(_, pending)| {
+                pending.flushed = true;
+                pending.receipt.clone()
+            })
             .collect();
         (callback(pending.is_empty()), pending)
     }
@@ -285,6 +292,11 @@ impl Reservation {
         let Some(pending) = state.pending.remove(&self.id).map(|(_, pending)| pending) else {
             return Err(ExecutionError::TimedOut.into());
         };
+        if pending.flushed {
+            if let Some(capacity) = self.capacity.as_mut() {
+                capacity.make_urgent();
+            }
+        }
         let result = submit(self.capacity.as_mut());
         drop(state);
         self.scope.cancelled.notify_waiters();

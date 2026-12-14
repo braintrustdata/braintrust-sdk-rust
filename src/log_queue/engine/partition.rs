@@ -34,6 +34,16 @@ impl Key {
         self.destination.aliases(&other.destination)
     }
 
+    /// How long an idle partition waits for more rows before starting a job.
+    pub(super) fn linger(&self) -> std::time::Duration {
+        self.policy.batch_linger()
+    }
+
+    /// Waiting rows that fill a batch, so a lingering partition starts now.
+    pub(super) fn batch_max_items(&self) -> usize {
+        self.policy.batch_max_items().max(1)
+    }
+
     pub(super) fn merges_spans(&self) -> bool {
         matches!(self.destination, PartitionDestination::Span(_))
     }

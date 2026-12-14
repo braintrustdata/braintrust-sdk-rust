@@ -26,9 +26,15 @@ pub(crate) struct PendingCapacity {
     root: usize,
     route: Option<partition::OrgKey>,
     count: usize,
+    urgent: bool,
 }
 
 impl PendingCapacity {
+    /// Send rows published with this capacity at once rather than waiting
+    /// for more rows, because a flush or shutdown is already waiting on them.
+    pub fn make_urgent(&mut self) {
+        self.urgent = true;
+    }
     pub fn grow(&mut self) -> Result<(), EnqueueError> {
         let core = &self.core;
         let mut intake = self.engine.intake.lock().unwrap();
@@ -146,6 +152,7 @@ impl Engine {
             root: core.observation.root() as *const _ as usize,
             route,
             count: 0,
+            urgent: false,
         }
     }
 
@@ -199,6 +206,7 @@ impl Engine {
             return None;
         }
         partition.running = true;
+        partition.lingering = None;
         Some(entries)
     }
 
@@ -339,6 +347,8 @@ impl Engine {
         let mut rejected = Vec::new();
         let mut results = Vec::new();
         let mut ready = Vec::new();
+        let mut lingers = Vec::new();
+        let urgent = reserved.as_ref().is_some_and(|reserved| reserved.urgent);
         let mut intake = self.intake.lock().unwrap();
         let mut group_error = None;
         if whole {
@@ -415,10 +425,8 @@ impl Engine {
             }
 
             let route = key.route.clone();
+            let next_linger = intake.lingers + 1;
             let partition = intake.partitions.entry(key.clone()).or_default();
-            if !partition.running && partition.pending.is_empty() {
-                ready.push(key);
-            }
             partition.pending.push_back(Entry {
                 core: core.clone(),
                 command,
@@ -426,6 +434,26 @@ impl Engine {
                 row,
                 route,
             });
+            // A job in flight takes these rows once it finishes. Otherwise
+            // wait briefly for more rows to share the request, unless a full
+            // batch is already waiting.
+            if !partition.running {
+                let linger = key.linger();
+                if urgent || linger.is_zero() || partition.pending.len() >= key.batch_max_items() {
+                    partition.lingering = None;
+                    if !ready.contains(&key) {
+                        ready.push(key);
+                    }
+                } else if partition.lingering.is_none() {
+                    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                    partition.lingering = Some(intake::Linger {
+                        id: next_linger,
+                        _cancel: cancel,
+                    });
+                    intake.lingers = next_linger;
+                    lingers.push((key, next_linger, linger, cancelled));
+                }
+            }
         }
         drop(intake);
         for (command, sender, error) in rejected {
@@ -437,12 +465,109 @@ impl Engine {
         for key in ready {
             self.schedule(key);
         }
+        for (key, linger, delay, cancelled) in lingers {
+            self.linger(key, linger, delay, cancelled);
+        }
         results
     }
-    /// Delivery is continuous, so a barrier only observes work accepted before it.
-    pub fn barrier(&self, scope: &Arc<Observation>) -> Completion<FlushReport, FlushError> {
-        let intake = self.intake.lock().unwrap();
-        scope.barrier(intake.sequence, false)
+
+    /// Start `key`'s job after `delay`, unless it starts sooner, in which
+    /// case `cancelled` resolves and the timer stops. If a runtime drops the
+    /// timer, the job starts then, so its rows are not stranded.
+    fn linger(
+        self: &Arc<Self>,
+        key: Key,
+        linger: u64,
+        delay: std::time::Duration,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        struct Timer {
+            engine: Arc<Engine>,
+            key: Key,
+            linger: u64,
+        }
+        impl Drop for Timer {
+            fn drop(&mut self) {
+                self.engine.end_linger(&self.key, self.linger);
+            }
+        }
+        #[cfg(test)]
+        if self.manual {
+            return;
+        }
+        let Ok(runtime) = crate::runtime::handle() else {
+            self.end_linger(&key, linger);
+            return;
+        };
+        let timer = Timer {
+            engine: self.clone(),
+            key,
+            linger,
+        };
+        runtime.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = cancelled => {}
+            }
+            drop(timer);
+        });
+    }
+
+    fn end_linger(self: &Arc<Self>, key: &Key, linger: u64) {
+        let ended = {
+            let mut intake = self.intake.lock().unwrap();
+            match intake.partitions.get_mut(key) {
+                Some(partition)
+                    if partition
+                        .lingering
+                        .as_ref()
+                        .is_some_and(|waiting| waiting.id == linger) =>
+                {
+                    partition.lingering = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if ended {
+            self.schedule(key.clone());
+        }
+    }
+
+    /// The lingering partitions holding rows that a flush or shutdown of
+    /// `scope` covers, so their jobs can start now. Other partitions keep
+    /// waiting.
+    fn end_lingers(intake: &mut Intake, scope: &Arc<Observation>) -> Vec<Key> {
+        intake
+            .partitions
+            .iter_mut()
+            .filter(|(_, partition)| {
+                partition.lingering.is_some()
+                    && partition
+                        .pending
+                        .iter()
+                        .any(|entry| entry.core.observation.includes(scope))
+            })
+            .map(|(key, partition)| {
+                partition.lingering = None;
+                key.clone()
+            })
+            .collect()
+    }
+    /// Delivery is continuous, so a barrier only observes work accepted before
+    /// it. Rows still waiting to batch are sent now rather than after the wait.
+    pub fn barrier(
+        self: &Arc<Self>,
+        scope: &Arc<Observation>,
+    ) -> Completion<FlushReport, FlushError> {
+        let mut intake = self.intake.lock().unwrap();
+        let barrier = scope.barrier(intake.sequence, false);
+        let ready = Self::end_lingers(&mut intake, scope);
+        drop(intake);
+        for key in ready {
+            self.schedule(key);
+        }
+        barrier
     }
     pub fn shutdown(
         self: &Arc<Self>,
@@ -450,10 +575,14 @@ impl Engine {
         timeout: std::time::Duration,
     ) -> Completion<ShutdownReport, ShutdownError> {
         let (sender, mut completion) = Completion::pair();
-        let intake = self.intake.lock().unwrap();
+        let mut intake = self.intake.lock().unwrap();
         scope.close();
         let mut barrier = scope.barrier(intake.sequence, true);
+        let ready = Self::end_lingers(&mut intake, scope);
         drop(intake);
+        for key in ready {
+            self.schedule(key);
+        }
         if let Err(error) = barrier.submission() {
             completion.record_issuance(Err(error.clone().into()));
             return completion;

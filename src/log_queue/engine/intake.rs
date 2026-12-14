@@ -54,6 +54,8 @@ pub(super) struct Intake {
     pub(super) reserved_orgs: HashMap<OrgKey, usize>,
     pub(super) reserved_unknown: usize,
     pub(super) org_rows: HashMap<OrgKey, usize>,
+    /// Numbers linger timers, so a timer only starts the wait it began.
+    pub(super) lingers: u64,
 }
 
 #[derive(Default)]
@@ -124,6 +126,8 @@ impl Intake {
 pub(super) struct Partition {
     pub(super) pending: VecDeque<Entry>,
     pub(super) running: bool,
+    /// The linger timer an idle partition is waiting on, if any.
+    pub(super) lingering: Option<Linger>,
 }
 
 /// Complete writes under the intake lock, then notify callers after unlocking.
@@ -155,4 +159,11 @@ impl FinishedWrites {
             let _ = sender.send(result);
         }
     }
+}
+
+/// A partition's wait for more rows before its next upload. Dropping it, when
+/// the wait ends early, wakes and stops the timer task.
+pub(super) struct Linger {
+    pub(super) id: u64,
+    pub(super) _cancel: tokio::sync::oneshot::Sender<()>,
 }
