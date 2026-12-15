@@ -23,7 +23,7 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
     let proxy =
         support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "real-key", "real-project")
             .await;
-    let original = json!({"api_version": 2, "rows": [{"experiment_id": "fake-experiment", "id": "row", "span_attributes": {"name": "example"}}]});
+    let original = json!({"api_version": 2, "rows": [{"experiment_id": "fake-experiment", "id": "row", "metadata": {"fixture": "preserved"}, "span_attributes": {"name": "example"}}, {"id": "row2"}, {"id": "row3", "metadata": null}]});
     let response = reqwest::Client::new()
         .post(format!("{}/logs3", proxy.uri()))
         .bearer_auth("fake-key")
@@ -54,6 +54,18 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
     assert_eq!(mirrored["rows"][0]["project_id"], "real-project");
     assert_eq!(mirrored["rows"][0]["log_id"], "g");
     assert_eq!(mirrored["rows"][0]["span_attributes"]["name"], "example");
+    assert_eq!(mirrored["rows"][0]["metadata"]["fixture"], "preserved");
+    for (env, key) in [
+        ("GITHUB_RUN_ID", "github_run_id"),
+        ("GITHUB_RUN_ATTEMPT", "github_run_attempt"),
+    ] {
+        for row in mirrored["rows"].as_array().unwrap() {
+            assert_eq!(
+                row["metadata"][key].as_str(),
+                std::env::var(env).ok().filter(|v| !v.is_empty()).as_deref()
+            );
+        }
+    }
     assert_ne!(mirrored["rows"][0]["id"], "row");
 }
 

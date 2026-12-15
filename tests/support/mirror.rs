@@ -51,6 +51,18 @@ impl Proxy {
         let backend_url = backend_url.trim_end_matches('/').to_owned();
         let api_key = api_key.to_owned();
         let project_id = project_id.to_owned();
+        let ci_metadata: serde_json::Map<String, Value> = [
+            ("GITHUB_RUN_ID", "github_run_id"),
+            ("GITHUB_RUN_ATTEMPT", "github_run_attempt"),
+        ]
+        .into_iter()
+        .filter_map(|(env, key)| {
+            std::env::var(env)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| (key.to_owned(), v.into()))
+        })
+        .collect();
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -69,6 +81,7 @@ impl Proxy {
                             &backend_url,
                             &api_key,
                             &project_id,
+                            &ci_metadata,
                             &mut ids,
                             &body,
                         )) {
@@ -200,6 +213,7 @@ async fn mirror(
     backend_url: &str,
     api_key: &str,
     project_id: &str,
+    ci_metadata: &serde_json::Map<String, Value>,
     ids: &mut HashMap<String, String>,
     body: &[u8],
 ) -> anyhow::Result<()> {
@@ -217,6 +231,18 @@ async fn mirror(
         }
         row.insert("project_id".into(), project_id.into());
         row.insert("log_id".into(), "g".into());
+        if !ci_metadata.is_empty() {
+            let metadata = row
+                .entry("metadata")
+                .or_insert_with(|| Value::Object(Default::default()));
+            if metadata.is_null() {
+                *metadata = Value::Object(Default::default());
+            }
+            metadata
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("metadata is not an object"))?
+                .extend(ci_metadata.clone());
+        }
         for key in ["id", "span_id", "root_span_id"] {
             if let Some(value) = row.get_mut(key) {
                 remap_id(value, ids);
