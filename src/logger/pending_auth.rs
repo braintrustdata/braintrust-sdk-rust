@@ -97,10 +97,36 @@ impl PendingAuth {
     }
 
     pub(super) fn reserve(self: &Arc<Self>) -> Result<Reservation, BraintrustError> {
+        self.reserve_with_capacity(0, 0, |_| Ok(None))
+    }
+
+    /// Check for an earlier write and reserve capacity under the same lock
+    /// that orders submissions and captures pending writes for a flush.
+    pub(super) fn reserve_with_capacity(
+        self: &Arc<Self>,
+        rows: usize,
+        extra_if_waiting: usize,
+        reserve: impl FnOnce(
+            usize,
+        ) -> Result<
+            Option<crate::log_queue::engine::PendingCapacity>,
+            BraintrustError,
+        >,
+    ) -> Result<Reservation, BraintrustError> {
         let mut state = self.shared.lock().unwrap();
         if self.scope.any(|scope| &scope.closed) {
             return Err(closed());
         }
+        let mut count = rows;
+        if extra_if_waiting != 0
+            && state
+                .pending
+                .values()
+                .any(|(scope, _)| Arc::ptr_eq(scope, &self.scope))
+        {
+            count += extra_if_waiting;
+        }
+        let capacity = reserve(count)?;
         let (sender, receiver) = oneshot::channel();
         let id = state.next;
         state.next += 1;
@@ -118,7 +144,7 @@ impl PendingAuth {
         Ok(Reservation {
             scope: self.clone(),
             id,
-            capacity: None,
+            capacity,
         })
     }
 
@@ -221,21 +247,31 @@ impl Reservation {
             let notified = self.scope.cancelled.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let state = self.scope.shared.lock().unwrap();
-                if !state.pending.contains_key(&self.id) {
-                    return Err(ExecutionError::TimedOut.into());
-                }
-                let earlier = state
-                    .pending
-                    .range(..self.id)
-                    .any(|(_, (scope, _))| Arc::ptr_eq(scope, &self.scope.scope));
-                if !earlier {
-                    return Ok(());
-                }
+            if let Some(turn) = self.turn() {
+                return turn;
             }
             notified.await;
         }
+    }
+
+    /// Whether no write reserved earlier in this scope is still waiting, so
+    /// this one may be published now. Reservations made later never come
+    /// first, so once this is true it stays true.
+    pub(crate) fn is_turn(&self) -> bool {
+        matches!(self.turn(), Some(Ok(())))
+    }
+
+    /// `None` while an earlier write in this scope is still waiting.
+    fn turn(&self) -> Option<Result<(), BraintrustError>> {
+        let state = self.scope.shared.lock().unwrap();
+        if !state.pending.contains_key(&self.id) {
+            return Some(Err(ExecutionError::TimedOut.into()));
+        }
+        let earlier = state
+            .pending
+            .range(..self.id)
+            .any(|(_, (scope, _))| Arc::ptr_eq(scope, &self.scope.scope));
+        (!earlier).then_some(Ok(()))
     }
 
     /// Atomically move a reservation into the queue, so a flush covers it once.
@@ -316,6 +352,9 @@ pub(crate) async fn summarize(writes: Vec<Write>) -> Receipt {
     for result in results {
         match result {
             Ok(_) => delivered += 1,
+            // A write rejected for an invalid score was never queued, so it
+            // neither delivered nor failed delivery.
+            Err(WriteError::InvalidScore(_)) => {}
             Err(WriteError::Admission(error)) => return Err(error.into()),
             Err(WriteError::Execution(error)) => return Err(error.into()),
             Err(WriteError::Delivery(error)) => {

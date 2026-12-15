@@ -37,6 +37,9 @@ impl DeliveryError {
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum WriteError {
+    /// The write carried an invalid score and was rejected before queuing.
+    #[error(transparent)]
+    InvalidScore(#[from] crate::InvalidScore),
     #[error(transparent)]
     Admission(#[from] EnqueueError),
     #[error(transparent)]

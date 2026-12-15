@@ -252,11 +252,82 @@ impl Engine {
             None,
         );
     }
+    /// Admit related writes, such as one feedback call's rows, together: all of
+    /// them are queued or, if any would not fit its organization or the queue,
+    /// none are. Capacity reserved for them is released first and the limits
+    /// are checked against each row's final organization.
+    pub fn submit_group(
+        self: &Arc<Self>,
+        core: Arc<LogQueueCore>,
+        commands: Vec<SubmitCommand>,
+        permit: Option<&mut PendingCapacity>,
+    ) -> Vec<Completion<DeliveryReceipt, WriteError>> {
+        let mut completions = Vec::with_capacity(commands.len());
+        let commands: Vec<_> = commands
+            .into_iter()
+            .map(|command| {
+                let (sender, completion) = Completion::pair();
+                completions.push(completion);
+                let sender = crate::internal::write_outcome::WriteResponder::new(sender, None);
+                (command, Some(sender))
+            })
+            .collect();
+        let results = self.enqueue_with(core, commands, permit, true);
+        for (completion, result) in completions.iter_mut().zip(results) {
+            completion.record_issuance(result.map_err(WriteError::Admission));
+        }
+        completions
+    }
     fn enqueue(
         self: &Arc<Self>,
         core: Arc<LogQueueCore>,
         commands: impl IntoIterator<Item = (SubmitCommand, Option<WriteSender>)>,
+        reserved: Option<&mut PendingCapacity>,
+    ) -> Vec<Result<(), EnqueueError>> {
+        self.enqueue_with(core, commands, reserved, false)
+    }
+    /// Why a group of writes cannot all be admitted now, if any would not fit.
+    fn group_rejection(
+        &self,
+        core: &LogQueueCore,
+        intake: &Intake,
+        prepared: &[(SubmitCommand, Key, Option<WriteSender>)],
+    ) -> Option<EnqueueError> {
+        if core.observation.closed() {
+            return Some(EnqueueError::Closed);
+        }
+        let count = prepared.len();
+        let client_rows = core.observation.root().len()
+            + intake
+                .reserved_clients
+                .get(&(core.observation.root() as *const _ as usize))
+                .copied()
+                .unwrap_or(0);
+        let mut per_org: std::collections::HashMap<&partition::OrgKey, usize> = Default::default();
+        for (_, key, _) in prepared {
+            *per_org.entry(&key.route).or_default() += 1;
+        }
+        let full = self
+            .config
+            .max_rows
+            .is_some_and(|max| intake.retained + intake.reserved + count > max)
+            || self.config.max_org_rows.is_some_and(|max| {
+                per_org.iter().any(|(route, added)| {
+                    intake.org_rows.get(*route).copied().unwrap_or(0)
+                        + intake.reserved_orgs.get(*route).copied().unwrap_or(0)
+                        + added
+                        > max
+                })
+            })
+            || client_rows + count > core.settings.config.queue_max_size();
+        full.then_some(EnqueueError::Full)
+    }
+    fn enqueue_with(
+        self: &Arc<Self>,
+        core: Arc<LogQueueCore>,
+        commands: impl IntoIterator<Item = (SubmitCommand, Option<WriteSender>)>,
         mut reserved: Option<&mut PendingCapacity>,
+        whole: bool,
     ) -> Vec<Result<(), EnqueueError>> {
         let prepared: Vec<_> = commands
             .into_iter()
@@ -269,7 +340,23 @@ impl Engine {
         let mut results = Vec::new();
         let mut ready = Vec::new();
         let mut intake = self.intake.lock().unwrap();
+        let mut group_error = None;
+        if whole {
+            // Release the group's reservation before checking it against the
+            // rows' final organizations.
+            if let Some(permit) = reserved.take() {
+                for _ in 0..prepared.len() {
+                    permit.release_one(&mut intake);
+                }
+            }
+            group_error = self.group_rejection(&core, &intake, &prepared);
+        }
         for (command, key, sender) in prepared {
+            if let Some(error) = group_error {
+                results.push(Err(error));
+                rejected.push((command, sender, error));
+                continue;
+            }
             if let Some(permit) = reserved.as_deref_mut() {
                 permit.release_one(&mut intake);
             }

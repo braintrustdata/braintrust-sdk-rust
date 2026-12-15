@@ -204,7 +204,9 @@ impl Observation {
                     })),
                     Some(WriteError::Execution(error)) => Err(FlushError::Execution(error)),
                     Some(WriteError::Admission(error)) => Err(FlushError::Admission(error)),
-                    None => Ok(FlushReport {
+                    // Invalid scores are rejected before a write is queued, so
+                    // no retired write carries one.
+                    Some(WriteError::InvalidScore(_)) | None => Ok(FlushReport {
                         delivered: waiter.delivered,
                     }),
                 };
@@ -231,6 +233,18 @@ impl Observation {
         drop(state);
         if let Some(parent) = &self.parent {
             parent.record_loss(preparation, visited);
+        }
+    }
+    /// Report a write rejected before admission, such as for an invalid score,
+    /// to live watches. Nothing was reserved or queued, so no row is counted.
+    pub fn reject(&self, error: &WriteError) {
+        let state = self.state.lock().unwrap();
+        for watch in Self::live_watches(&state) {
+            watch.fail(error);
+        }
+        drop(state);
+        if let Some(parent) = &self.parent {
+            parent.reject(error);
         }
     }
     /// Count a write rejected at admission.

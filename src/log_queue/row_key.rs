@@ -11,6 +11,13 @@ pub(crate) struct RowKey {
     pub(crate) prompt_session_id: Option<String>,
     pub(crate) log_id: Option<String>,
     pub(crate) row_id: String,
+    /// The queue entry of a feedback row. Feedback rows keep their own audit
+    /// source and metadata, so they are never merged with other rows.
+    pub(crate) feedback_entry: Option<usize>,
+    /// How many feedback rows for this row id precede this row in the job.
+    /// A row only merges into earlier rows of the same generation, so an update
+    /// after feedback is never folded into a row sent before that feedback.
+    pub(crate) generation: usize,
 }
 
 impl RowKey {
@@ -23,6 +30,8 @@ impl RowKey {
             prompt_session_id: row.destination.prompt_session_id().map(|s| s.to_string()),
             log_id: row.destination.log_id().map(|s| s.to_string()),
             row_id: row.id.clone(),
+            feedback_entry: None,
+            generation: 0,
         }
     }
 }
@@ -40,8 +49,8 @@ mod tests {
             id: "row-1".to_string(),
             is_merge: None,
             merge_paths: None,
-            span_id: "span-1".to_string(),
-            root_span_id: "root-1".to_string(),
+            span_id: Some("span-1".to_string()),
+            root_span_id: Some("root-1".to_string()),
             span_parents: None,
             destination: LogDestination::experiment("exp-123"),
             org_id: "org-1".to_string(),
@@ -57,7 +66,7 @@ mod tests {
             context: None,
             span_attributes: None,
             extra: HashMap::new(),
-            created: Utc::now(),
+            created: Some(Utc::now()),
             xact_id: None,
             object_delete: None,
             audit_source: None,
