@@ -2,66 +2,167 @@
 
 # braintrust-sdk-rust
 
-Rust SDK for [Braintrust](https://braintrust.dev) logging and tracing.
-
-> **Early Development Notice**: This SDK is in early development (alpha). Expect backwards-incompatible changes between releases until we reach 1.0.
+Rust SDK for [Braintrust](https://braintrust.dev) logging, tracing, and evaluations.
+This alpha SDK may introduce breaking changes before 1.0.
 
 ## Installation
 
-Add this to your `Cargo.toml`:
+Requires Rust 1.88 or newer.
+
+The examples in this README track the `main` branch. The latest published
+release, `0.1.0-alpha.2`, predates this API, so depend on the repository until
+the next release is published:
 
 ```toml
 [dependencies]
-braintrust-sdk-rust = "0.1.0-alpha.1"
+braintrust-sdk-rust = { git = "https://github.com/braintrustdata/braintrust-sdk-rust" }
+# For the async example below:
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-## Usage
+## Logging and tracing
 
-```rust
-use braintrust_sdk_rust::{BraintrustClient, BraintrustClientConfig, SpanLog};
+Set `BRAINTRUST_API_KEY`, then create a client:
+
+```rust,no_run
+use braintrust_sdk_rust::{BraintrustClient, SpanLog};
 use serde_json::json;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Create a client pointing to your Braintrust instance
-    let client = BraintrustClient::new(
-        BraintrustClientConfig::new("https://api.braintrust.dev")
-    )?;
-
-    // Create a span for logging
-    let span = client
-        .span_builder("your-api-token", "your-org-id")
-        .project_name("my-project")
-        .build();
-
-    // Log input/output using span.log() with the builder pattern
-    span.log(
-        SpanLog::builder()
-            .input(json!({"prompt": "Hello, world!"}))
-            .output(json!({"response": "Hi there!"}))
-            .build()
-            .expect("Failed to build SpanLog")
-    ).await;
-
-    // Flush the span data to Braintrust
-    span.flush().await?;
+    let client = BraintrustClient::builder().default_project("my-project").build().await?;
+    let span = client.span_builder().await?.name("greeting").build();
+    span.log(SpanLog::builder()
+        .input(json!({"prompt": "Hello"}))
+        .output(json!({"response": "Hi!"}))
+        .build());
+    span.end().await?;
     client.flush().await?;
-
     Ok(())
 }
 ```
 
-## Features
+Writes are submitted when called. A flush covers every accepted write still
+pending when `flush()` is called, and fails if any of them fails. A batch that
+fails before the flush starts has already retired: its own write completions
+report the failure, and the flush does not. To confirm a particular write, await
+its completion, as with `span.end()` above; await the flush before exiting so
+pending writes are delivered.
 
-- **Span-based logging**: Create spans to track LLM calls and other operations
-- **Usage metrics extraction**: Built-in extractors for OpenAI and Anthropic usage metrics
-- **Async-first**: Built on Tokio for high-performance async operations
-- **Background submission**: Logs are submitted in the background to minimize latency
+Operations return `Completion<T, E>`. Await one to obtain the result; dropping the
+completion leaves accepted work running. `completion.submission()` reports immediate
+rejection, such as a full or closed queue. High-level operations can still fail later
+during registration or delivery. Repeated `span.end()` calls observe the same final
+write. Ended spans ignore further mutations.
 
-## Generated REST API client
+## Synchronous applications
 
-The SDK includes a typed REST API client at `braintrust_sdk_rust::api`.
-See the [API client README](crates/braintrust-api-client/README.md) for usage.
+The same calls work on ordinary threads. Use `blocking_wait()` to observe a result:
+
+```rust,no_run
+use braintrust_sdk_rust::{BraintrustClient, SpanLog};
+
+fn main() -> anyhow::Result<()> {
+    let client = BraintrustClient::builder().default_project("my-project").build().blocking_wait()?;
+    let span = client.span_builder().blocking_wait()?.build();
+    span.log(SpanLog::builder().input("hello").build());
+    span.end().blocking_wait()?;
+    client.flush().blocking_wait()?;
+    Ok(())
+}
+```
+
+Pending blocking waits return `BlockingWaitError::InRuntime` in an entered Tokio
+context; use `.await` there. `blocking_wait_timeout(duration)` limits the wait
+without cancelling the operation.
+
+The SDK selects one process-wide runtime on first use: the current Tokio runtime,
+or an SDK-owned runtime when called outside Tokio. To choose explicitly, call
+`configure_service(ServiceConfig::builder().runtime(ServiceRuntime::Dedicated).build())`
+before using the SDK, or select `ServiceRuntime::Handle(handle)`. A supplied runtime
+must have I/O and timers enabled and keep progressing while you wait. If it stops,
+pending queued rows move to the SDK runtime; in-flight operations may fail with
+`ExecutionError::WorkerLost`. Synchronous evaluation callbacks run on a separate
+blocking pool so their delivery waits do not occupy that runtime’s blocking threads.
+
+`client.shutdown(timeout)` stops writes through that facade and its derived handles,
+and waits for accepted writes. It does not stop other clients. Await evaluation runs
+or call `BtEvalRunner::finish()` before shutting down their recording client.
+
+## Evaluations
+
+Use `eval::run(options)` for local computation or `client.eval(options)` to record
+each case in a Braintrust experiment as an `eval` root span, with a `task` span
+and one `score` span per scorer beneath it. Recorded inputs, outputs and
+expected values require `Serialize`; local values do not.
+
+```rust,no_run
+use braintrust_sdk_rust::eval::{self, Case, EvalDefinition, EvalOpts, ExactMatch, SimpleFnTask};
+
+# async fn example() -> anyhow::Result<()> {
+let definition = EvalDefinition::new(
+    Box::new(SimpleFnTask::new(|input: &usize| Ok(input * 2))),
+    vec![Box::new(ExactMatch::new())],
+)?;
+let summary = eval::run(EvalOpts::builder()
+    .name("double".into())
+    .definition(definition)
+    .source(vec![Case::builder().input(3).expected(6).build()].into())
+    .quiet(true)
+    .build()).await?;
+assert_eq!(summary.results()[0].output(), Some(&6));
+# Ok(())
+# }
+```
+
+Scoring closures passed to `scorer` or `SyncFnScorer` may return a bare `f64`
+(named after the scorer), an `Option<f64>` where `None` records no score, a
+`Score`, or a list of named scores. Any type implementing `eval::IntoScores`
+works, and every value must be finite and between 0 and 1.
+
+```rust,no_run
+use braintrust_sdk_rust::eval::{Score, ScorerArgs, SyncFnScorer};
+
+let exact = SyncFnScorer::new("exact", |args: ScorerArgs<'_, String, String>| {
+    Ok(args.expected().map(|expected| f64::from(expected == args.output())))
+});
+let detailed = SyncFnScorer::new("detailed", |args: ScorerArgs<'_, String, String>| {
+    let length = args.output().len();
+    Ok(vec![
+        Score::new("short", f64::from(length < 20)),
+        Score::new("nonempty", f64::from(length > 0)),
+    ])
+});
+```
+
+Expected values have the output's type by default. `EvalDefinition::with_expected`
+accepts a different expected type, such as a string label scored against a
+structured answer; it carries through cases, task hooks, scorers, results and
+dataset sources.
+
+A run needs at least one scorer; it fails before reading cases otherwise.
+`EvalOpts` `metadata` and `tags` describe the experiment and are recorded when it
+is registered; they are not copied onto cases. `max_concurrency` has no limit
+unless set, as in the TypeScript SDK, so every case starts as soon as the source
+yields it. Set a limit for large sources or rate-limited tasks.
+
+Definitions can be reused with fresh sources. `DatasetCaseSource` reads a dataset
+on demand and can pin a snapshot version. Run failures retain completed cases in
+`EvalRunError::partial()`. Reporters attach through `options.with_reporter(...)`;
+reporting or recording errors preserve computed results.
+
+For `bt eval`, use `BtEvalRunner::from_env()` and finish with `runner.finish()`.
+Its `summary` event carries `EvalSummary::experiment_summary`, the experiment
+summary that `bt` reads, without case inputs or outputs.
+See the [async](examples/eval_async.rs) and [sync](examples/eval_sync.rs) examples.
+
+## REST API and usage metrics
+
+Typed endpoint requests are available through `braintrust_sdk_rust::api` and the
+standalone [API client crate](crates/braintrust-api-client/README.md). Provider
+responses can be inspected with `extract_openai_usage` and `extract_anthropic_usage`.
 
 ## Preserving existing span provenance
 
@@ -86,34 +187,6 @@ For programmatic configuration, use
 `BraintrustClient::builder().custom_ca_bundle_pem(pem)`. The existing
 `.ca_bundle(path)` method remains available when the PEM bundle is stored in a
 file.
-
-## Extracting Usage Metrics
-
-The SDK includes helpers for extracting usage metrics from provider responses:
-
-```rust
-use braintrust_sdk_rust::{extract_openai_usage, extract_anthropic_usage};
-use serde_json::json;
-
-// Extract from OpenAI response
-let openai_response = json!({
-    "usage": {
-        "prompt_tokens": 100,
-        "completion_tokens": 50,
-        "total_tokens": 150
-    }
-});
-let usage = extract_openai_usage(&openai_response);
-
-// Extract from Anthropic response
-let anthropic_response = json!({
-    "usage": {
-        "input_tokens": 100,
-        "output_tokens": 50
-    }
-});
-let usage = extract_anthropic_usage(&anthropic_response);
-```
 
 ## Organizations and projects
 
@@ -158,4 +231,4 @@ configure_service(ServiceConfig::builder()
 
 ## License
 
-This project is licensed under the [Apache License, Version 2.0](LICENSE).
+[Apache License, Version 2.0](LICENSE).
