@@ -147,6 +147,87 @@ async fn a_flush_leaves_other_clients_rows_waiting() {
     assert_eq!(rows_per_upload(&waiting_server).await, [1]);
 }
 
+#[tokio::test]
+async fn a_flush_releases_lingering_predecessors_in_call_order() {
+    let server = server().await;
+    let first = client(&server, LONG, Some(10)).await;
+    let second = client(&server, LONG, Some(20)).await;
+    let flushing = client(&server, Duration::ZERO, None).await;
+    let unrelated = client(&server, LONG, Some(30)).await;
+
+    first.log_rows_with_credentials("token", "org-1", Some("org"), [versioned_row("a", 1)]);
+    second.log_rows_with_credentials(
+        "token",
+        "org-1",
+        Some("org"),
+        [versioned_row("a", 2), versioned_row("b", 3)],
+    );
+    flushing.log_rows_with_credentials("token", "org-1", Some("org"), [versioned_row("b", 4)]);
+    unrelated.log_rows_with_credentials("token", "org-1", Some("org"), [versioned_row("c", 5)]);
+
+    tokio::time::timeout(Duration::from_secs(5), flushing.flush())
+        .await
+        .expect("flush releases both predecessor partitions")
+        .expect("flush delivers the update");
+    assert_eq!(uploaded_versions(&server).await, [1, 2, 3, 4]);
+    unrelated.flush().await.expect("unrelated flush");
+    assert_eq!(uploaded_versions(&server).await, [1, 2, 3, 4, 5]);
+}
+
+fn versioned_row(id: &str, version: u64) -> serde_json::Map<String, serde_json::Value> {
+    json!({"id": id, "project_id": "project", "log_id": "g", "output": version})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+async fn uploaded_versions(server: &MockServer) -> Vec<u64> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == "/logs3")
+        .flat_map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["output"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn shutdown_releases_the_predecessor_of_a_write_waiting_for_login() {
+    let server = server().await;
+    let first = logging_in_client(&server).await;
+    first.wait_for_login().await.expect("first login");
+    first
+        .log_rows([versioned_row("a", 1)])
+        .await
+        .expect("queued");
+
+    let shutting_down = BraintrustClient::builder()
+        .api_key("other-key")
+        .api_url(server.uri())
+        .app_url(server.uri())
+        .with_batch_linger(Duration::ZERO)
+        .build()
+        .await
+        .expect("client");
+    let write = shutting_down.log_rows([versioned_row("a", 2)]);
+
+    shutting_down
+        .shutdown(Duration::from_secs(5))
+        .await
+        .expect("shutdown delivers the update after its predecessor");
+    write.await.expect("queued");
+    assert_eq!(uploaded_versions(&server).await, [1, 2]);
+}
+
 /// A client whose login takes a moment, so writes made at once wait for it.
 async fn logging_in_client(server: &MockServer) -> BraintrustClient {
     Mock::given(method("POST"))

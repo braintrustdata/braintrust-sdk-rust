@@ -348,6 +348,7 @@ impl Engine {
         let mut results = Vec::new();
         let mut ready = Vec::new();
         let mut lingers = Vec::new();
+        let mut urgent_rows = Vec::new();
         let urgent = reserved.as_ref().is_some_and(|reserved| reserved.urgent);
         let mut intake = self.intake.lock().unwrap();
         let mut group_error = None;
@@ -424,6 +425,10 @@ impl Engine {
                     .insert(sequence, key.clone());
             }
 
+            if urgent {
+                urgent_rows.push((key.clone(), sequence));
+            }
+
             let route = key.route.clone();
             let next_linger = intake.lingers + 1;
             let partition = intake.partitions.entry(key.clone()).or_default();
@@ -455,6 +460,8 @@ impl Engine {
                 }
             }
         }
+        // A flush can cover a reserved write before it reaches the queue.
+        ready.extend(intake.end_lingers(urgent_rows));
         drop(intake);
         for (command, sender, error) in rejected {
             core.rejected(command, error);
@@ -534,25 +541,20 @@ impl Engine {
         }
     }
 
-    /// The lingering partitions holding rows that a flush or shutdown of
-    /// `scope` covers, so their jobs can start now. Other partitions keep
-    /// waiting.
-    fn end_lingers(intake: &mut Intake, scope: &Arc<Observation>) -> Vec<Key> {
-        intake
+    /// Release covered rows and any earlier writes they depend on.
+    fn end_scope_lingers(intake: &mut Intake, scope: &Arc<Observation>) -> Vec<Key> {
+        let covered = intake
             .partitions
-            .iter_mut()
-            .filter(|(_, partition)| {
-                partition.lingering.is_some()
-                    && partition
-                        .pending
-                        .iter()
-                        .any(|entry| entry.core.observation.includes(scope))
+            .iter()
+            .filter_map(|(key, partition)| {
+                let last = partition
+                    .pending
+                    .iter()
+                    .rfind(|entry| entry.core.observation.includes(scope))?;
+                Some((key.clone(), last.sequence))
             })
-            .map(|(key, partition)| {
-                partition.lingering = None;
-                key.clone()
-            })
-            .collect()
+            .collect();
+        intake.end_lingers(covered)
     }
     /// Delivery is continuous, so a barrier only observes work accepted before
     /// it. Rows still waiting to batch are sent now rather than after the wait.
@@ -562,7 +564,7 @@ impl Engine {
     ) -> Completion<FlushReport, FlushError> {
         let mut intake = self.intake.lock().unwrap();
         let barrier = scope.barrier(intake.sequence, false);
-        let ready = Self::end_lingers(&mut intake, scope);
+        let ready = Self::end_scope_lingers(&mut intake, scope);
         drop(intake);
         for key in ready {
             self.schedule(key);
@@ -578,7 +580,7 @@ impl Engine {
         let mut intake = self.intake.lock().unwrap();
         scope.close();
         let mut barrier = scope.barrier(intake.sequence, true);
-        let ready = Self::end_lingers(&mut intake, scope);
+        let ready = Self::end_scope_lingers(&mut intake, scope);
         drop(intake);
         for key in ready {
             self.schedule(key);
