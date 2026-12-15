@@ -29,8 +29,11 @@ jobs:
         with:
           toolchain: stable
 
+      # Pinned to the commit that marks HTTP client enums non-exhaustive
+      # (gpu-cli/openapi-to-rust#132). Switch to the first crates.io release
+      # that includes it.
       - name: Install API client generator
-        run: cargo install openapi-to-rust --version 0.24.0 --locked
+        run: cargo install openapi-to-rust --git https://github.com/Qard/openapi-to-rust --rev b5cb01b860ece8c9128214e122b41d97d0bed79e --locked
 
       - name: Update schema pin and generate API client
         id: generate
