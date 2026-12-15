@@ -1,4 +1,5 @@
 use braintrust_sdk_rust::{configure_service, ServiceConfig, ServiceRuntime};
+pub(crate) mod mirror;
 
 /// Each test has its own Tokio runtime, but the SDK service belongs to the
 /// whole test binary. Give ordinary integration tests a runtime that lives
@@ -13,13 +14,24 @@ pub fn use_dedicated_runtime() {
 }
 
 /// A Wiremock server whose startup configures the integration test SDK runtime.
-pub struct MockServer(wiremock::MockServer);
+pub struct MockServer {
+    server: wiremock::MockServer,
+    proxy: Option<mirror::Proxy>,
+}
 
 impl MockServer {
     pub async fn start() -> Self {
         use_dedicated_runtime();
         // Each fixture needs its own endpoint for the process-wide SDK caches.
-        Self(wiremock::MockServer::builder().start().await)
+        let server = wiremock::MockServer::builder().start().await;
+        let proxy = mirror::Proxy::from_env(&server.uri()).await;
+        Self { server, proxy }
+    }
+
+    pub fn uri(&self) -> String {
+        self.proxy
+            .as_ref()
+            .map_or_else(|| self.server.uri(), |proxy| proxy.uri())
     }
 }
 
@@ -27,7 +39,7 @@ impl std::ops::Deref for MockServer {
     type Target = wiremock::MockServer;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.server
     }
 }
 

@@ -841,3 +841,6 @@ async fn clients_share_project_resolution_within_an_organization() {
     first.unwrap();
     second.unwrap();
 }
+
+#[path = "support/mirror_case.rs"]
+mod mirror_case;
