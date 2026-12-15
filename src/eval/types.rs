@@ -2,40 +2,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 
+use super::CaseError;
 use crate::SpanHandle;
 
-/// A single test case for evaluation
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Case<I, O>
-where
-    I: Clone,
-    O: Clone,
-{
+/// A single test case for evaluation: an input and an optional expected value.
+///
+/// `E` is the type of the expected (reference) value. A case does not depend
+/// on the task's output type, so the same cases can be read for tasks with
+/// different outputs. In an evaluation the expected type defaults to the
+/// output type; see [`EvalDefinition::with_expected`](super::EvalDefinition::with_expected)
+/// for an expected type that differs from it.
+#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+pub struct Case<I, E> {
     /// The input to the task
-    pub input: I,
-    /// The expected output (optional)
-    pub expected: Option<O>,
+    pub(crate) input: I,
+    /// The expected value (optional)
+    pub(crate) expected: Option<E>,
     /// Additional metadata for this case
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Map<String, Value>>,
+    pub(crate) metadata: Option<Map<String, Value>>,
     /// Tags for categorizing this case
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    pub(crate) tags: Option<Vec<String>>,
     /// Unique identifier for this case
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
+    pub(crate) id: Option<String>,
     /// Transaction ID for dataset linking
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub xact_id: Option<String>,
+    pub(crate) xact_id: Option<String>,
     /// Creation timestamp
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub(crate) created: Option<String>,
 }
 
-impl<I, O> Default for Case<I, O>
+impl<I, E> Default for Case<I, E>
 where
-    I: Default + Clone,
-    O: Clone,
+    I: Default,
 {
     fn default() -> Self {
         Self {
@@ -50,144 +52,184 @@ where
     }
 }
 
-/// A single score result
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One named score produced by a scorer for a case.
+///
+/// A score is either a number or explicitly skipped. Evaluation runs accept
+/// numbers that are finite and between 0 and 1, and report any other value as
+/// a failure of the scorer that produced it. Skipped scores mean the scorer
+/// chose not to judge this case. They stay in the case result, serialize their
+/// value as `null`, and are left out of summary statistics and recorded scores.
+///
+/// ```
+/// use braintrust_sdk_rust::eval::Score;
+/// let scored = Score::new("accuracy", 0.75);
+/// assert_eq!(scored.score(), Some(0.75));
+/// let skipped = Score::skipped("relevance");
+/// assert!(skipped.is_skipped());
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Score {
     /// Name of the score metric
-    pub name: String,
-    /// Numeric score value
-    pub score: f64,
+    pub(crate) name: String,
+    /// Numeric score value, or `None` for a skipped score.
+    pub(crate) score: Option<f64>,
     /// Additional metadata about the score
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Map<String, Value>>,
+    pub(crate) metadata: Option<Map<String, Value>>,
 }
 
 impl Score {
+    /// A numeric score.
     pub fn new(name: impl Into<String>, score: f64) -> Self {
         Self {
             name: name.into(),
-            score,
+            score: Some(score),
             metadata: None,
         }
     }
 
-    pub fn with_metadata(
-        name: impl Into<String>,
-        score: f64,
-        metadata: Map<String, Value>,
-    ) -> Self {
+    /// A score the scorer chose not to produce for this case.
+    pub fn skipped(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            score,
-            metadata: Some(metadata),
+            score: None,
+            metadata: None,
         }
+    }
+
+    /// Attach metadata explaining this score.
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// The numeric value, or `None` if the score was skipped.
+    pub fn score(&self) -> Option<f64> {
+        self.score
+    }
+    pub fn is_skipped(&self) -> bool {
+        self.score.is_none()
+    }
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
     }
 }
 
 /// Collection of scores
 pub type Scores = Vec<Score>;
 
-/// Arguments passed to a scorer
-#[derive(Debug)]
-pub struct ScorerArgs<'a, I, O> {
+/// Arguments passed to a scorer.
+///
+/// `E` is the expected value's type, which defaults to the output type `O`.
+#[derive(Debug, bon::Builder)]
+pub struct ScorerArgs<'a, I, O, E = O> {
     /// The input that was provided
-    pub input: &'a I,
+    pub(crate) input: &'a I,
     /// The output that was produced
-    pub output: &'a O,
-    /// The expected output (if available)
-    pub expected: Option<&'a O>,
+    pub(crate) output: &'a O,
+    /// The expected value (if available)
+    pub(crate) expected: Option<&'a E>,
     /// Metadata from the case
-    pub metadata: Option<&'a Map<String, Value>>,
+    pub(crate) metadata: Option<&'a Map<String, Value>>,
 }
 
 /// Result of evaluating a single case
 #[derive(Debug, Serialize)]
-pub struct EvalResult<I, O> {
+pub struct EvalResult<I, O, E = O> {
     /// The input that was provided
-    pub input: I,
+    pub(crate) input: I,
     /// The output that was produced (None if task failed)
-    pub output: Option<O>,
-    /// The expected output (if available)
+    pub(crate) output: Option<O>,
+    /// The expected value (if available)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected: Option<O>,
+    pub(crate) expected: Option<E>,
     /// Scores from all scorers
-    pub scores: Scores,
+    pub(crate) scores: Scores,
     /// Metadata from the case and task
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Map<String, Value>>,
+    pub(crate) metadata: Option<Map<String, Value>>,
     /// Tags from the case and task
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
-    /// Error message if evaluation failed
+    pub(crate) tags: Option<Vec<String>>,
+    /// Computation failures, with task/scorer identity and original causes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) errors: Vec<CaseError>,
+    /// Source case identity and dataset transaction information.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub(crate) case_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) xact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) created: Option<String>,
     /// Span ID for this evaluation
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub span_id: Option<String>,
+    pub(crate) span_id: Option<String>,
 }
 
 /// Aggregated score statistics
 #[derive(Debug, Clone, Serialize)]
 pub struct ScoreStats {
     /// Name of the score metric
-    pub name: String,
+    pub(crate) name: String,
     /// Average score across all cases
-    pub mean: f64,
+    pub(crate) mean: f64,
     /// Minimum score
-    pub min: f64,
+    pub(crate) min: f64,
     /// Maximum score
-    pub max: f64,
+    pub(crate) max: f64,
     /// Number of scores
-    pub count: usize,
+    pub(crate) count: usize,
 }
 
 /// Summary of evaluation results
 #[derive(Debug, Serialize)]
-pub struct EvalSummary<I, O> {
+pub struct EvalSummary<I, O, E = O> {
     /// Name of the evaluation
-    pub name: String,
+    pub(crate) name: String,
     /// All individual results
-    pub results: Vec<EvalResult<I, O>>,
+    pub(crate) results: Vec<EvalResult<I, O, E>>,
     /// Aggregated score statistics
-    pub score_stats: Vec<ScoreStats>,
+    pub(crate) score_stats: Vec<ScoreStats>,
     /// Total number of cases evaluated
-    pub total_cases: usize,
-    /// Number of successful evaluations
-    pub successful_cases: usize,
-    /// Number of failed evaluations
-    pub failed_cases: usize,
-    /// Dataset ID (if using Braintrust dataset)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dataset_id: Option<String>,
+    pub(crate) total_cases: usize,
+    /// Cases without task/scorer errors, independently of recording status.
+    pub(crate) successful_cases: usize,
+    /// Cases with task/scorer errors, independently of recording status.
+    pub(crate) failed_cases: usize,
 }
 
-impl<I, O> EvalSummary<I, O> {
-    /// Compute score statistics from results
-    pub fn compute_stats(results: &[EvalResult<I, O>]) -> Vec<ScoreStats> {
-        use std::collections::HashMap;
-
-        let mut score_map: HashMap<String, Vec<f64>> = HashMap::new();
-
-        for result in results {
-            if result.error.is_none() {
-                for score in &result.scores {
-                    score_map
-                        .entry(score.name.clone())
-                        .or_default()
-                        .push(score.score);
-                }
+impl<I, O, E> EvalSummary<I, O, E> {
+    /// Compute statistics from scores that were actually produced, including
+    /// successful scorers in cases where another scorer failed.
+    ///
+    /// Statistics are listed in the order their score names first appear in
+    /// `results`. Skipped scores are not counted, so a name whose scores were
+    /// all skipped has no statistics.
+    pub fn compute_stats(results: &[EvalResult<I, O, E>]) -> Vec<ScoreStats> {
+        let mut order: Vec<(String, Vec<f64>)> = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for score in results.iter().flat_map(|result| &result.scores) {
+            // Record the name's position even when this score is skipped, so a
+            // skipped first appearance still sets the order.
+            let slot = *index.entry(score.name.clone()).or_insert_with(|| {
+                order.push((score.name.clone(), Vec::new()));
+                order.len() - 1
+            });
+            if let Some(value) = score.score {
+                order[slot].1.push(value);
             }
         }
-
-        score_map
+        order
             .into_iter()
+            .filter(|(_, scores)| !scores.is_empty())
             .map(|(name, scores)| {
                 let count = scores.len();
-                let sum: f64 = scores.iter().sum();
-                let mean = if count > 0 { sum / count as f64 } else { 0.0 };
+                let mean = scores.iter().sum::<f64>() / count as f64;
                 let min = scores.iter().copied().fold(f64::INFINITY, f64::min);
                 let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
                 ScoreStats {
                     name,
                     mean,
@@ -200,27 +242,74 @@ impl<I, O> EvalSummary<I, O> {
     }
 }
 
-/// Hooks provided to tasks for instrumentation and metadata
-pub struct TaskHooks<'a, I, O> {
-    /// Span handle for logging
-    pub span: &'a SpanHandle,
-    /// Expected output (if available)
-    pub expected: Option<&'a O>,
+/// Hooks provided to tasks for instrumentation and metadata.
+///
+/// `E` is the expected value's type, which defaults to the output type `O`.
+pub struct TaskHooks<'a, I, O, E = O> {
+    /// Optional span handle supplied by the recording adapter.
+    pub(crate) span: Option<&'a SpanHandle>,
+    /// Expected value (if available)
+    pub(crate) expected: Option<&'a E>,
     /// Mutable metadata map for the task to add context
-    pub metadata: Arc<Mutex<Map<String, Value>>>,
+    pub(crate) metadata: Arc<Mutex<Map<String, Value>>>,
     /// Mutable tags list for the task to add categorization
-    pub tags: Arc<Mutex<Vec<String>>>,
-    /// Phantom data for input type
-    _phantom: std::marker::PhantomData<I>,
+    pub(crate) tags: Arc<Mutex<Vec<String>>>,
+    /// Phantom data for the input and output types
+    _phantom: std::marker::PhantomData<fn() -> (I, O)>,
 }
 
 impl<'a, I, O> TaskHooks<'a, I, O> {
+    /// Hooks recording to `span`, with an expected value of the output type.
+    /// Use [`with_expected`](Self::with_expected) for another expected type.
     pub fn new(span: &'a SpanHandle, expected: Option<&'a O>) -> Self {
+        Self::for_case(Some(span), expected, None, None)
+    }
+
+    /// Hooks for computation without a client, runtime or recording span,
+    /// with an expected value of the output type. Use
+    /// [`local_with_expected`](Self::local_with_expected) for another
+    /// expected type.
+    pub fn local(expected: Option<&'a O>) -> Self {
+        Self::for_case(None, expected, None, None)
+    }
+}
+
+impl<'a, I, O, E> TaskHooks<'a, I, O, E> {
+    /// [`new`](TaskHooks::new) with an expected value of its own type `E`.
+    pub fn with_expected(span: &'a SpanHandle, expected: Option<&'a E>) -> Self {
+        Self::for_case(Some(span), expected, None, None)
+    }
+
+    /// [`local`](TaskHooks::local) with an expected value of its own type `E`.
+    pub fn local_with_expected(expected: Option<&'a E>) -> Self {
+        Self::for_case(None, expected, None, None)
+    }
+
+    pub(crate) fn for_case(
+        span: Option<&'a SpanHandle>,
+        expected: Option<&'a E>,
+        metadata: Option<Map<String, Value>>,
+        tags: Option<Vec<String>>,
+    ) -> Self {
         Self {
             span,
             expected,
-            metadata: Arc::new(Mutex::new(Map::new())),
-            tags: Arc::new(Mutex::new(Vec::new())),
+            metadata: Arc::new(Mutex::new(metadata.unwrap_or_default())),
+            tags: Arc::new(Mutex::new(tags.unwrap_or_default())),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn rebind<'b>(
+        &self,
+        span: Option<&'b SpanHandle>,
+        expected: Option<&'b E>,
+    ) -> TaskHooks<'b, I, O, E> {
+        TaskHooks {
+            span,
+            expected,
+            metadata: self.metadata.clone(),
+            tags: self.tags.clone(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -235,7 +324,10 @@ impl<'a, I, O> TaskHooks<'a, I, O> {
     /// Add a tag
     pub fn add_tag(&self, tag: impl Into<String>) {
         if let Ok(mut tags) = self.tags.lock() {
-            tags.push(tag.into());
+            let tag = tag.into();
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
         }
     }
 
@@ -247,5 +339,166 @@ impl<'a, I, O> TaskHooks<'a, I, O> {
     /// Get all tags
     pub fn get_tags(&self) -> Option<Vec<String>> {
         self.tags.lock().ok().map(|t| t.clone())
+    }
+}
+
+impl<I, E> Case<I, E> {
+    pub fn input(&self) -> &I {
+        &self.input
+    }
+    pub fn expected(&self) -> Option<&E> {
+        self.expected.as_ref()
+    }
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+    pub fn tags(&self) -> Option<&Vec<String>> {
+        self.tags.as_ref()
+    }
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+    pub fn xact_id(&self) -> Option<&str> {
+        self.xact_id.as_deref()
+    }
+    pub fn created(&self) -> Option<&str> {
+        self.created.as_deref()
+    }
+}
+impl<'a, I, O, E> ScorerArgs<'a, I, O, E> {
+    pub fn input(&self) -> &'a I {
+        self.input
+    }
+    pub fn output(&self) -> &'a O {
+        self.output
+    }
+    pub fn expected(&self) -> Option<&'a E> {
+        self.expected
+    }
+    pub fn metadata(&self) -> Option<&'a Map<String, Value>> {
+        self.metadata
+    }
+}
+impl<I, O, E> EvalResult<I, O, E> {
+    pub fn input(&self) -> &I {
+        &self.input
+    }
+    /// Take ownership of the computed output, if the task succeeded.
+    pub fn into_output(self) -> Option<O> {
+        self.output
+    }
+    pub fn output(&self) -> Option<&O> {
+        self.output.as_ref()
+    }
+    pub fn expected(&self) -> Option<&E> {
+        self.expected.as_ref()
+    }
+    pub fn scores(&self) -> &[Score] {
+        &self.scores
+    }
+    pub fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+    pub fn tags(&self) -> Option<&Vec<String>> {
+        self.tags.as_ref()
+    }
+    pub fn errors(&self) -> &[CaseError] {
+        &self.errors
+    }
+    pub fn case_id(&self) -> Option<&str> {
+        self.case_id.as_deref()
+    }
+    pub fn xact_id(&self) -> Option<&str> {
+        self.xact_id.as_deref()
+    }
+    pub fn created(&self) -> Option<&str> {
+        self.created.as_deref()
+    }
+    pub fn span_id(&self) -> Option<&str> {
+        self.span_id.as_deref()
+    }
+}
+impl ScoreStats {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn mean(&self) -> f64 {
+        self.mean
+    }
+    pub fn min(&self) -> f64 {
+        self.min
+    }
+    pub fn max(&self) -> f64 {
+        self.max
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+impl<I, O, E> EvalSummary<I, O, E> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// Take ownership of the case results without cloning them.
+    pub fn into_results(self) -> Vec<EvalResult<I, O, E>> {
+        self.results
+    }
+    pub fn results(&self) -> &[EvalResult<I, O, E>] {
+        &self.results
+    }
+    pub fn score_stats(&self) -> &[ScoreStats] {
+        &self.score_stats
+    }
+    pub fn total_cases(&self) -> usize {
+        self.total_cases
+    }
+    pub fn successful_cases(&self) -> usize {
+        self.successful_cases
+    }
+    pub fn failed_cases(&self) -> usize {
+        self.failed_cases
+    }
+}
+impl<'a, I, O, E> TaskHooks<'a, I, O, E> {
+    pub fn span(&self) -> Option<&'a SpanHandle> {
+        self.span
+    }
+    pub fn expected(&self) -> Option<&'a E> {
+        self.expected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(scores: Scores) -> EvalResult<(), ()> {
+        EvalResult {
+            input: (),
+            output: None,
+            expected: None,
+            scores,
+            metadata: None,
+            tags: None,
+            errors: Vec::new(),
+            case_id: None,
+            xact_id: None,
+            created: None,
+            span_id: None,
+        }
+    }
+
+    #[test]
+    fn stats_follow_first_appearance_even_when_it_was_skipped() {
+        let results = [
+            result(vec![Score::skipped("a"), Score::new("b", 0.5)]),
+            result(vec![Score::new("a", 1.0), Score::new("b", 0.5)]),
+            result(vec![Score::skipped("never")]),
+        ];
+        let stats = EvalSummary::compute_stats(&results);
+        let names: Vec<_> = stats.iter().map(|stats| stats.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(stats[0].count, 1);
+        assert_eq!(stats[0].mean, 1.0);
     }
 }
