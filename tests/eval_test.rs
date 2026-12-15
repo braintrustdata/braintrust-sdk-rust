@@ -338,7 +338,10 @@ async fn source_failure_drains_active_cases_and_finishes_recording() {
         Ok(_) => panic!("source failure must not become a successful summary"),
     };
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let [EvalRunFailure::Source { case_index, source }] = error.failures() else {
+    let [EvalRunFailure::Source {
+        case_index, source, ..
+    }] = error.failures()
+    else {
         panic!("expected a typed source failure")
     };
     assert_eq!(*case_index, 2);
@@ -392,7 +395,7 @@ async fn failure_before_the_first_case_returns_the_resolved_target_without_trace
         .build();
     let error = client.eval(opts).await.unwrap_err();
     assert!(
-        matches!(&error.failures()[0],EvalRunFailure::Source {case_index:0,source} if source.to_string()=="source unavailable")
+        matches!(&error.failures()[0],EvalRunFailure::Source {case_index:0,source, ..} if source.to_string()=="source unavailable")
     );
     let partial = error.partial().unwrap();
     assert_eq!(partial.total_cases(), 0);
@@ -595,6 +598,7 @@ async fn serialization_failures_keep_outputs_and_finalize_recording() {
             EvalRunFailure::Recording {
                 case_index: Some(0),
                 source,
+                ..
             } => source.to_string(),
             other => panic!("unexpected failure: {other}"),
         })
@@ -912,7 +916,8 @@ async fn registration_failure_reads_no_cases_and_a_later_run_can_record_normally
         error.failures(),
         [EvalRunFailure::Recording {
             case_index: None,
-            source: BraintrustError::Resource(cause)
+            source: BraintrustError::Resource(cause),
+            ..
         }] if matches!(cause.as_ref(), BraintrustError::Api { status: 403, .. })
     ));
     assert_eq!(error.partial().as_ref().unwrap().total_cases(), 0);

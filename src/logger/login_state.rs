@@ -1,34 +1,11 @@
-use serde::Deserialize;
 use std::sync::Arc;
 
-/// Organization info returned from login.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OrgInfo {
-    id: String,
-    name: String,
-    #[serde(default)]
-    api_url: Option<String>,
-}
-
-impl OrgInfo {
-    /// The organization's unique ID.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// The organization's name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The organization's API URL, if set.
-    pub fn api_url(&self) -> Option<&str> {
-        self.api_url.as_deref()
-    }
-}
-
-/// Logged-in state containing API key and org info.
-/// Handles internal synchronization for the transition from not-logged-in to logged-in.
+/// A read-only view of a client's login: its API key, organization and endpoints.
+///
+/// Obtain it from [`BraintrustClient::login_state`](crate::BraintrustClient::login_state)
+/// or [`BraintrustClient::wait_for_login`](crate::BraintrustClient::wait_for_login).
+/// The client records its login once; clones observe the same state, so a
+/// view taken before login finishes reports the login once it does.
 #[derive(Clone)]
 pub struct LoginState {
     inner: Arc<std::sync::OnceLock<LoginStateInner>>,
@@ -43,15 +20,9 @@ struct LoginStateInner {
     app_url: String,
 }
 
-impl Default for LoginState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LoginState {
     /// Create a new empty login state.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(std::sync::OnceLock::new()),
         }
@@ -59,7 +30,7 @@ impl LoginState {
 
     /// Set the login state (can only be called once).
     /// Returns true if set successfully, false if already set.
-    pub fn set(
+    pub(crate) fn set(
         &self,
         api_key: String,
         org_id: String,

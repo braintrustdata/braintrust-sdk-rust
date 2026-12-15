@@ -1,6 +1,14 @@
 use std::borrow::Cow;
+use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::pin::Pin;
 use std::sync::Arc;
+
+/// The error a [`TokenProvider`] returns when it cannot supply a token.
+pub type TokenError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The future returned by [`TokenProvider::token`].
+pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + 'a>>;
 
 /// Supplies the bearer token for queued uploads when they are sent.
 ///
@@ -9,10 +17,33 @@ use std::sync::Arc;
 /// call is bounded by [`crate::ServiceConfig::token_provider_timeout`], and a
 /// failed call is retried like an upload. Once retries run out, the rows
 /// waiting on it are dropped and counted in [`crate::DroppedRows::upload_failed`].
-#[async_trait::async_trait]
+///
+/// Implement it with `#[async_trait]`, or by returning a boxed future from a
+/// method with the same signature that `#[async_trait]` generates:
+///
+/// ```
+/// use braintrust_sdk_rust::{TokenFuture, TokenProvider};
+///
+/// struct Static(String);
+///
+/// impl TokenProvider for Static {
+///     fn token<'a, 'f>(&'a self) -> TokenFuture<'f>
+///     where
+///         'a: 'f,
+///         Self: 'f,
+///     {
+///         Box::pin(async move { Ok(self.0.clone()) })
+///     }
+/// }
+/// ```
 pub trait TokenProvider: Send + Sync {
     /// Return the token for the next upload.
-    async fn token(&self) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>>;
+    // The lifetimes match `#[async_trait]`'s expansion, so implementations
+    // written with the macro keep compiling.
+    fn token<'a, 'f>(&'a self) -> TokenFuture<'f>
+    where
+        'a: 'f,
+        Self: 'f;
 }
 
 /// How a queued item authenticates its upload.

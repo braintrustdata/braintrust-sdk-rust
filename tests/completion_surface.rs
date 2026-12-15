@@ -56,9 +56,7 @@ async fn high_level_operations_work_from_a_plain_sync_thread() {
                 .span_builder()
                 .blocking_wait()
                 .unwrap()
-                .parent_info(ParentSpanInfo::ProjectLogs {
-                    object_id: "p".into(),
-                })
+                .parent_info(ParentSpanInfo::project_logs("p"))
                 .build();
             span.log(Default::default()).blocking_wait().unwrap();
             let selected = client.with_organization("org").blocking_wait().unwrap();

@@ -239,7 +239,7 @@ pub(crate) async fn api_result<T>(
         Err(crate::api::Error::Transport(crate::api::HttpError::Network(error)))
         | Err(crate::api::Error::Transport(crate::api::HttpError::Middleware(
             reqwest_middleware::Error::Reqwest(error),
-        ))) => Err(BraintrustError::Http(error)),
+        ))) => Err(crate::HttpError::new(error).into()),
         Err(crate::api::Error::Transport(
             crate::api::HttpError::Config(message) | crate::api::HttpError::Serialization(message),
         )) => Err(BraintrustError::InvalidConfig(message)),
