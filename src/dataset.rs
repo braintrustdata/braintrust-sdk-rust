@@ -536,8 +536,8 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
 /// a full delivery queue rejects the write immediately instead of buffering it.
 /// Accepted rows are sent in call order as soon as the dataset is registered,
 /// without waiting for a flush, and dropping the dataset does not discard them.
-/// If registration fails, accepted rows wait for a later call such as `flush`
-/// to register the dataset rather than being lost.
+/// If registration fails, accepted rows wait for a later write or another
+/// call such as `flush` to register the dataset.
 ///
 /// [`flush`](Self::flush) waits for every write made through this dataset (or
 /// its clones) before the call and reports any that failed. A successful flush
@@ -869,8 +869,8 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
     }
 
     /// Registration for a write. A failed attempt is not the row's failure: the
-    /// row waits until a later call such as [`Self::flush`] registers the
-    /// dataset, so a transient registration error loses no accepted writes.
+    /// row waits until a later write or a call such as [`Self::flush`]
+    /// registers the dataset.
     async fn registered_for_write(&self) -> DatasetMetadata {
         loop {
             let retried = self.registered.notified();
@@ -891,8 +891,10 @@ impl<S: SpanSubmitter + DatasetRegistrar + DatasetFetcher + DatasetSummarizer + 
         outcome: WriteOutcome,
     ) -> Result<()> {
         let prepare = async {
+            // Let later writes retry registration while earlier rows wait for it.
+            let metadata = self.registered_for_write().await;
             write.wait_for_earlier().await;
-            Ok(self.registered_for_write().await)
+            Ok(metadata)
         };
         let metadata = match &reservation {
             Some(reservation) => reservation.wait(prepare).await?,

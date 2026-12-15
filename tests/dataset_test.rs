@@ -581,12 +581,20 @@ async fn datasets_built_from_clones_flush_independently() {
 }
 
 #[tokio::test]
-async fn dataset_writes_are_delivered_in_call_order_without_a_flush() {
+async fn later_dataset_writes_retry_registration_and_deliver_in_call_order() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/apikey/login"))
         .respond_with(mock_login_response(&[("org-id", "Test Org")]))
         .mount(&server)
+        .await;
+    let failed_registration = Mock::given(method("POST"))
+        .and(path("/api/dataset/register"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount_as_scoped(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/api/dataset/register"))
@@ -594,6 +602,7 @@ async fn dataset_writes_are_delivered_in_call_order_without_a_flush() {
             "project": { "id": "p", "name": "project" },
             "dataset": { "id": "d", "name": "dataset" }
         })))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -617,10 +626,18 @@ async fn dataset_writes_are_delivered_in_call_order_without_a_flush() {
         .dataset_name("dataset")
         .build()
         .unwrap();
-    for value in 0..5 {
+    drop(dataset.insert(DatasetInsert::builder().input(json!(0)).build()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        failed_registration.wait_until_satisfied(),
+    )
+    .await
+    .expect("the first write attempted registration");
+
+    for value in 1..5 {
         drop(dataset.insert(DatasetInsert::builder().input(json!(value)).build()));
     }
-    // No flush: accepted rows are sent once the dataset is registered.
+    // A later write retries registration and all rows publish in call order.
     let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let inputs: Vec<_> = server
