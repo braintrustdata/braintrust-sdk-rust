@@ -43,7 +43,9 @@
 //! ```
 
 mod blocking;
+mod bt_runner;
 mod case_runner;
+mod cli_session;
 mod definition;
 mod error;
 mod executor;
@@ -58,10 +60,12 @@ mod submission;
 mod task;
 mod types;
 
+pub use cli_session::{BtEvalError, BtFinishError, BtInitError};
 pub use definition::EvalDefinition;
 pub use error::{CaseError, EvalConfigError, EvalRunError, EvalRunFailure, InvalidScore};
 
 // Re-export public API
+pub use bt_runner::BtEvalRunner;
 pub use into_scores::IntoScores;
 pub use options::{EvalOpts, EvalOptsBuilder};
 pub use reporter::{
@@ -69,7 +73,9 @@ pub use reporter::{
 };
 pub use run::run;
 pub use scorer::{scorer, ExactMatch, LevenshteinScorer, NumericDiffScorer, Scorer, SyncFnScorer};
-pub use source::{CaseSource, SourceError};
+pub use source::{
+    CaseSource, DatasetCaseSource, DatasetVersionRef, DatasetVersionRefBuilder, SourceError,
+};
 pub use task::{task, SimpleFnTask, SyncFnTask, Task};
 pub use types::{
     Case, CaseBuilder, EvalRecording, EvalResult, EvalSummary, Score, ScoreStats, ScorerArgs,

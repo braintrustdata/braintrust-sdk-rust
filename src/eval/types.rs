@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 
-use super::CaseError;
+use super::{CaseError, DatasetVersionRef};
 use crate::SpanHandle;
 
 /// A single test case for evaluation: an input and an optional expected value.
@@ -209,6 +209,9 @@ pub struct EvalSummary<I, O, E = O> {
     pub(crate) successful_cases: usize,
     /// Cases with task/scorer errors, independently of recording status.
     pub(crate) failed_cases: usize,
+    /// Full dataset provenance captured before source consumption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dataset: Option<DatasetVersionRef>,
     /// Resolved recording target; absent for local runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) recording: Option<EvalRecording>,
@@ -487,8 +490,41 @@ impl<I, O, E> EvalSummary<I, O, E> {
     pub fn failed_cases(&self) -> usize {
         self.failed_cases
     }
+    pub fn dataset(&self) -> Option<&DatasetVersionRef> {
+        self.dataset.as_ref()
+    }
     pub fn recording(&self) -> Option<&EvalRecording> {
         self.recording.as_ref()
+    }
+    /// Summarize the run as an experiment, as the TypeScript SDK reports it
+    /// and the `bt` CLI reads it. Case inputs and outputs are left out.
+    ///
+    /// Each score is the mean of the scores the run produced; no comparison
+    /// with another experiment is made, so diffs, improvements and
+    /// regressions are absent. A run without recording is named after the
+    /// evaluation and has no IDs.
+    pub fn experiment_summary(&self, project_name: impl Into<String>) -> crate::ExperimentSummary {
+        let mut summary = match &self.recording {
+            Some(recording) => crate::ExperimentSummary::new(
+                project_name.into(),
+                recording.experiment_name.clone(),
+                Some(recording.project_id.clone()),
+                Some(recording.experiment_id.clone()),
+            ),
+            None => {
+                crate::ExperimentSummary::new(project_name.into(), self.name.clone(), None, None)
+            }
+        };
+        summary.set_scores(
+            self.score_stats
+                .iter()
+                .map(|stats| {
+                    let score = crate::ScoreSummary::new(stats.name.clone(), stats.mean);
+                    (stats.name.clone(), score)
+                })
+                .collect(),
+        );
+        summary
     }
 }
 impl<'a, I, O, E> TaskHooks<'a, I, O, E> {

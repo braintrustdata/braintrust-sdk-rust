@@ -398,6 +398,7 @@ async fn failure_before_the_first_case_returns_the_resolved_target_without_trace
     assert_eq!(partial.successful_cases(), 0);
     assert_eq!(partial.failed_cases(), 0);
     assert!(partial.results().is_empty());
+    assert!(partial.dataset().is_none());
     assert_eq!(partial.recording().unwrap().experiment_id(), "experiment");
     assert!(!server
         .received_requests()
@@ -845,6 +846,16 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
                 .any(|tag| tag == "run"));
         }
     }
+    assert_eq!(
+        serde_json::to_value(summary.experiment_summary("chosen")).unwrap(),
+        json!({
+            "projectName": "chosen",
+            "experimentName": "resolved-name",
+            "projectId": "chosen-project",
+            "experimentId": "chosen-id",
+            "scores": {},
+        })
+    );
 }
 
 #[tokio::test]

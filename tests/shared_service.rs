@@ -368,7 +368,7 @@ async fn stalled_credentials_and_cancelled_waiters_do_not_block_other_clients() 
 }
 
 #[tokio::test]
-async fn dataset_flush_retains_pending_rows_when_registration_fails() {
+async fn dataset_rows_survive_failed_registration_until_a_flush_registers() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/apikey/login"))
@@ -382,8 +382,8 @@ async fn dataset_flush_retains_pending_rows_when_registration_fails() {
         .and(path("/api/dataset/register"))
         .respond_with(ResponseTemplate::new(503))
         .with_priority(1)
-        .up_to_n_times(1)
-        .expect(1)
+        .up_to_n_times(2)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -420,7 +420,24 @@ async fn dataset_flush_retains_pending_rows_when_registration_fails() {
         )
         .await
         .unwrap();
-
+    // The row's own registration attempt fails in the background.
+    let registrations = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/api/dataset/register")
+            .count()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while registrations().await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A flush reports a failed retry, and the accepted row keeps waiting.
     assert!(dataset.flush().await.is_err());
     let clone = dataset.clone();
     assert_eq!(clone.dataset_id().await.unwrap(), "d");
@@ -534,7 +551,7 @@ async fn a_project_submitted_after_a_sibling_429_delivers_before_the_retry() {
 }
 
 #[tokio::test]
-async fn dataset_flush_reports_rejected_rows_when_client_capacity_is_full() {
+async fn dataset_writes_are_rejected_when_client_capacity_is_full() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/apikey/login"))
@@ -570,14 +587,20 @@ async fn dataset_flush_reports_rejected_rows_when_client_capacity_is_full() {
         .unwrap();
     let (release, gate) = tokio::sync::watch::channel(false);
     client.log_rows_with_token_provider(Arc::new(Gate(gate)), "org", None, [row("held", "p")]);
-    dataset
-        .insert(
-            braintrust_sdk_rust::DatasetInsert::builder()
-                .input(json!("rejected"))
-                .build(),
-        )
+    // Admission is bounded when the write is made, not deferred to a flush.
+    let rejected = dataset.insert(
+        braintrust_sdk_rust::DatasetInsert::builder()
+            .input(json!("rejected"))
+            .build(),
+    );
+    assert!(rejected.submission().is_err());
+    assert!(rejected.await.is_err());
+    assert!(dataset
+        .update("row", braintrust_sdk_rust::DatasetFields::default())
         .await
-        .unwrap();
-    assert!(dataset.flush().await.is_err());
+        .is_err());
+    assert!(dataset.delete("row").await.is_err());
     release.send(true).unwrap();
+    // A rejected write is not delivered later, so it is not reported again.
+    dataset.flush().await.unwrap();
 }

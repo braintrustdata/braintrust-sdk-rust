@@ -40,7 +40,7 @@ impl WriteOutcome {
         completion
     }
 
-    fn finish(&self, result: Outcome) {
+    pub(crate) fn finish(&self, result: Outcome) {
         let mut state = lock(&self.0);
         if state.result.is_some() {
             return;
