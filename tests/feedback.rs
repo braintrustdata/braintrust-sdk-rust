@@ -712,6 +712,35 @@ fn accuracy_on(rows: &[Value], row_id: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn one_row_span_feedback_fits_a_one_row_queue() {
+    let server = server().await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .with_queue_max_size(1)
+        .build_without_login()
+        .unwrap();
+    let span = client
+        .span_builder_with_credentials("token", "org-id")
+        .project_name("demo-project")
+        .build();
+
+    span.log_feedback(Feedback::builder().score("accuracy", 0.5).build())
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    span.log_feedback(Feedback::builder().comment("Looks right").build())
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+
+    let rows = feedback_rows(&uploaded_rows(&server).await);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["scores"]["accuracy"], json!(0.5));
+    assert_eq!(rows[1]["comment"]["text"], json!("Looks right"));
+}
+
+#[tokio::test]
 async fn a_span_log_called_after_feedback_lands_after_it() {
     let server = server().await;
     let client = logged_in_client(&server).await;

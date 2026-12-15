@@ -181,7 +181,16 @@ pub(crate) trait SpanSubmitter: Send + Sync {
     /// Reserve capacity for `rows` rows that are published together.
     fn reserve_pending(
         &self,
+        rows: usize,
+    ) -> Result<Option<crate::logger::pending_auth::Reservation>> {
+        self.reserve_pending_with_extra(rows, 0)
+    }
+
+    /// Include extra rows only if an earlier reservation may delay publication.
+    fn reserve_pending_with_extra(
+        &self,
         _rows: usize,
+        _extra_if_waiting: usize,
     ) -> Result<Option<crate::logger::pending_auth::Reservation>> {
         Ok(None)
     }
@@ -783,9 +792,11 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             }
             return crate::Completion::rejected(error);
         }
-        // Reserve a row more than the feedback's, for the snapshot it may
-        // have to resend if it waits.
-        let reservation = match self.submitter.reserve_pending(feedback.row_count() + 1) {
+        // Only delayed feedback may have to resend a snapshot.
+        let reservation = match self
+            .submitter
+            .reserve_pending_with_extra(feedback.row_count(), 1)
+        {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
         };

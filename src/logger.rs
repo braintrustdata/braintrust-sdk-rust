@@ -1100,20 +1100,27 @@ impl SpanSubmitter for BraintrustClient {
         self.submit_payload(credential, payload, parent_info, outcome)
     }
 
-    fn reserve_pending(&self, rows: usize) -> Result<Option<pending_auth::Reservation>> {
-        let mut capacity = self
-            .inner
-            .queue
-            .pending_capacity(self.inner.resource_org.as_deref());
-        for _ in 0..rows {
-            if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
-                self.inner.queue.account_rejected(rows, error);
-                return Err(BraintrustError::Background(error.to_string()));
-            }
-        }
-        let mut reservation = self.inner.pending_auth.reserve()?;
-        reservation.set_capacity(capacity);
-        Ok(Some(reservation))
+    fn reserve_pending_with_extra(
+        &self,
+        rows: usize,
+        extra_if_waiting: usize,
+    ) -> Result<Option<pending_auth::Reservation>> {
+        self.inner
+            .pending_auth
+            .reserve_with_capacity(rows, extra_if_waiting, |count| {
+                let mut capacity = self
+                    .inner
+                    .queue
+                    .pending_capacity(self.inner.resource_org.as_deref());
+                for _ in 0..count {
+                    if let Err(error) = self.inner.queue.reserve_row(&mut capacity) {
+                        self.inner.queue.account_rejected(count, error);
+                        return Err(BraintrustError::Background(error.to_string()));
+                    }
+                }
+                Ok(Some(capacity))
+            })
+            .map(Some)
     }
 
     fn submit_reserved(
