@@ -89,6 +89,7 @@ async fn experiment_log_flushes_to_logs_endpoint() {
         .expect("row");
     assert_eq!(row["experiment_id"], "exp-id");
     assert_eq!(row["span_attributes"]["name"], "arithmetic");
+    assert_eq!(row["span_attributes"]["type"], "eval");
     assert_eq!(
         row["span_attributes"]["custom_attribute"],
         json!({"key": "value"})
@@ -560,6 +561,46 @@ async fn traced_ends_and_flushes_its_root_span_when_the_callback_panics() {
         rows.iter().any(|row| row["input"] == "before panic"),
         "{rows:?}"
     );
+}
+
+#[tokio::test]
+async fn traced_root_spans_are_eval_typed_and_their_children_untyped() {
+    let server = experiment_server(registered()).await;
+    let client = BraintrustClient::builder()
+        .app_url(server.uri())
+        .api_url(server.uri())
+        .build_without_login()
+        .unwrap();
+    let experiment = client
+        .experiment_builder_with_credentials("token", "org-id")
+        .project_name("test-project")
+        .build()
+        .unwrap();
+    experiment.traced(|_root| async {}).await.unwrap();
+    let parent = experiment.clone();
+    experiment
+        .traced_with(
+            |span| span.name("checkout"),
+            |root| async move {
+                let parent_info = root.export().unwrap().to_parent_span_info().unwrap();
+                let child = parent.start_span().await.unwrap();
+                let child = child.parent_info(parent_info).name("child").build();
+                child.end().await.unwrap();
+            },
+        )
+        .await
+        .unwrap();
+
+    let rows = uploaded_rows(&server).await;
+    let attributes = |name: &str| {
+        rows.iter()
+            .find(|row| row["span_attributes"]["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} row: {rows:?}"))["span_attributes"]
+            .clone()
+    };
+    assert_eq!(attributes("root")["type"], "eval");
+    assert_eq!(attributes("checkout")["type"], "eval");
+    assert!(attributes("child").get("type").is_none(), "{rows:?}");
 }
 
 #[tokio::test]

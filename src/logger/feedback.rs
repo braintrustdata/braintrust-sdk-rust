@@ -35,19 +35,19 @@ impl BraintrustClient {
     pub(crate) fn log_project_feedback(
         &self,
         project_name: &str,
-        id: &str,
+        id: &crate::RowId,
         feedback: Feedback,
     ) -> crate::Completion<(), BraintrustError> {
         let parent = ParentSpanInfo::ProjectName {
             project_name: project_name.to_owned(),
         };
-        self.submit_feedback(feedback, id.to_owned(), None, Some(parent))
+        self.submit_feedback(feedback, id.clone(), None, Some(parent))
     }
 
     fn submit_feedback(
         &self,
         feedback: Feedback,
-        row_id: String,
+        row_id: crate::RowId,
         span_components: Option<SpanComponents>,
         parent: Option<ParentSpanInfo>,
     ) -> crate::Completion<(), BraintrustError> {

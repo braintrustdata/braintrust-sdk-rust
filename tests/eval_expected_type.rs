@@ -215,7 +215,7 @@ async fn recorded_run_logs_the_label_and_the_structured_output_separately() {
         .await
         .unwrap();
     let spans = spans(&server.received_requests().await.unwrap());
-    let case = &spans[summary.results()[0].span_id().unwrap()];
+    let case = &spans[summary.results()[0].span_id().unwrap().as_str()];
     assert_eq!(case["expected"], "question");
     assert_eq!(
         case["output"],
@@ -223,7 +223,7 @@ async fn recorded_run_logs_the_label_and_the_structured_output_separately() {
     );
     assert_eq!(case["scores"], json!({"label": 1.0, "confidence": 0.75}));
     assert_eq!(case["metadata"]["expected_label"], "question");
-    let unlabeled = &spans[summary.results()[2].span_id().unwrap()];
+    let unlabeled = &spans[summary.results()[2].span_id().unwrap().as_str()];
     assert!(unlabeled.get("expected").is_none(), "{unlabeled:?}");
     // A skipped label is not recorded as a score.
     assert_eq!(unlabeled["scores"], json!({"confidence": 0.75}));

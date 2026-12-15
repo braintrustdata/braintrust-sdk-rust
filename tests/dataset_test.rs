@@ -180,6 +180,18 @@ async fn dataset_insert_flushes_to_logs_endpoint() {
     assert!(update["rows"][0].get("input").is_none());
     assert_eq!(update["rows"][0].get("expected"), Some(&json!(null)));
     assert_eq!(update["rows"][0]["tags"], json!([]));
+    // Dataset records are rows, not spans, so no write carries span identity.
+    for request in requests
+        .iter()
+        .filter(|request| request.url.path() == "/logs3")
+    {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        for row in body["rows"].as_array().unwrap() {
+            assert_eq!(row["id"], record_id.as_str());
+            assert!(row.get("span_id").is_none(), "{row}");
+            assert!(row.get("root_span_id").is_none(), "{row}");
+        }
+    }
 }
 
 #[tokio::test]

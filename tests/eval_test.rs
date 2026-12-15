@@ -227,9 +227,10 @@ async fn recorded_scorer_failure_keeps_valid_scores_and_finishes_the_case() {
     assert!(rows
         .iter()
         .any(|row| row["error"][0]["stage"] == "scorer" && row["error"][0]["name"] == "broken"));
-    assert!(rows
-        .iter()
-        .any(|row| row["span_id"].as_str() == case.span_id() && row["metrics"]["end"].is_number()));
+    assert!(rows.iter().any(
+        |row| row["span_id"].as_str() == case.span_id().map(|id| id.as_str())
+            && row["metrics"]["end"].is_number()
+    ));
 }
 
 #[tokio::test]
@@ -360,7 +361,7 @@ async fn source_failure_drains_active_cases_and_finishes_recording() {
     let rows = rows(&server.received_requests().await.unwrap());
     let ended: std::collections::HashSet<_> = rows
         .iter()
-        .filter(|row| row["metrics"]["end"].is_number() && row["span_id"] == row["root_span_id"])
+        .filter(|row| row["metrics"]["end"].is_number() && row.get("span_parents").is_none())
         .map(|row| row["span_id"].as_str().unwrap())
         .collect();
     assert_eq!(
@@ -813,30 +814,34 @@ async fn experiment_is_resolved_before_source_reads_and_case_roots_keep_independ
     assert!(rows.iter().all(|row| row.get("origin").is_none()));
     let mut roots = std::collections::HashSet::new();
     for case in summary.results() {
-        let id = case.span_id().unwrap();
+        let id = case.span_id().unwrap().as_str();
         let root = rows
             .iter()
             .find(|row| row["span_id"] == id && row["metrics"]["end"].is_number())
             .unwrap();
-        assert_eq!(root["root_span_id"], *id);
-        roots.insert(id);
+        // The case's root span starts its own trace, whose ID differs from the span's.
+        let trace = root["root_span_id"].as_str().unwrap();
+        assert_ne!(trace, id);
+        roots.insert(trace);
         // Task hooks expose the task span, so nested traces attach beneath it.
         let task = rows
             .iter()
-            .find(|row| row["span_attributes"]["name"] == "task" && row["root_span_id"] == *id)
+            .find(|row| row["span_attributes"]["name"] == "task" && row["root_span_id"] == trace)
             .unwrap();
         assert_eq!(task["span_attributes"]["type"], "task");
-        assert_eq!(task["span_parents"][0], *id);
+        assert_eq!(task["span_parents"][0], id);
         let child = rows
             .iter()
-            .find(|row| row["span_attributes"]["name"] == "nested" && row["root_span_id"] == *id)
+            .find(|row| row["span_attributes"]["name"] == "nested" && row["root_span_id"] == trace)
             .unwrap();
+        // A span created beneath another has no type unless one is chosen.
+        assert!(child["span_attributes"].get("type").is_none(), "{child:?}");
         assert_eq!(child["span_parents"][0], task["span_id"]);
     }
     assert_eq!(roots.len(), 2);
     // Run metadata and tags stay on the experiment.
     for case in summary.results() {
-        let id = case.span_id().unwrap();
+        let id = case.span_id().unwrap().as_str();
         for row in rows.iter().filter(|row| row["span_id"] == id) {
             assert!(row["metadata"].get("shared").is_none());
             assert!(!row["tags"]
@@ -1006,7 +1011,7 @@ async fn recorded_scorers_get_their_own_spans_beneath_the_case() {
         )
         .await
         .unwrap();
-    let case_id = summary.results()[0].span_id().unwrap().to_owned();
+    let case_id = summary.results()[0].span_id().unwrap().to_string();
     let spans = spans(&server.received_requests().await.unwrap());
     let named = |name: &str| {
         spans

@@ -238,5 +238,5 @@ async fn stream_exhaustion_waits_for_its_final_write_without_flushing_unrelated_
     assert!(rows(&server)
         .await
         .iter()
-        .any(|row| row["id"] == span.row_id() && row["metrics"]["end"].is_number()));
+        .any(|row| row["id"] == span.row_id().as_str() && row["metrics"]["end"].is_number()));
 }

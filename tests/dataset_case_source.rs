@@ -436,7 +436,7 @@ async fn recorded_dataset_selection_and_row_origins_preserve_distinct_versions()
         for (index, result) in summary.results().iter().enumerate() {
             let case_rows: Vec<_> = rows
                 .iter()
-                .filter(|r| r["span_id"] == *result.span_id().as_ref().unwrap())
+                .filter(|r| r["span_id"] == result.span_id().unwrap().as_str())
                 .collect();
             assert!(!case_rows.is_empty());
             for row in case_rows {
@@ -722,13 +722,13 @@ async fn dataset_labels_deserialize_and_record_as_their_own_type() {
             .filter(|row| row["span_id"] == span_id)
             .find_map(|row| row.get(field).cloned())
     };
-    let first = results[0].span_id().unwrap();
+    let first = results[0].span_id().unwrap().as_str();
     assert_eq!(case(first, "expected"), Some(json!("even")));
     assert_eq!(
         case(first, "output"),
         Some(json!({"even": true, "half": 2}))
     );
-    let second = results[1].span_id().unwrap();
+    let second = results[1].span_id().unwrap().as_str();
     assert_eq!(
         case(second, "output"),
         Some(json!({"even": false, "half": null}))

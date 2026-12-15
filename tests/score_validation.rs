@@ -123,9 +123,9 @@ async fn uploaded_rows(server: &MockServer) -> Vec<Value> {
 fn exported_project_span() -> String {
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.object_id = Some("proj-id".into());
-    components.row_id = Some("row-id".into());
-    components.span_id = Some("span-id".into());
-    components.root_span_id = Some("root-id".into());
+    components.row_id = Some("row-id".parse().unwrap());
+    components.span_id = Some("span-id".parse().unwrap());
+    components.root_span_id = Some("root-id".parse().unwrap());
     components.to_str()
 }
 
@@ -177,7 +177,7 @@ async fn experiment_log_rejects_invalid_scores_before_creating_a_span() {
     experiment.flush().await.expect("flush");
     let rows = uploaded_rows(&server).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[0]["id"], id.as_str());
     assert_eq!(rows[0]["scores"], json!({"low": 0.0, "high": 1.0}));
 }
 
@@ -191,10 +191,10 @@ async fn experiment_update_span_and_feedback_reject_invalid_scores() {
         .build()
         .unwrap();
     for (name, value) in invalid_cases() {
-        let update = experiment.update_span("row-id", invalid_log(name, value));
+        let update = experiment.update_span(&row("row-id"), invalid_log(name, value));
         assert!(update.is_err(), "update rejected at issuance");
         assert_rejected(update.await.unwrap_err(), name, value);
-        let feedback = experiment.log_feedback("row-id", invalid_feedback(name, value));
+        let feedback = experiment.log_feedback(&row("row-id"), invalid_feedback(name, value));
         assert!(feedback.is_err(), "feedback rejected at issuance");
         assert_rejected(feedback.await.unwrap_err(), name, value);
     }
@@ -202,12 +202,12 @@ async fn experiment_update_span_and_feedback_reject_invalid_scores() {
     assert!(uploaded_rows(&server).await.is_empty());
 
     experiment
-        .update_span("updated", boundary_log())
+        .update_span(&row("updated"), boundary_log())
         .await
         .expect("boundary update");
     experiment
         .log_feedback(
-            "reviewed",
+            &row("reviewed"),
             Feedback::builder()
                 .score("low", 0.0)
                 .score("high", 1.0)
@@ -269,9 +269,9 @@ async fn client_span_updates_check_scores_the_exported_span_propagates() {
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
         components.object_id = Some("proj-id".into());
-        components.row_id = Some("row-id".into());
-        components.span_id = Some("span-id".into());
-        components.root_span_id = Some("root-id".into());
+        components.row_id = Some("row-id".parse().unwrap());
+        components.span_id = Some("span-id".parse().unwrap());
+        components.root_span_id = Some("root-id".parse().unwrap());
         components.propagated_event = Some(serde_json::Map::from_iter([(
             "scores".to_string(),
             json!({"accuracy": 2.0}),
@@ -332,8 +332,8 @@ async fn spans_reject_invalid_scores_inherited_from_their_parent() {
             object_type: SpanObjectType::ProjectLogs,
             object_id: Some("proj-id".into()),
             compute_object_metadata_args: None,
-            span_id: "parent-span".into(),
-            root_span_id: "root-span".into(),
+            span_id: "parent-span".parse().unwrap(),
+            root_span_id: "root-span".parse().unwrap(),
             span_parents: None,
             propagated_event: Some(serde_json::Map::from_iter([(
                 "scores".to_string(),
@@ -355,4 +355,8 @@ async fn spans_reject_invalid_scores_inherited_from_their_parent() {
     }
     client.flush().await.expect("flush");
     assert!(uploaded_rows(&server).await.is_empty());
+}
+
+fn row(id: &str) -> braintrust_sdk_rust::RowId {
+    id.parse().expect("row id")
 }
