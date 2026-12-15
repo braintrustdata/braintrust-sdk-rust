@@ -50,7 +50,16 @@ jobs:
         run: cargo build --workspace --locked --verbose
 
       - name: Run tests
-        run: cargo test --workspace --locked --verbose
+        env:
+          BRAINTRUST_API_KEY: ${{ matrix.toolchain == 'stable' && secrets.BRAINTRUST_API_KEY || '' }}
+        run: |
+          if [[ -n "$BRAINTRUST_API_KEY" ]]; then
+            export BRAINTRUST_TEST_MIRROR_PROJECT_ID=3f95af00-f00d-4094-82d2-f56828573d52
+            cargo test --workspace --locked --verbose -- --nocapture
+          else
+            unset BRAINTRUST_API_KEY
+            cargo test --workspace --locked --verbose
+          fi
 
       - name: Package workspace crates
         if: matrix.toolchain == 'stable'
