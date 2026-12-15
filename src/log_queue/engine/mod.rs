@@ -342,7 +342,7 @@ impl Engine {
         }
         drop(intake);
         for (command, sender, error) in rejected {
-            core.rejected(command);
+            core.rejected(command, error);
             if let Some(sender) = sender {
                 let _ = sender.send(Err(error.into()));
             }
