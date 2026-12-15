@@ -10,9 +10,12 @@ tokio::task_local! {
 /// evaluation callback. That callback may hold a blocking pool thread while
 /// it waits for this evaluation, so this evaluation's own synchronous
 /// callbacks each get a dedicated thread instead of waiting for the pool.
+/// Preserve this context for evaluations started by its async callbacks.
 /// Call this where the evaluation is started, on the caller's thread.
 pub(crate) fn scope<F: Future>(evaluation: F) -> impl Future<Output = F::Output> {
-    NESTED.scope(crate::completion::blocking_waits_allowed(), evaluation)
+    let nested = crate::completion::blocking_waits_allowed()
+        || NESTED.try_with(|nested| *nested).unwrap_or(false);
+    NESTED.scope(nested, evaluation)
 }
 
 pub(crate) async fn invoke<T: Send + 'static>(
@@ -146,11 +149,11 @@ mod tests {
     }
 
     #[test]
-    fn an_evaluation_started_from_a_synchronous_callback_finishes_with_one_pool_thread() {
+    fn nested_evals_across_async_callbacks_finish_with_one_pool_thread() {
         // Limit the ecosystem pool in an isolated process, as below.
         if std::env::var_os("BT_EVAL_NESTED_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "eval::blocking::tests::an_evaluation_started_from_a_synchronous_callback_finishes_with_one_pool_thread", "--nocapture"])
+                .args(["--exact", "eval::blocking::tests::nested_evals_across_async_callbacks_finish_with_one_pool_thread", "--nocapture"])
                 .env("BT_EVAL_NESTED_CHILD", "1")
                 .env("BLOCKING_MAX_THREADS", "1")
                 .output().unwrap();
@@ -182,12 +185,22 @@ mod tests {
                 .quiet(true)
                 .build()
         }
-        // The outer task holds the pool's only thread while it waits for the
-        // inner evaluation, whose task is synchronous too.
+        // The outer task holds the only pool thread while waiting for an
+        // async task that awaits another synchronous evaluation.
         let outer = SyncFnTask::new(|input: &usize, _: &TaskHooks<'_, usize, usize>| {
-            let inner =
-                SyncFnTask::new(|input: &usize, _: &TaskHooks<'_, usize, usize>| Ok(input + 1));
-            let summary = crate::eval::run(options(inner))
+            let middle = crate::eval::task(|_: &usize, _: &TaskHooks<'_, usize, usize>| {
+                Box::pin(async {
+                    let inner =
+                        SyncFnTask::new(|input: &usize, _: &TaskHooks<'_, usize, usize>| {
+                            Ok(input + 1)
+                        });
+                    let summary = crate::eval::run(options(inner)).await?;
+                    let result = &summary.results()[0];
+                    anyhow::ensure!(result.errors().is_empty(), "innermost evaluation failed");
+                    Ok(result.output().copied().unwrap_or_default())
+                })
+            });
+            let summary = crate::eval::run(options(middle))
                 .blocking_wait_timeout(std::time::Duration::from_secs(5))
                 .map_err(|error| anyhow::anyhow!("inner evaluation: {error}"))?;
             let result = &summary.results()[0];

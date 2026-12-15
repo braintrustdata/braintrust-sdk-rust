@@ -23,11 +23,11 @@ pub struct EvalOpts<I, O, E = O> {
     pub(crate) tags: Option<Vec<String>>,
     /// Maximum number of cases evaluated at once. Zero is rejected.
     ///
-    /// Unset by default, which means no limit, as in the TypeScript SDK: each
-    /// case starts as soon as the source yields it, so a large source is read
-    /// ahead and held in memory while its cases run. Set a limit for large
-    /// sources or for tasks with rate limits. Outbound requests stay bounded
-    /// by the process-wide request limit in `ServiceConfig` either way.
+    /// Defaults to no limit, matching the TypeScript SDK. Cases can accumulate
+    /// in memory as the source yields them. Use `.max_concurrency(5)` to keep
+    /// the previous Rust SDK default, or set a limit for large sources and
+    /// rate-limited callbacks. The `ServiceConfig` request limit applies to SDK
+    /// requests. Requests made directly by callbacks have their own limits.
     pub(crate) max_concurrency: Option<usize>,
     /// Suppress default terminal output (default: false). An explicit reporter takes precedence.
     #[builder(default = false)]
