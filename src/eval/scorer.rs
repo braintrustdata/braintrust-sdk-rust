@@ -369,6 +369,22 @@ where
     }
 }
 
+/// One scorer that adds no scores, for tests whose scores are beside the point.
+#[cfg(test)]
+pub(crate) fn unscored<I, O, E>() -> Vec<Box<dyn Scorer<I, O, E>>>
+where
+    I: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    vec![Box::new(scorer(
+        "unscored",
+        |_: ScorerArgs<'_, I, O, E>| -> BoxFuture<'_, Result<Scores>> {
+            Box::pin(async { Ok(Vec::new()) })
+        },
+    ))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +399,7 @@ mod tests {
             output: &"HELLO".to_string(),
             expected: Some(&expected),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();
@@ -395,6 +412,7 @@ mod tests {
             output: &"HELLO".to_string(),
             expected: Some(&expected),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();
@@ -411,6 +429,7 @@ mod tests {
             output: &"hello".to_string(),
             expected: Some(&expected),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();
@@ -428,6 +447,7 @@ mod tests {
             output: &10.0,
             expected: Some(&8.0),
             metadata: None,
+            span: None,
         };
 
         let scores = scorer.score(args).await.unwrap();

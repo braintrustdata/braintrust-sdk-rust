@@ -45,6 +45,7 @@ pub struct Experiment<S: SpanSubmitter> {
     pub(crate) description: Option<String>,
     pub(crate) base_experiment: Option<String>,
     pub(crate) metadata: Option<Map<String, Value>>,
+    pub(crate) tags: Option<Vec<String>>,
     pub(crate) public: Option<bool>,
     pub(crate) update: Option<bool>,
     pub(crate) repo_info: Option<RepoInfo>,
@@ -149,6 +150,7 @@ impl<S: SpanSubmitter> Clone for Experiment<S> {
             update: self.update,
             repo_info: self.repo_info.clone(),
             metadata: self.metadata.clone(),
+            tags: self.tags.clone(),
             public: self.public,
             lazy_metadata: self.lazy_metadata.clone(),
             last_start_time: self.last_start_time.clone(),
@@ -763,6 +765,7 @@ impl<
                 request.description = self.description.clone();
                 request.base_experiment = self.base_experiment.clone();
                 request.metadata = self.metadata.clone();
+                request.tags = self.tags.clone();
                 request.public = self.public;
                 request.update = self.update;
                 request.repo_info = self.repo_info.clone().map(|repo| {
