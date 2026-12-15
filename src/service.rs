@@ -38,8 +38,7 @@ impl Default for ServiceConfig {
     }
 }
 fn default_max_concurrent_requests() -> usize {
-    std::env::var("BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS")
-        .ok()
+    crate::api::env_config::var("BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS")
         .and_then(|v| v.parse().ok())
         .filter(|v| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(v))
         .unwrap_or(8)

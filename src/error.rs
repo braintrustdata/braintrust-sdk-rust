@@ -3,6 +3,8 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum BraintrustError {
+    /// A failure shared by every operation that depends on the same work,
+    /// such as a client's background login or an experiment's registration.
     #[error(transparent)]
     Resource(std::sync::Arc<BraintrustError>),
     #[error("invalid configuration: {0}")]

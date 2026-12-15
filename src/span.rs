@@ -1,6 +1,4 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,6 +6,7 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::api::env_config::{self, Ambient};
 use crate::error::Result;
 use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
@@ -384,7 +383,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             span_type: SpanType::default(),
             purpose: None,
             start_time_override: None,
-            environment: environment.or_else(detected_environment),
+            environment,
             span_id_override: None,
             row_id_override: None,
             span_origin,
@@ -1029,9 +1028,18 @@ pub(crate) fn merge_span_origin_context(
     Some(base)
 }
 
-fn detected_environment() -> Option<SpanOriginEnvironment> {
-    let environment_type = env_value("BRAINTRUST_ENVIRONMENT_TYPE");
-    let name = env_value("BRAINTRUST_ENVIRONMENT_NAME");
+/// Detect span-origin environment provenance: `BRAINTRUST_ENVIRONMENT_TYPE`
+/// and `_NAME` (from the environment or `.env.braintrust`), then CI, then
+/// server platform signals.
+pub(crate) fn detect_environment(ambient: &Ambient) -> Option<SpanOriginEnvironment> {
+    let explicit = |name| {
+        ambient
+            .get(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let environment_type = explicit(env_config::ENVIRONMENT_TYPE);
+    let name = explicit(env_config::ENVIRONMENT_NAME);
     if environment_type.is_some() || name.is_some() {
         return Some(SpanOriginEnvironment {
             environment_type,
@@ -1039,7 +1047,10 @@ fn detected_environment() -> Option<SpanOriginEnvironment> {
         });
     }
 
-    let ci_name = [
+    let detected = |environment_type: &str, name: &str| {
+        Some(SpanOriginEnvironment::new(environment_type, Some(name)))
+    };
+    if let Some(name) = first_set(&[
         ("GITHUB_ACTIONS", "github_actions"),
         ("GITLAB_CI", "gitlab_ci"),
         ("CIRCLECI", "circleci"),
@@ -1050,58 +1061,49 @@ fn detected_environment() -> Option<SpanOriginEnvironment> {
         ("TEAMCITY_VERSION", "teamcity"),
         ("TRAVIS", "travis"),
         ("BITBUCKET_BUILD_NUMBER", "bitbucket"),
-    ]
-    .into_iter()
-    .find_map(|(var, name)| std::env::var(var).ok().map(|_| name.to_string()))
-    .or_else(|| std::env::var("CI").ok().map(|_| "ci".to_string()));
-    if let Some(name) = ci_name {
-        return Some(SpanOriginEnvironment {
-            environment_type: Some("ci".to_string()),
-            name: Some(name),
-        });
+    ]) {
+        return detected("ci", name);
     }
-
-    if let Some(name) = detected_server_environment_name() {
-        return Some(SpanOriginEnvironment {
-            environment_type: Some("server".to_string()),
-            name: Some(name),
-        });
+    if env_config::var("CI").is_some_and(|value| is_truthy(&value)) {
+        return detected("ci", "ci");
     }
-
-    None
+    detected_server_environment_name().and_then(|name| detected("server", name))
 }
 
-fn detected_server_environment_name() -> Option<String> {
-    [("VERCEL", "vercel"), ("NETLIFY", "netlify")]
-        .into_iter()
-        .find_map(|(var, name)| std::env::var(var).ok().map(|_| name.to_string()))
+/// The name paired with the first variable that is set and nonblank.
+fn first_set<'a>(signals: &[(&str, &'a str)]) -> Option<&'a str> {
+    signals
+        .iter()
+        .find(|(var, _)| env_config::var(var).is_some())
+        .map(|&(_, name)| name)
+}
+
+/// Whether a nonblank flag value means "on", such as `true` or `1`, rather
+/// than `false` or `0`.
+fn is_truthy(value: &str) -> bool {
+    !["false", "0", "no", "off"]
+        .iter()
+        .any(|falsy| value.trim().eq_ignore_ascii_case(falsy))
+}
+
+fn detected_server_environment_name() -> Option<&'static str> {
+    let aws_execution_env = env_config::var("AWS_EXECUTION_ENV").unwrap_or_default();
+    first_set(&[("VERCEL", "vercel"), ("NETLIFY", "netlify")])
         .or_else(|| {
-            if std::env::var("ECS_CONTAINER_METADATA_URI").is_ok()
-                || std::env::var("ECS_CONTAINER_METADATA_URI_V4").is_ok()
-            {
-                Some("ecs".to_string())
-            } else {
-                None
-            }
+            first_set(&[
+                ("ECS_CONTAINER_METADATA_URI", "ecs"),
+                ("ECS_CONTAINER_METADATA_URI_V4", "ecs"),
+            ])
         })
+        .or_else(|| aws_execution_env.starts_with("AWS_ECS_").then_some("ecs"))
         .or_else(|| {
-            std::env::var("AWS_EXECUTION_ENV").ok().and_then(|value| {
-                if value.starts_with("AWS_ECS_") {
-                    Some("ecs".to_string())
-                } else if value.starts_with("AWS_Lambda_") {
-                    Some("aws_lambda".to_string())
-                } else {
-                    None
-                }
-            })
+            aws_execution_env
+                .starts_with("AWS_Lambda_")
+                .then_some("aws_lambda")
         })
+        .or_else(|| first_set(&[("AWS_LAMBDA_FUNCTION_NAME", "aws_lambda")]))
         .or_else(|| {
-            std::env::var("AWS_LAMBDA_FUNCTION_NAME")
-                .ok()
-                .map(|_| "aws_lambda".to_string())
-        })
-        .or_else(|| {
-            [
+            first_set(&[
                 ("K_SERVICE", "cloud_run"),
                 ("FUNCTION_TARGET", "gcp_functions"),
                 ("KUBERNETES_SERVICE_HOST", "kubernetes"),
@@ -1109,52 +1111,8 @@ fn detected_server_environment_name() -> Option<String> {
                 ("FLY_APP_NAME", "fly"),
                 ("RAILWAY_ENVIRONMENT", "railway"),
                 ("RENDER_SERVICE_NAME", "render"),
-            ]
-            .into_iter()
-            .find_map(|(var, name)| std::env::var(var).ok().map(|_| name.to_string()))
+            ])
         })
-}
-
-fn env_value(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| braintrust_env_file_value(key))
-}
-
-fn braintrust_env_file_value(key: &str) -> Option<String> {
-    let mut dir = std::env::current_dir().ok()?;
-    for _ in 0..=64 {
-        let path: PathBuf = dir.join(".env.braintrust");
-        if path.is_file() {
-            let contents = fs::read_to_string(path).ok()?;
-            for line in contents.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let Some((name, value)) = trimmed.split_once('=') else {
-                    continue;
-                };
-                if name.trim() == key {
-                    return Some(
-                        value
-                            .trim()
-                            .trim_matches('"')
-                            .trim_matches('\'')
-                            .to_string(),
-                    )
-                    .filter(|value| !value.is_empty());
-                }
-            }
-            return None;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
 }
 
 pub(crate) fn epoch_secs() -> f64 {
@@ -1399,6 +1357,83 @@ mod tests {
             captured.payload.error,
             Some(json!({"message": "Something went wrong", "code": 500}))
         );
+    }
+
+    #[test]
+    fn environment_detection_ignores_blank_and_false_signals() {
+        if crate::http::tests::run_isolated(
+            "span::tests::environment_detection_ignores_blank_and_false_signals",
+        ) {
+            return;
+        }
+        for var in [
+            "BRAINTRUST_ENVIRONMENT_TYPE",
+            "BRAINTRUST_ENVIRONMENT_NAME",
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "CIRCLECI",
+            "BUILDKITE",
+            "JENKINS_URL",
+            "JENKINS_HOME",
+            "TF_BUILD",
+            "TEAMCITY_VERSION",
+            "TRAVIS",
+            "BITBUCKET_BUILD_NUMBER",
+            "VERCEL",
+            "NETLIFY",
+            "ECS_CONTAINER_METADATA_URI",
+            "ECS_CONTAINER_METADATA_URI_V4",
+            "AWS_EXECUTION_ENV",
+            "AWS_LAMBDA_FUNCTION_NAME",
+            "K_SERVICE",
+            "FUNCTION_TARGET",
+            "KUBERNETES_SERVICE_HOST",
+            "DYNO",
+            "FLY_APP_NAME",
+            "RAILWAY_ENVIRONMENT",
+            "RENDER_SERVICE_NAME",
+        ] {
+            std::env::remove_var(var);
+        }
+        let dir = std::env::temp_dir().join(format!("braintrust-detect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let detect = || detect_environment(&Ambient::from_dir(&dir));
+        let env = |environment_type: &str, name: &str| {
+            Some(SpanOriginEnvironment::new(environment_type, Some(name)))
+        };
+
+        std::env::set_var("CI", "");
+        std::env::set_var("GITHUB_ACTIONS", " ");
+        assert_eq!(detect(), None);
+        std::env::set_var("CI", "false");
+        assert_eq!(detect(), None);
+        std::env::set_var("CI", "0");
+        assert_eq!(detect(), None);
+        std::env::set_var("CI", "true");
+        assert_eq!(detect(), env("ci", "ci"));
+        std::env::set_var("GITHUB_ACTIONS", "true");
+        assert_eq!(detect(), env("ci", "github_actions"));
+
+        std::env::remove_var("CI");
+        std::env::remove_var("GITHUB_ACTIONS");
+        std::env::set_var("ECS_CONTAINER_METADATA_URI", "");
+        std::env::set_var("AWS_EXECUTION_ENV", "AWS_Lambda_rust");
+        assert_eq!(detect(), env("server", "aws_lambda"));
+
+        std::fs::write(
+            dir.join(env_config::FILE_NAME),
+            "BRAINTRUST_ENVIRONMENT_NAME=from_file\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect(),
+            Some(SpanOriginEnvironment {
+                environment_type: None,
+                name: Some("from_file".into()),
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
