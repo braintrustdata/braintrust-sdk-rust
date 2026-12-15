@@ -164,6 +164,13 @@ Typed endpoint requests are available through `braintrust_sdk_rust::api` and the
 standalone [API client crate](crates/braintrust-api-client/README.md). Provider
 responses can be inspected with `extract_openai_usage` and `extract_anthropic_usage`.
 
+## CI provenance
+
+The SDK detects supported CI environments and includes available run and job
+details in `context.span_origin.environment.ci`. This can help connect a trace
+to the CI run that produced it. Explicit environment settings take precedence
+over automatic detection.
+
 ## Preserving existing span provenance
 
 For updates that must not replace an existing span's origin, build the update

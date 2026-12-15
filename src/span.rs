@@ -16,6 +16,8 @@ use crate::types::{
     ParentSpanInfo, SpanAttributes, SpanEventData, SpanObjectType, SpanPayload, SpanType,
 };
 
+mod ci_environment;
+
 /// Event data for span and experiment logging. All fields are optional.
 /// Multiple calls to `log()` will merge data.
 ///
@@ -268,6 +270,7 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
 pub struct SpanOriginEnvironment {
     pub environment_type: Option<String>,
     pub name: Option<String>,
+    ci: Option<ci_environment::CiEnvironment>,
 }
 
 impl SpanOriginEnvironment {
@@ -275,6 +278,7 @@ impl SpanOriginEnvironment {
         Self {
             environment_type: Some(environment_type.into()),
             name: name.map(Into::into),
+            ci: None,
         }
     }
 }
@@ -1015,6 +1019,9 @@ pub(crate) fn merge_span_origin_context(
             if let Some(name) = &environment.name {
                 env_obj.insert("name".to_string(), Value::String(name.clone()));
             }
+            if let Some(ci) = &environment.ci {
+                env_obj.insert("ci".to_string(), json!(ci));
+            }
             span_origin.insert("environment".to_string(), Value::Object(env_obj));
         }
     }
@@ -1022,13 +1029,14 @@ pub(crate) fn merge_span_origin_context(
     Some(base)
 }
 
-fn detected_environment() -> Option<SpanOriginEnvironment> {
+pub(crate) fn detected_environment() -> Option<SpanOriginEnvironment> {
     let environment_type = env_value("BRAINTRUST_ENVIRONMENT_TYPE");
     let name = env_value("BRAINTRUST_ENVIRONMENT_NAME");
     if environment_type.is_some() || name.is_some() {
         return Some(SpanOriginEnvironment {
             environment_type,
             name,
+            ci: None,
         });
     }
 
@@ -1045,11 +1053,12 @@ fn detected_environment() -> Option<SpanOriginEnvironment> {
         ("BITBUCKET_BUILD_NUMBER", "bitbucket"),
     ]
     .into_iter()
-    .find_map(|(var, name)| std::env::var(var).ok().map(|_| name.to_string()))
-    .or_else(|| std::env::var("CI").ok().map(|_| "ci".to_string()));
+    .find_map(|(var, name)| env_value(var).map(|_| name.to_string()))
+    .or_else(|| env_value("CI").map(|_| "ci".to_string()));
     if let Some(name) = ci_name {
         return Some(SpanOriginEnvironment {
             environment_type: Some("ci".to_string()),
+            ci: ci_environment::detect(&name, env_value),
             name: Some(name),
         });
     }
@@ -1058,6 +1067,7 @@ fn detected_environment() -> Option<SpanOriginEnvironment> {
         return Some(SpanOriginEnvironment {
             environment_type: Some("server".to_string()),
             name: Some(name),
+            ci: None,
         });
     }
 
@@ -1362,6 +1372,7 @@ mod tests {
             Some(&SpanOriginEnvironment {
                 environment_type: None,
                 name: Some("staging".to_string()),
+                ci: None,
             }),
             None,
             false,

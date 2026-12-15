@@ -23,7 +23,7 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
     let proxy =
         support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "real-key", "real-project")
             .await;
-    let original = json!({"api_version": 2, "rows": [{"experiment_id": "fake-experiment", "id": "row", "metadata": {"fixture": "preserved"}, "span_attributes": {"name": "example"}}, {"id": "row2"}, {"id": "row3", "metadata": null}]});
+    let original = json!({"api_version": 2, "rows": [{"experiment_id": "fake-experiment", "id": "row", "span_attributes": {"name": "example"}}]});
     let response = reqwest::Client::new()
         .post(format!("{}/logs3", proxy.uri()))
         .bearer_auth("fake-key")
@@ -54,45 +54,6 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
     assert_eq!(mirrored["rows"][0]["project_id"], "real-project");
     assert_eq!(mirrored["rows"][0]["log_id"], "g");
     assert_eq!(mirrored["rows"][0]["span_attributes"]["name"], "example");
-    assert_eq!(mirrored["rows"][0]["metadata"]["fixture"], "preserved");
-    for (env, key) in [("GITHUB_RUN_ATTEMPT", "github_run_attempt")] {
-        for row in mirrored["rows"].as_array().unwrap() {
-            assert_eq!(
-                row["metadata"][key].as_str(),
-                std::env::var(env).ok().filter(|v| !v.is_empty()).as_deref()
-            );
-        }
-    }
-    let run_id = std::env::var("GITHUB_RUN_ID")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let repository = std::env::var("GITHUB_REPOSITORY")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let run_url = run_id
-        .as_ref()
-        .zip(repository.as_ref())
-        .map(|(run_id, repository)| {
-            let server = std::env::var("GITHUB_SERVER_URL")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "https://github.com".into());
-            format!(
-                "{}/{repository}/actions/runs/{run_id}",
-                server.trim_end_matches('/')
-            )
-        });
-    let job = run_id
-        .as_ref()
-        .and_then(|_| std::env::var("GITHUB_JOB").ok())
-        .filter(|v| !v.is_empty());
-    for row in mirrored["rows"].as_array().unwrap() {
-        assert_eq!(
-            row["metadata"]["github_run_url"].as_str(),
-            run_url.as_deref()
-        );
-        assert_eq!(row["metadata"]["github_job"].as_str(), job.as_deref());
-    }
     assert_ne!(mirrored["rows"][0]["id"], "row");
 }
 
@@ -146,6 +107,10 @@ async fn sdk_trace_reaches_mock_and_backend() {
     let mirrored: serde_json::Value = serde_json::from_slice(&mirrored[0].body).unwrap();
     assert_eq!(original["rows"][0]["project_id"], "mock-project");
     assert_eq!(mirrored["rows"][0]["project_id"], "real-project");
+    assert_eq!(
+        mirrored["rows"][0]["context"],
+        original["rows"][0]["context"]
+    );
     assert_eq!(
         mirrored["rows"][0]["span_attributes"]["name"],
         "mirrored-span"

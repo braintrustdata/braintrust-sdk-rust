@@ -384,6 +384,13 @@ impl BraintrustClient {
         }
 
         let span_id = components.span_id.clone().unwrap_or_else(|| row_id.clone());
+        let detected_environment = self
+            .inner
+            .settings
+            .environment
+            .is_none()
+            .then(crate::span::detected_environment)
+            .flatten();
         let mut event_data = SpanEventData {
             input: event.input,
             output: event.output,
@@ -395,7 +402,11 @@ impl BraintrustClient {
             tags: event.tags,
             context: merge_span_origin_context(
                 event.context,
-                self.inner.settings.environment.as_ref(),
+                self.inner
+                    .settings
+                    .environment
+                    .as_ref()
+                    .or(detected_environment.as_ref()),
                 event
                     .span_origin
                     .as_ref()
