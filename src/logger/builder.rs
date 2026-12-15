@@ -67,6 +67,7 @@ pub struct BraintrustClientBuilder {
     batch_max_items: Option<usize>,
     /// Maximum bytes per HTTP batch.
     batch_max_bytes: Option<usize>,
+    batch_linger: Option<std::time::Duration>,
     /// Maximum queue capacity (None = unlimited).
     queue_max_size: Option<usize>,
     /// Whether the queue should enforce `queue_max_size`.
@@ -109,6 +110,7 @@ impl BraintrustClientBuilder {
             skip_login: false,
             batch_max_items: None,
             batch_max_bytes: None,
+            batch_linger: None,
             queue_max_size: None,
             enforce_queue_size_limit: true,
             checked_delivery: false,
@@ -145,6 +147,15 @@ impl BraintrustClientBuilder {
     /// Default: 100 (or `BRAINTRUST_DEFAULT_BATCH_SIZE` env var).
     pub fn with_batch_max_items(mut self, max_items: usize) -> Self {
         self.batch_max_items = Some(max_items);
+        self
+    }
+
+    /// Set how long rows wait for more to batch with before an upload starts.
+    /// An upload starts sooner once a full batch is waiting, and flushes never
+    /// wait for it. Zero uploads rows as soon as they arrive.
+    /// Default: 50ms (or `BRAINTRUST_LOG_BATCH_LINGER_MS` env var).
+    pub fn with_batch_linger(mut self, linger: std::time::Duration) -> Self {
+        self.batch_linger = Some(linger);
         self
     }
 
@@ -358,6 +369,7 @@ impl BraintrustClientBuilder {
         let log_config = LogQueueConfig::builder()
             .maybe_batch_max_items(self.batch_max_items)
             .maybe_batch_max_bytes(self.batch_max_bytes)
+            .maybe_batch_linger(self.batch_linger)
             .maybe_queue_max_size(self.queue_max_size)
             .enforce_queue_size_limit(self.enforce_queue_size_limit)
             .checked_delivery(self.checked_delivery)

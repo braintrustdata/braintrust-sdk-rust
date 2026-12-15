@@ -4,6 +4,7 @@ use std::time::Duration;
 const DEFAULT_QUEUE_MAX_SIZE: usize = 15000;
 const DEFAULT_QUEUE_DROP_LOGGING_PERIOD_SECS: u64 = 60;
 const DEFAULT_BATCH_MAX_ITEMS: usize = 100;
+const DEFAULT_BATCH_LINGER: Duration = Duration::from_millis(50);
 pub(crate) const DEFAULT_BATCH_MAX_BYTES: usize = 3 * 1024 * 1024; // 3MB (half of BRAINTRUST_MAX_REQUEST_SIZE)
 
 // 2 retries = 3 total attempts, matching the TypeScript SDK's default numTries = 3.
@@ -30,6 +31,20 @@ fn default_batch_max_items() -> usize {
     crate::api::env_config::var("BRAINTRUST_DEFAULT_BATCH_SIZE")
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_BATCH_MAX_ITEMS)
+}
+
+fn default_batch_linger() -> Duration {
+    match std::env::var("BRAINTRUST_LOG_BATCH_LINGER_MS") {
+        Ok(value) => value.trim().parse().map(Duration::from_millis).unwrap_or_else(|_| {
+            tracing::warn!(
+                value,
+                "BRAINTRUST_LOG_BATCH_LINGER_MS must be a whole number of milliseconds, using default ({}ms)",
+                DEFAULT_BATCH_LINGER.as_millis()
+            );
+            DEFAULT_BATCH_LINGER
+        }),
+        Err(_) => DEFAULT_BATCH_LINGER,
+    }
 }
 
 fn default_batch_max_bytes() -> usize {
@@ -115,6 +130,13 @@ pub struct LogQueueConfig {
     #[builder(default = default_batch_max_bytes())]
     batch_max_bytes: usize,
 
+    /// How long rows wait for more to batch with before an upload starts
+    /// (BRAINTRUST_LOG_BATCH_LINGER_MS, default: 50ms). An upload starts
+    /// sooner once a full batch of `batch_max_items` rows is waiting, and
+    /// flushes never wait for it. Zero uploads rows as soon as they arrive.
+    #[builder(default = default_batch_linger())]
+    batch_linger: Duration,
+
     /// Retry count (BRAINTRUST_NUM_RETRIES, default: 2 retries = 3 total attempts).
     /// When the env var is set to N, both this SDK and the TypeScript SDK produce N+1 total
     /// attempts (TypeScript does `numTries = env + 1`; Rust loops `0..=num_retries`).
@@ -174,6 +196,10 @@ impl LogQueueConfig {
 
     pub fn batch_max_bytes(&self) -> usize {
         self.batch_max_bytes
+    }
+
+    pub fn batch_linger(&self) -> Duration {
+        self.batch_linger
     }
 
     pub fn num_retries(&self) -> usize {

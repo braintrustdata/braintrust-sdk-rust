@@ -54,6 +54,8 @@ pub(super) struct Intake {
     pub(super) reserved_orgs: HashMap<OrgKey, usize>,
     pub(super) reserved_unknown: usize,
     pub(super) org_rows: HashMap<OrgKey, usize>,
+    /// Numbers linger timers, so a timer only starts the wait it began.
+    pub(super) lingers: u64,
 }
 
 #[derive(Default)]
@@ -73,6 +75,50 @@ impl RowOrder {
 }
 
 impl Intake {
+    /// End the waits for rows needed through each partition's cutoff. A
+    /// partition runs in queue order, so earlier rows in its prefix can
+    /// introduce dependencies of their own.
+    pub(super) fn end_lingers(&mut self, mut needed: Vec<(Key, u64)>) -> Vec<Key> {
+        let mut checked = HashMap::new();
+        let mut ready = Vec::new();
+        while let Some((key, cutoff)) = needed.pop() {
+            let Some(partition) = self.partitions.get_mut(&key) else {
+                continue;
+            };
+            let previous = checked.entry(key.clone()).or_insert(0);
+            if cutoff <= *previous {
+                continue;
+            }
+
+            let start = partition
+                .pending
+                .partition_point(|entry| entry.sequence <= *previous);
+            *previous = cutoff;
+            let mut prefix = partition
+                .pending
+                .iter()
+                .skip(start)
+                .take_while(|entry| entry.sequence <= cutoff)
+                .peekable();
+            if prefix.peek().is_some() && partition.lingering.take().is_some() {
+                ready.push(key.clone());
+            }
+            for entry in prefix {
+                let Some(order) = entry.row.as_ref().and_then(|row| self.row_order.get(row)) else {
+                    continue;
+                };
+                for (earlier, sequences) in &order.by_partition {
+                    if *earlier != key && key.aliases(earlier) {
+                        if let Some(&sequence) = sequences.range(..entry.sequence).next_back() {
+                            needed.push((earlier.clone(), sequence));
+                        }
+                    }
+                }
+            }
+        }
+        ready
+    }
+
     pub(super) fn release_row(&mut self, released: ReleasedEntry) -> Vec<Key> {
         let ReleasedEntry {
             row,
@@ -124,6 +170,8 @@ impl Intake {
 pub(super) struct Partition {
     pub(super) pending: VecDeque<Entry>,
     pub(super) running: bool,
+    /// The linger timer an idle partition is waiting on, if any.
+    pub(super) lingering: Option<Linger>,
 }
 
 /// Complete writes under the intake lock, then notify callers after unlocking.
@@ -155,4 +203,11 @@ impl FinishedWrites {
             let _ = sender.send(result);
         }
     }
+}
+
+/// A partition's wait for more rows before its next upload. Dropping it, when
+/// the wait ends early, wakes and stops the timer task.
+pub(super) struct Linger {
+    pub(super) id: u64,
+    pub(super) _cancel: tokio::sync::oneshot::Sender<()>,
 }
