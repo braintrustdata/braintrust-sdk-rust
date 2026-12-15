@@ -108,6 +108,10 @@ async fn sdk_trace_reaches_mock_and_backend() {
     assert_eq!(original["rows"][0]["project_id"], "mock-project");
     assert_eq!(mirrored["rows"][0]["project_id"], "real-project");
     assert_eq!(
+        mirrored["rows"][0]["context"],
+        original["rows"][0]["context"]
+    );
+    assert_eq!(
         mirrored["rows"][0]["span_attributes"]["name"],
         "mirrored-span"
     );

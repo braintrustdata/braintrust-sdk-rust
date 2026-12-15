@@ -16,6 +16,8 @@ use crate::types::{
     SpanPayload, SpanPosition, SpanType,
 };
 
+mod ci_environment;
+
 /// Event data for span and experiment logging. All fields are optional.
 /// Multiple calls to `log()` will merge data.
 ///
@@ -346,6 +348,7 @@ enum SpanTypeChoice {
 pub struct SpanOriginEnvironment {
     pub environment_type: Option<String>,
     pub name: Option<String>,
+    ci: Option<ci_environment::CiEnvironment>,
 }
 
 impl SpanOriginEnvironment {
@@ -353,6 +356,7 @@ impl SpanOriginEnvironment {
         Self {
             environment_type: Some(environment_type.into()),
             name: name.map(Into::into),
+            ci: None,
         }
     }
 }
@@ -1382,6 +1386,9 @@ pub(crate) fn merge_span_origin_context(
             if let Some(name) = &environment.name {
                 env_obj.insert("name".to_string(), Value::String(name.clone()));
             }
+            if let Some(ci) = &environment.ci {
+                env_obj.insert("ci".to_string(), json!(ci));
+            }
             span_origin.insert("environment".to_string(), Value::Object(env_obj));
         }
     }
@@ -1405,6 +1412,7 @@ pub(crate) fn detect_environment(ambient: &Ambient) -> Option<SpanOriginEnvironm
         return Some(SpanOriginEnvironment {
             environment_type,
             name,
+            ci: None,
         });
     }
 
@@ -1423,7 +1431,11 @@ pub(crate) fn detect_environment(ambient: &Ambient) -> Option<SpanOriginEnvironm
         ("TRAVIS", "travis"),
         ("BITBUCKET_BUILD_NUMBER", "bitbucket"),
     ]) {
-        return detected("ci", name);
+        return Some(SpanOriginEnvironment {
+            environment_type: Some("ci".to_string()),
+            ci: ci_environment::detect(name, env_config::var),
+            name: Some(name.to_string()),
+        });
     }
     if env_config::var("CI").is_some_and(|value| is_truthy(&value)) {
         return detected("ci", "ci");
@@ -1686,6 +1698,7 @@ mod tests {
             Some(&SpanOriginEnvironment {
                 environment_type: None,
                 name: Some("staging".to_string()),
+                ci: None,
             }),
             None,
             false,
@@ -1732,6 +1745,11 @@ mod tests {
             "BRAINTRUST_ENVIRONMENT_NAME",
             "CI",
             "GITHUB_ACTIONS",
+            "GITHUB_RUN_ID",
+            "GITHUB_RUN_ATTEMPT",
+            "GITHUB_SERVER_URL",
+            "GITHUB_REPOSITORY",
+            "GITHUB_JOB",
             "GITLAB_CI",
             "CIRCLECI",
             "BUILDKITE",
@@ -1782,6 +1800,21 @@ mod tests {
         std::env::set_var("AWS_EXECUTION_ENV", "AWS_Lambda_rust");
         assert_eq!(detect(), env("server", "aws_lambda"));
 
+        std::env::remove_var("AWS_EXECUTION_ENV");
+        std::fs::write(
+            dir.join(env_config::FILE_NAME),
+            "GITHUB_ACTIONS=true\nGITHUB_RUN_ID=file-only\n",
+        )
+        .unwrap();
+        assert_eq!(detect(), None, "CI detection must ignore dotenv values");
+        std::env::set_var("GITHUB_ACTIONS", "true");
+        assert_eq!(
+            detect(),
+            env("ci", "github_actions"),
+            "CI details must ignore dotenv values"
+        );
+        std::env::remove_var("GITHUB_ACTIONS");
+
         std::fs::write(
             dir.join(env_config::FILE_NAME),
             "BRAINTRUST_ENVIRONMENT_NAME=from_file\n",
@@ -1792,6 +1825,7 @@ mod tests {
             Some(SpanOriginEnvironment {
                 environment_type: None,
                 name: Some("from_file".into()),
+                ci: None,
             })
         );
         std::fs::remove_dir_all(dir).unwrap();

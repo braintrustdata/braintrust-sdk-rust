@@ -453,7 +453,11 @@ impl BraintrustClient {
             tags: event.tags,
             context: merge_span_origin_context(
                 event.context,
-                self.inner.settings.environment.as_ref(),
+                self.inner.settings.environment.as_ref().or(self
+                    .inner
+                    .settings
+                    .detected_environment
+                    .as_ref()),
                 event
                     .span_origin
                     .as_ref()
