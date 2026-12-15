@@ -5,17 +5,27 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 /// Summary of an experiment's performance.
-#[derive(Debug, Clone)]
+///
+/// Serializes with camelCase keys and omits absent values, the shape the
+/// TypeScript SDK reports and the `bt` CLI reads from evaluation runners.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ExperimentSummary {
     project_name: String,
     experiment_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     experiment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     project_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     experiment_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     comparison_experiment_name: Option<String>,
     scores: HashMap<String, ScoreSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     metrics: Option<HashMap<String, MetricSummary>>,
 }
 
@@ -55,7 +65,6 @@ impl ExperimentSummary {
         self.comparison_experiment_name = Some(name);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_scores(&mut self, scores: HashMap<String, ScoreSummary>) {
         self.scores = scores;
     }
@@ -117,14 +126,16 @@ impl ExperimentSummary {
 pub struct ScoreSummary {
     name: String,
     score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     diff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     improvements: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     regressions: Option<u32>,
 }
 
 impl ScoreSummary {
     /// Create a new ScoreSummary (internal use).
-    #[allow(dead_code)]
     pub(crate) fn new(name: String, score: f64) -> Self {
         Self {
             name,
@@ -182,9 +193,13 @@ impl ScoreSummary {
 pub struct MetricSummary {
     name: String,
     metric: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     diff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     improvements: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     regressions: Option<u32>,
 }
 
