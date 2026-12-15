@@ -367,8 +367,11 @@ pub(crate) struct Logs3Row {
     /// Only used when `is_merge` is true.
     #[serde(rename = "_merge_paths", skip_serializing_if = "Option::is_none")]
     pub merge_paths: Option<Vec<Vec<String>>>,
-    pub span_id: String,
-    pub root_span_id: String,
+    /// Absent on updates that must leave an existing row's trace identity unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_span_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span_parents: Option<Vec<String>>,
     #[serde(flatten)]
@@ -398,7 +401,9 @@ pub(crate) struct Logs3Row {
     pub span_attributes: Option<SpanAttributes>,
     #[serde(flatten, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, Value>,
-    pub created: DateTime<Utc>,
+    /// Absent on identity-preserving updates, so they keep the row's creation time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<DateTime<Utc>>,
     /// Transaction ID assigned by the server for ordering purposes.
     /// Matches TS SDK's `_xact_id` / `TRANSACTION_ID_FIELD`. Clients may omit
     /// this; it is surfaced here for pass-through scenarios.
@@ -409,7 +414,7 @@ pub(crate) struct Logs3Row {
     #[serde(rename = "_object_delete", skip_serializing_if = "Option::is_none")]
     pub object_delete: Option<bool>,
     /// Source that produced this row. Matches TS SDK's `_audit_source`.
-    /// The Rust SDK always sets this to `"api"` for rows it creates.
+    /// Span rows use `"api"`; feedback rows use their [`FeedbackSource`](crate::FeedbackSource).
     #[serde(rename = "_audit_source", skip_serializing_if = "Option::is_none")]
     pub audit_source: Option<String>,
 }
@@ -417,8 +422,14 @@ pub(crate) struct Logs3Row {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SpanPayload {
     pub row_id: String,
-    pub span_id: String,
+    /// `None` updates an existing row without sending trace identity, so the
+    /// row keeps its span, root and parents.
+    pub span_id: Option<String>,
     pub is_merge: bool,
+    /// Set on feedback rows: their audit source, and they are never folded
+    /// into other queued rows, so their provenance survives.
+    #[serde(skip)]
+    pub feedback: Option<crate::FeedbackSource>,
     pub span_components: Option<SpanComponents>,
     pub org_id: String,
     pub org_name: Option<String>,
@@ -466,382 +477,6 @@ pub enum ParentSpanInfo {
         #[serde(skip_serializing_if = "Option::is_none")]
         propagated_event: Option<Map<String, Value>>,
     },
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct PromptTokensDetails {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    audio_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cached_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cache_creation_tokens: Option<u32>,
-}
-
-impl PromptTokensDetails {
-    pub(crate) fn new(
-        audio_tokens: Option<u32>,
-        cached_tokens: Option<u32>,
-        cache_creation_tokens: Option<u32>,
-    ) -> Self {
-        Self {
-            audio_tokens,
-            cached_tokens,
-            cache_creation_tokens,
-        }
-    }
-
-    pub fn audio_tokens(&self) -> Option<u32> {
-        self.audio_tokens
-    }
-
-    pub fn cached_tokens(&self) -> Option<u32> {
-        self.cached_tokens
-    }
-
-    pub fn cache_creation_tokens(&self) -> Option<u32> {
-        self.cache_creation_tokens
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct CompletionTokensDetails {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    audio_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    accepted_prediction_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rejected_prediction_tokens: Option<u32>,
-}
-
-impl CompletionTokensDetails {
-    pub(crate) fn new(
-        audio_tokens: Option<u32>,
-        reasoning_tokens: Option<u32>,
-        accepted_prediction_tokens: Option<u32>,
-        rejected_prediction_tokens: Option<u32>,
-    ) -> Self {
-        Self {
-            audio_tokens,
-            reasoning_tokens,
-            accepted_prediction_tokens,
-            rejected_prediction_tokens,
-        }
-    }
-
-    pub fn audio_tokens(&self) -> Option<u32> {
-        self.audio_tokens
-    }
-
-    pub fn reasoning_tokens(&self) -> Option<u32> {
-        self.reasoning_tokens
-    }
-
-    pub fn accepted_prediction_tokens(&self) -> Option<u32> {
-        self.accepted_prediction_tokens
-    }
-
-    pub fn rejected_prediction_tokens(&self) -> Option<u32> {
-        self.rejected_prediction_tokens
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct UsageMetrics {
-    pub(crate) prompt_tokens: Option<u32>,
-    pub(crate) completion_tokens: Option<u32>,
-    pub(crate) total_tokens: Option<u32>,
-    pub(crate) reasoning_tokens: Option<u32>,
-    pub(crate) prompt_cached_tokens: Option<u32>,
-    pub(crate) prompt_cache_creation_tokens: Option<u32>,
-    pub(crate) completion_reasoning_tokens: Option<u32>,
-    pub(crate) prompt_tokens_details: Option<PromptTokensDetails>,
-    pub(crate) completion_tokens_details: Option<CompletionTokensDetails>,
-}
-
-impl UsageMetrics {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn set_prompt_tokens(&mut self, value: u32) {
-        self.prompt_tokens = Some(value);
-    }
-
-    pub(crate) fn set_completion_tokens(&mut self, value: u32) {
-        self.completion_tokens = Some(value);
-    }
-
-    pub(crate) fn set_total_tokens(&mut self, value: u32) {
-        self.total_tokens = Some(value);
-    }
-
-    pub(crate) fn set_reasoning_tokens(&mut self, value: u32) {
-        self.reasoning_tokens = Some(value);
-    }
-
-    pub(crate) fn set_prompt_cached_tokens(&mut self, value: u32) {
-        self.prompt_cached_tokens = Some(value);
-    }
-
-    pub(crate) fn set_prompt_cache_creation_tokens(&mut self, value: u32) {
-        self.prompt_cache_creation_tokens = Some(value);
-    }
-
-    pub(crate) fn set_completion_reasoning_tokens(&mut self, value: u32) {
-        self.completion_reasoning_tokens = Some(value);
-    }
-
-    pub(crate) fn set_prompt_tokens_details(&mut self, value: PromptTokensDetails) {
-        self.prompt_tokens_details = Some(value);
-    }
-
-    pub(crate) fn set_completion_tokens_details(&mut self, value: CompletionTokensDetails) {
-        self.completion_tokens_details = Some(value);
-    }
-
-    pub fn prompt_tokens(&self) -> Option<u32> {
-        self.prompt_tokens
-    }
-
-    pub fn completion_tokens(&self) -> Option<u32> {
-        self.completion_tokens
-    }
-
-    pub fn total_tokens(&self) -> Option<u32> {
-        self.total_tokens
-    }
-
-    pub fn reasoning_tokens(&self) -> Option<u32> {
-        self.reasoning_tokens
-    }
-
-    pub fn prompt_cached_tokens(&self) -> Option<u32> {
-        self.prompt_cached_tokens
-    }
-
-    pub fn prompt_cache_creation_tokens(&self) -> Option<u32> {
-        self.prompt_cache_creation_tokens
-    }
-
-    pub fn completion_reasoning_tokens(&self) -> Option<u32> {
-        self.completion_reasoning_tokens
-    }
-
-    pub fn prompt_tokens_details(&self) -> Option<&PromptTokensDetails> {
-        self.prompt_tokens_details.as_ref()
-    }
-
-    pub fn completion_tokens_details(&self) -> Option<&CompletionTokensDetails> {
-        self.completion_tokens_details.as_ref()
-    }
-}
-
-/// Usage statistics that can deserialize from both OpenAI and Anthropic formats.
-///
-/// OpenAI uses `prompt_tokens`/`completion_tokens`, while Anthropic uses
-/// `input_tokens`/`output_tokens`. The serde aliases allow this struct to
-/// deserialize from either format automatically.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[non_exhaustive]
-pub struct Usage {
-    #[serde(default, alias = "input_tokens")]
-    prompt_tokens: u32,
-    #[serde(default, alias = "output_tokens")]
-    completion_tokens: u32,
-    #[serde(default)]
-    total_tokens: u32,
-    #[serde(default)]
-    reasoning_tokens: Option<u32>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "cache_read_input_tokens"
-    )]
-    prompt_cached_tokens: Option<u32>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "cache_creation_input_tokens"
-    )]
-    prompt_cache_creation_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    completion_reasoning_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prompt_tokens_details: Option<PromptTokensDetails>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    completion_tokens_details: Option<CompletionTokensDetails>,
-}
-
-impl Usage {
-    /// Create a Usage from UsageMetrics, returning None if no metrics are present.
-    pub fn from_metrics(metrics: UsageMetrics) -> Option<Self> {
-        let has_metrics = metrics.prompt_tokens().is_some()
-            || metrics.completion_tokens().is_some()
-            || metrics.total_tokens().is_some()
-            || metrics.reasoning_tokens().is_some()
-            || metrics.prompt_cached_tokens().is_some()
-            || metrics.prompt_cache_creation_tokens().is_some()
-            || metrics.completion_reasoning_tokens().is_some();
-
-        if !has_metrics {
-            return None;
-        }
-
-        let prompt = metrics.prompt_tokens().unwrap_or_default();
-        let completion = metrics.completion_tokens().unwrap_or_default();
-        let total = metrics
-            .total_tokens()
-            .or_else(|| {
-                if prompt != 0 || completion != 0 {
-                    Some(prompt + completion)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-        let prompt_details = metrics.prompt_tokens_details().cloned();
-        let completion_details = metrics.completion_tokens_details().cloned();
-
-        Some(Self {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: total,
-            reasoning_tokens: metrics.reasoning_tokens(),
-            prompt_cached_tokens: metrics.prompt_cached_tokens().or_else(|| {
-                prompt_details
-                    .as_ref()
-                    .and_then(|details| details.cached_tokens())
-            }),
-            prompt_cache_creation_tokens: metrics.prompt_cache_creation_tokens().or_else(|| {
-                prompt_details
-                    .as_ref()
-                    .and_then(|details| details.cache_creation_tokens())
-            }),
-            completion_reasoning_tokens: metrics.completion_reasoning_tokens().or_else(|| {
-                completion_details
-                    .as_ref()
-                    .and_then(|details| details.reasoning_tokens())
-            }),
-            prompt_tokens_details: prompt_details,
-            completion_tokens_details: completion_details,
-        })
-    }
-
-    pub fn prompt_tokens(&self) -> u32 {
-        self.prompt_tokens
-    }
-
-    pub fn completion_tokens(&self) -> u32 {
-        self.completion_tokens
-    }
-
-    pub fn total_tokens(&self) -> u32 {
-        self.total_tokens
-    }
-
-    pub fn reasoning_tokens(&self) -> Option<u32> {
-        self.reasoning_tokens
-    }
-
-    pub fn prompt_cached_tokens(&self) -> Option<u32> {
-        self.prompt_cached_tokens
-    }
-
-    pub fn prompt_cache_creation_tokens(&self) -> Option<u32> {
-        self.prompt_cache_creation_tokens
-    }
-
-    pub fn completion_reasoning_tokens(&self) -> Option<u32> {
-        self.completion_reasoning_tokens
-    }
-
-    pub fn prompt_tokens_details(&self) -> Option<&PromptTokensDetails> {
-        self.prompt_tokens_details.as_ref()
-    }
-
-    pub fn completion_tokens_details(&self) -> Option<&CompletionTokensDetails> {
-        self.completion_tokens_details.as_ref()
-    }
-}
-
-pub fn usage_metrics_to_map(usage: UsageMetrics) -> HashMap<String, f64> {
-    let mut metrics = HashMap::new();
-    insert_metric(&mut metrics, "prompt_tokens", usage.prompt_tokens());
-    insert_metric(&mut metrics, "completion_tokens", usage.completion_tokens());
-    insert_metric(&mut metrics, "tokens", usage.total_tokens());
-    insert_metric(&mut metrics, "reasoning_tokens", usage.reasoning_tokens());
-    insert_metric(
-        &mut metrics,
-        "completion_reasoning_tokens",
-        usage.completion_reasoning_tokens(),
-    );
-    insert_metric(
-        &mut metrics,
-        "prompt_cached_tokens",
-        usage.prompt_cached_tokens(),
-    );
-    insert_metric(
-        &mut metrics,
-        "prompt_cache_creation_tokens",
-        usage.prompt_cache_creation_tokens(),
-    );
-
-    if let Some(details) = usage.prompt_tokens_details() {
-        insert_metric(&mut metrics, "prompt_audio_tokens", details.audio_tokens());
-        if usage.prompt_cached_tokens().is_none() {
-            insert_metric(
-                &mut metrics,
-                "prompt_cached_tokens",
-                details.cached_tokens(),
-            );
-        }
-        if usage.prompt_cache_creation_tokens().is_none() {
-            insert_metric(
-                &mut metrics,
-                "prompt_cache_creation_tokens",
-                details.cache_creation_tokens(),
-            );
-        }
-    }
-
-    if let Some(details) = usage.completion_tokens_details() {
-        insert_metric(
-            &mut metrics,
-            "completion_audio_tokens",
-            details.audio_tokens(),
-        );
-        if usage.completion_reasoning_tokens().is_none() {
-            insert_metric(
-                &mut metrics,
-                "completion_reasoning_tokens",
-                details.reasoning_tokens(),
-            );
-        }
-        insert_metric(
-            &mut metrics,
-            "completion_accepted_prediction_tokens",
-            details.accepted_prediction_tokens(),
-        );
-        insert_metric(
-            &mut metrics,
-            "completion_rejected_prediction_tokens",
-            details.rejected_prediction_tokens(),
-        );
-    }
-
-    metrics
-}
-
-fn insert_metric(metrics: &mut HashMap<String, f64>, key: &str, value: Option<u32>) {
-    if let Some(value) = value {
-        metrics.insert(key.to_string(), value as f64);
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -953,8 +588,8 @@ mod tests {
             id: "row-1".to_string(),
             is_merge: None,
             merge_paths: None,
-            span_id: "span-1".to_string(),
-            root_span_id: "span-1".to_string(),
+            span_id: Some("span-1".to_string()),
+            root_span_id: Some("span-1".to_string()),
             span_parents: None,
             destination: LogDestination::experiment("exp-123"),
             org_id: "org-1".to_string(),
@@ -970,7 +605,7 @@ mod tests {
             context: None,
             span_attributes: None,
             extra: HashMap::new(),
-            created: Utc::now(),
+            created: Some(Utc::now()),
             xact_id: None,
             object_delete: None,
             audit_source: None,

@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Logging and tracing
 
-Set `BRAINTRUST_API_KEY`, then create a client:
+Set `BRAINTRUST_API_KEY` (see [Configuration](#configuration)), then create a client:
 
 ```rust,no_run
 use braintrust_sdk_rust::{BraintrustClient, SpanLog};
@@ -56,6 +56,41 @@ completion leaves accepted work running. `completion.submission()` reports immed
 rejection, such as a full or closed queue. High-level operations can still fail later
 during registration or delivery. Repeated `span.end()` calls observe the same final
 write. Ended spans ignore further mutations.
+
+## Configuration
+
+Each client setting comes from the first of these that provides a value:
+
+1. the builder method, such as `.api_key()` or `.default_project()`;
+2. the environment variable, unless it is empty or whitespace-only;
+3. the nearest `.env.braintrust` file, found by searching the working directory
+   and up to 64 parent directories;
+4. the default.
+
+| Setting | Builder method | Variable | Default |
+| --- | --- | --- | --- |
+| API key | `api_key` | `BRAINTRUST_API_KEY` | required unless login is skipped |
+| App URL | `app_url` | `BRAINTRUST_APP_URL` | `https://www.braintrust.dev` |
+| API URL | `api_url` | `BRAINTRUST_API_URL` | `https://api.braintrust.dev`, or the organization's |
+| Organization | `org_name` | `BRAINTRUST_ORG_NAME` | first organization returned by login |
+| Default project | `default_project` | `BRAINTRUST_PROJECT` | none |
+| Span-origin environment | `environment` | `BRAINTRUST_ENVIRONMENT_TYPE`, `BRAINTRUST_ENVIRONMENT_NAME` | detected from CI and hosting variables |
+
+`BRAINTRUST_DEFAULT_PROJECT` is a legacy name for `BRAINTRUST_PROJECT`. It is
+read from the environment only, after `BRAINTRUST_PROJECT` and before
+`.env.braintrust`.
+
+`.env.braintrust` uses dotenv syntax (`KEY=value`, optional `export`, quotes and
+`#` comments). The SDK reads only the variables in the table from it, and never
+copies them into the process environment. The nearest file is the only one
+consulted: if it lacks a variable, the SDK does not look in parent
+directories. The SDK does not load other dotenv files such as `.env`.
+
+Settings are resolved once, when the client is built. The file is only read if a
+setting the client needs has no builder or environment value. Later changes to
+the environment, the working directory or the file do not affect an existing
+client. `CI` counts as a CI signal only when it is set to a value other than
+`false`, `0`, `no` or `off`.
 
 ## Synchronous applications
 
@@ -161,8 +196,48 @@ See the [async](examples/eval_async.rs) and [sync](examples/eval_sync.rs) exampl
 ## REST API and usage metrics
 
 Typed endpoint requests are available through `braintrust_sdk_rust::api` and the
-standalone [API client crate](crates/braintrust-api-client/README.md). Provider
-responses can be inspected with `extract_openai_usage` and `extract_anthropic_usage`.
+standalone [API client crate](crates/braintrust-api-client/README.md).
+
+`extract_openai_usage` and `extract_anthropic_usage` read a provider response's
+`usage` object into `UsageMetrics`. Its accessors use the Braintrust metric
+names, such as `prompt_tokens`, `completion_tokens`, `tokens`,
+`prompt_cached_tokens` and `completion_reasoning_tokens`. A count the provider
+did not report is `None`, never 0. Anthropic's `prompt_tokens` and `tokens`
+include cache reads and writes. Anthropic cache writes are split into
+`prompt_cache_creation_5m_tokens` and `prompt_cache_creation_1h_tokens` when the
+response includes the per-TTL breakdown. Otherwise the total is in
+`prompt_cache_creation_tokens`.
+
+## Recording streamed LLM responses
+
+`wrap_stream_with_span` yields a provider stream's items unchanged and records
+them on an LLM span: the assembled output (one choice per `index`, with tool
+calls passed through as streamed), usage metrics, `time_to_first_token` measured
+from the span's start, `metadata.model` and `metadata.provider`. Items can be raw
+JSON values or typed SDK chunks that implement `Serialize`; a provider error's
+`Display` message becomes the span's error. Start the span before sending the
+request.
+
+```rust,no_run
+use braintrust_sdk_rust::{wrap_stream_with_span, SpanHandle, StreamRecording};
+use futures::{Stream, StreamExt};
+
+async fn forward<E: std::fmt::Display>(
+    span: SpanHandle,
+    chunks: impl Stream<Item = Result<serde_json::Value, E>>,
+) -> Result<(), E> {
+    let recording = StreamRecording::openai_chat_completions();
+    let mut stream = wrap_stream_with_span(chunks, span, recording);
+    while let Some(chunk) = stream.next().await {
+        let _chunk = chunk?; // Forward each chunk to the caller.
+    }
+    Ok(())
+}
+```
+
+For an OpenAI-compatible gateway, record its pricing provider with
+`StreamRecording::openai_chat_completions().with_provider("groq")`. Use
+`ChatCompletionAccumulator` to assemble chunks without a span.
 
 ## Preserving existing span provenance
 

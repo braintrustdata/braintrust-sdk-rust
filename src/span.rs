@@ -1,6 +1,4 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,6 +6,7 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::api::env_config::{self, Ambient};
 use crate::error::Result;
 use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
@@ -26,7 +25,8 @@ mod ci_environment;
 #[builder(derive(Clone))]
 #[non_exhaustive]
 pub struct SpanLog {
-    /// Score values (0-1 range recommended) for evaluation.
+    /// Score values. Each must have a nonblank name and a finite value within
+    /// `0..=1`; see [`InvalidScore`](crate::InvalidScore).
     #[builder(field)]
     pub(crate) scores: Option<HashMap<String, f64>>,
     #[builder(field)]
@@ -86,14 +86,26 @@ pub struct SpanLog {
     pub(crate) skip_span_origin: bool,
 }
 
+impl SpanLog {
+    /// Apply the shared score rule before any part of this event is queued.
+    pub(crate) fn check_scores(&self) -> std::result::Result<(), crate::InvalidScore> {
+        crate::score::check_all(self.scores.as_ref())
+    }
+}
+
 impl<S: span_log_builder::State> SpanLogBuilder<S> {
-    /// Set multiple scores at once.
+    /// Set multiple scores at once, replacing earlier ones.
+    ///
+    /// Each score must have a nonblank name and a finite value within `0..=1`.
+    /// A logging call whose event breaks this rule is rejected as a whole with
+    /// [`InvalidScore`](crate::InvalidScore), and nothing from it is queued.
     pub fn scores(mut self, scores: HashMap<String, f64>) -> Self {
         self.scores = Some(scores);
         self
     }
 
-    /// Add a single score (0-1 range recommended).
+    /// Add a single score. It must have a nonblank name and a finite value
+    /// within `0..=1`; see [`scores`](Self::scores).
     pub fn score(mut self, key: impl Into<String>, value: f64) -> Self {
         self.scores
             .get_or_insert_with(HashMap::new)
@@ -168,7 +180,20 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         outcome: Option<WriteOutcome>,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError>;
 
-    fn reserve_pending(&self) -> Result<Option<crate::logger::pending_auth::Reservation>> {
+    /// Reserve capacity for `rows` rows that are published together.
+    fn reserve_pending(
+        &self,
+        rows: usize,
+    ) -> Result<Option<crate::logger::pending_auth::Reservation>> {
+        self.reserve_pending_with_extra(rows, 0)
+    }
+
+    /// Include extra rows only if an earlier reservation may delay publication.
+    fn reserve_pending_with_extra(
+        &self,
+        _rows: usize,
+        _extra_if_waiting: usize,
+    ) -> Result<Option<crate::logger::pending_auth::Reservation>> {
         Ok(None)
     }
 
@@ -183,6 +208,30 @@ pub(crate) trait SpanSubmitter: Send + Sync {
         self.submit(credential, payload, parent_info, outcome)
     }
 
+    /// Submit related rows, such as one feedback call's, so they are admitted
+    /// together. Submitters without a shared queue submit them in order.
+    fn submit_group(
+        &self,
+        credential: Credential,
+        payloads: Vec<SpanPayload>,
+        parent_info: Option<ParentSpanInfo>,
+        mut capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        payloads
+            .into_iter()
+            .map(|payload| match capacity.as_deref_mut() {
+                Some(capacity) => self.submit_reserved(
+                    credential.clone(),
+                    payload,
+                    parent_info.clone(),
+                    None,
+                    capacity,
+                ),
+                None => self.submit(credential.clone(), payload, parent_info.clone(), None),
+            })
+            .collect()
+    }
+
     fn tracks_pending(&self) -> bool {
         false
     }
@@ -192,6 +241,10 @@ pub(crate) trait SpanSubmitter: Send + Sync {
     fn watch_failures(&self) -> Option<Arc<crate::log_queue::observation::FailureWatch>> {
         None
     }
+
+    /// Report a write rejected before anything was reserved or queued, such as
+    /// for an invalid score, to failure watches.
+    fn report_rejected(&self, _error: &crate::WriteError) {}
 
     /// Client provenance defaults shared by every span factory.
     fn span_origin_defaults(&self) -> (Option<SpanOriginEnvironment>, Option<SpanOrigin>) {
@@ -388,7 +441,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             span_type: SpanType::default(),
             purpose: None,
             start_time_override: None,
-            environment: environment.or_else(detected_environment),
+            environment,
             span_id_override: None,
             row_id_override: None,
             span_origin,
@@ -606,10 +659,42 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         &self.row_id
     }
 
+    /// Check the scores a snapshot would record: the event's own and any the
+    /// span inherits from its parent's propagated event, which are merged over
+    /// the span's data in every snapshot. A failure is reported to failure
+    /// watches before it is returned.
+    fn check_scores(
+        &self,
+        inner: &SpanData,
+        event: Option<&SpanLog>,
+    ) -> std::result::Result<(), crate::WriteError> {
+        let checked = event.map_or(Ok(()), SpanLog::check_scores).and_then(|()| {
+            match &inner.propagated_event {
+                Some(propagated) => {
+                    let mut inherited = crate::types::SpanEventData::default();
+                    inherited.apply_propagated_event(propagated);
+                    crate::score::check_all(inherited.scores.as_ref())
+                }
+                None => Ok(()),
+            }
+        });
+        checked.map_err(|invalid| {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            error
+        })
+    }
+
     /// Log event data to this span. All fields are optional.
     /// Multiple calls will merge data (later values overwrite earlier ones).
     /// Each call attempts admission immediately. Await the returned token for full
     /// delivery; ignoring it leaves accepted work running automatically.
+    ///
+    /// An event with an invalid score is rejected when this is called with
+    /// [`WriteError::InvalidScore`](crate::WriteError::InvalidScore). None of
+    /// that event is merged into the span or queued. Scores the span inherits
+    /// from its parent's propagated event are checked the same way, here and
+    /// by [`end`](Self::end), since every snapshot records them.
     pub fn log(
         &self,
         event: SpanLog,
@@ -618,6 +703,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
+        if let Err(error) = self.check_scores(&inner, Some(&event)) {
+            return crate::Completion::rejected(error);
+        }
         if inner.end_time.is_some() {
             tracing::warn!(row_id = %self.row_id, "ignoring mutation of a finished span");
             return crate::Completion::finished(Ok(crate::DeliveryReceipt::new()));
@@ -650,6 +738,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         if let Some(outcome) = &inner.end_outcome {
             return outcome.observe();
         }
+        if let Err(error) = self.check_scores(&inner, Some(&event)) {
+            return crate::Completion::rejected(error);
+        }
         let outcome = WriteOutcome::default();
         apply_span_log_to_data(&mut inner, event);
         inner.end_time = Some(end_time);
@@ -677,6 +768,117 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         completion
     }
 
+    /// Log feedback on this span's row, including after the span has ended.
+    ///
+    /// Scores, expected and tags are merged into the row without changing its
+    /// span, root span or parents, and a comment is recorded as a comment on
+    /// it; see [`Feedback`](crate::Feedback). Feedback with an invalid score
+    /// or nothing to record is rejected when this is called, and nothing from
+    /// it is queued. Otherwise its rows are admitted together, after writes
+    /// reserved earlier on the same client such as an update still waiting
+    /// for login, and the completion resolves once they are admitted. The
+    /// span keeps the feedback's scores, expected and tags, so a later
+    /// [`log`](Self::log) or [`end`](Self::end) does not undo them, while a
+    /// value that a later `log` sets wins over the feedback's, even if the
+    /// feedback is still waiting. Feedback that fails leaves the span
+    /// unchanged. Use [`flush`](Self::flush) to wait for delivery.
+    pub fn log_feedback(
+        &self,
+        feedback: crate::Feedback,
+    ) -> crate::Completion<(), crate::BraintrustError>
+    where
+        S: 'static,
+    {
+        if let Err(error) = feedback.validate() {
+            if let crate::BraintrustError::InvalidScore(invalid) = &error {
+                self.submitter
+                    .report_rejected(&crate::WriteError::InvalidScore(invalid.clone()));
+            }
+            return crate::Completion::rejected(error);
+        }
+        // Only delayed feedback may have to resend a snapshot.
+        let reservation = match self
+            .submitter
+            .reserve_pending_with_extra(feedback.row_count(), 1)
+        {
+            Ok(reservation) => reservation,
+            Err(error) => return crate::Completion::rejected(error),
+        };
+        let Some(reservation) = reservation else {
+            return finished(self.publish_feedback(None, feedback, None));
+        };
+        if reservation.is_turn() {
+            // Nothing reserved earlier is waiting, so admit the rows now, in
+            // call order with this span's own writes.
+            return finished(self.publish_feedback(Some(reservation), feedback, None));
+        }
+        // The span takes the values only once the rows are admitted, so
+        // feedback that fails leaves it unchanged. Note how far it had been
+        // edited, so values it logs meanwhile stay newer than the feedback's.
+        let edits = self
+            .inner
+            .lock()
+            .expect("span mutex should not be poisoned")
+            .edits;
+        let span = self.clone();
+        crate::operation::submit(async move {
+            // Queue after writes reserved before this call, so an earlier
+            // update cannot land after this feedback and overwrite it.
+            reservation.wait_turn().await?;
+            span.publish_feedback(Some(reservation), feedback, Some(edits))
+        })
+    }
+
+    /// Publish feedback rows and, once they are admitted, merge the
+    /// feedback's values into the span. `waited_since` is how far the span
+    /// had been edited when feedback that had to wait was logged: values
+    /// logged since then are newer, so they are kept, and the span's snapshot
+    /// is published with the rows and after them, so they stay the newest on
+    /// the row and a flush that covers the feedback covers it too.
+    fn publish_feedback(
+        &self,
+        reservation: Option<crate::logger::pending_auth::Reservation>,
+        feedback: crate::Feedback,
+        waited_since: Option<u64>,
+    ) -> std::result::Result<(), crate::BraintrustError> {
+        let values = feedback.clone();
+        // Hold the span until the rows are admitted, so a snapshot from `log`
+        // or `end` cannot be queued between them and the span taking the
+        // feedback's values. Lock it before the reservation publishes, the
+        // same order `log` and `end` take the span and the pending writes.
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("span mutex should not be poisoned");
+        let data = &mut *inner;
+        crate::feedback::publish_with(
+            &*self.submitter,
+            reservation,
+            move || {
+                let target = crate::feedback::FeedbackTarget {
+                    row_id: self.row_id.clone(),
+                    org_id: data.org_id.clone(),
+                    org_name: data.org_name.clone(),
+                    project_name: data.project_name.clone(),
+                    span_components: None,
+                };
+                let mut payloads = feedback.into_payloads(target);
+                if let Some(since) = waited_since.filter(|since| *since != data.edits) {
+                    let mut resent = data.clone();
+                    apply_feedback(&mut resent, &values, Some(since));
+                    payloads.push(current_span_payload(&mut resent));
+                }
+                Ok((
+                    self.credential.clone(),
+                    self.parent_info.clone(),
+                    payloads,
+                    (data, values),
+                ))
+            },
+            |(data, values)| apply_feedback(data, &values, waited_since),
+        )
+    }
+
     /// Flush all queued span data through to Braintrust.
     ///
     /// This does not create a new queued span update. Call [`SpanHandle::log`] or
@@ -702,10 +904,13 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .inner
             .lock()
             .expect("span mutex should not be poisoned");
-        inner.end_time.get_or_insert(end_time);
         if let Some(outcome) = &inner.end_outcome {
             return outcome.observe();
         }
+        if let Err(error) = self.check_scores(&inner, None) {
+            return crate::Completion::rejected(error);
+        }
+        inner.end_time.get_or_insert(end_time);
         let outcome = WriteOutcome::default();
         let payload = current_span_payload(&mut inner);
         let completion = self.submitter.submit(
@@ -719,6 +924,13 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             inner.end_outcome = Some(outcome);
         }
         completion
+    }
+    /// The span's start time in seconds since the Unix epoch.
+    pub fn start_time(&self) -> Option<f64> {
+        self.inner
+            .lock()
+            .expect("span mutex should not be poisoned")
+            .start_time
     }
     /// The chosen end time, including while final admission needs retrying.
     pub fn end_time(&self) -> Option<f64> {
@@ -816,6 +1028,18 @@ impl<S: SpanSubmitter> SpanHandle<S> {
 }
 
 fn apply_span_log_to_data(inner: &mut SpanData, event: SpanLog) {
+    // Note which edit set each score and expected, so feedback logged before
+    // it does not replace the newer value once it lands.
+    inner.edits += 1;
+    if let Some(scores) = &event.scores {
+        for name in scores.keys() {
+            inner.score_edits.insert(name.clone(), inner.edits);
+        }
+    }
+    if event.expected.is_some() {
+        inner.expected_edit = inner.edits;
+    }
+
     macro_rules! replace_if_some {
         ($($field:ident),* $(,)?) => {
             $(
@@ -853,6 +1077,37 @@ fn apply_span_log_to_data(inner: &mut SpanData, event: SpanLog) {
     }
 }
 
+/// Merge feedback's scores, expected and tags into the span, so later
+/// snapshots keep them until the span logs newer values. With `since`, a
+/// score or expected value logged after that edit is newer and is kept.
+fn apply_feedback(inner: &mut SpanData, feedback: &crate::Feedback, since: Option<u64>) {
+    let older = |edit: u64| since.is_none_or(|since| edit <= since);
+    if let Some(scores) = &feedback.scores {
+        for (name, score) in scores {
+            if older(inner.score_edits.get(name).copied().unwrap_or(0)) {
+                inner.scores.insert(name.clone(), *score);
+            }
+        }
+    }
+    if let Some(expected) = feedback.expected.as_ref().filter(|value| !value.is_null()) {
+        if older(inner.expected_edit) {
+            inner.expected = Some(expected.clone());
+        }
+    }
+    if let Some(tags) = &feedback.tags {
+        inner.tags.extend(tags.iter().cloned());
+    }
+}
+
+fn finished(
+    result: std::result::Result<(), crate::BraintrustError>,
+) -> crate::Completion<(), crate::BraintrustError> {
+    match result {
+        Ok(()) => crate::Completion::finished(Ok(())),
+        Err(error) => crate::Completion::rejected(error),
+    }
+}
+
 fn current_span_payload(inner: &mut SpanData) -> SpanPayload {
     if let Some(start) = inner.start_time {
         inner.metrics.entry("start".to_string()).or_insert(start);
@@ -869,6 +1124,12 @@ struct SpanData {
     row_id: String,
     span_id: String,
     has_flushed: bool,
+    /// Counts the `log` calls merged into the span, so feedback that waited
+    /// can tell which of its values were logged over meanwhile.
+    edits: u64,
+    /// The edit that last logged each score, and the expected value.
+    score_edits: HashMap<String, u64>,
+    expected_edit: u64,
     end_outcome: Option<WriteOutcome>,
     org_id: String,
     org_name: Option<String>,
@@ -910,6 +1171,12 @@ impl From<SpanData> for SpanPayload {
             || span_attributes.purpose.is_some()
             || !span_attributes.extra.is_empty();
 
+        // Scores and expected are only set by `log` and feedback, after the
+        // span inherited its parent's propagated event, so they win over it.
+        let own = data
+            .propagated_event
+            .is_some()
+            .then(|| (data.scores.clone(), data.expected.clone()));
         let mut event_data = SpanEventData {
             input: data.input,
             output: data.output,
@@ -932,6 +1199,17 @@ impl From<SpanData> for SpanPayload {
         if let Some(propagated_event) = data.propagated_event {
             event_data.apply_propagated_event(&propagated_event);
         }
+        if let Some((scores, expected)) = own {
+            if !scores.is_empty() {
+                event_data
+                    .scores
+                    .get_or_insert_with(HashMap::new)
+                    .extend(scores);
+            }
+            if expected.is_some() {
+                event_data.expected = expected;
+            }
+        }
 
         if let Some(origin) = data.dataset_record_origin {
             event_data
@@ -941,8 +1219,9 @@ impl From<SpanData> for SpanPayload {
 
         Self {
             row_id: data.row_id,
-            span_id: data.span_id,
+            span_id: Some(data.span_id),
             is_merge: data.has_flushed, // First flush = false (replace), subsequent = true (merge)
+            feedback: None,
             span_components: None,
             org_id: data.org_id,
             org_name: data.org_name,
@@ -1029,9 +1308,18 @@ pub(crate) fn merge_span_origin_context(
     Some(base)
 }
 
-pub(crate) fn detected_environment() -> Option<SpanOriginEnvironment> {
-    let environment_type = env_value("BRAINTRUST_ENVIRONMENT_TYPE");
-    let name = env_value("BRAINTRUST_ENVIRONMENT_NAME");
+/// Detect span-origin environment provenance: `BRAINTRUST_ENVIRONMENT_TYPE`
+/// and `_NAME` (from the environment or `.env.braintrust`), then CI, then
+/// server platform signals.
+pub(crate) fn detect_environment(ambient: &Ambient) -> Option<SpanOriginEnvironment> {
+    let explicit = |name| {
+        ambient
+            .get(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let environment_type = explicit(env_config::ENVIRONMENT_TYPE);
+    let name = explicit(env_config::ENVIRONMENT_NAME);
     if environment_type.is_some() || name.is_some() {
         return Some(SpanOriginEnvironment {
             environment_type,
@@ -1040,7 +1328,10 @@ pub(crate) fn detected_environment() -> Option<SpanOriginEnvironment> {
         });
     }
 
-    let ci_name = [
+    let detected = |environment_type: &str, name: &str| {
+        Some(SpanOriginEnvironment::new(environment_type, Some(name)))
+    };
+    if let Some(name) = first_set(&[
         ("GITHUB_ACTIONS", "github_actions"),
         ("GITLAB_CI", "gitlab_ci"),
         ("CIRCLECI", "circleci"),
@@ -1051,60 +1342,53 @@ pub(crate) fn detected_environment() -> Option<SpanOriginEnvironment> {
         ("TEAMCITY_VERSION", "teamcity"),
         ("TRAVIS", "travis"),
         ("BITBUCKET_BUILD_NUMBER", "bitbucket"),
-    ]
-    .into_iter()
-    .find_map(|(var, name)| env_value(var).map(|_| name.to_string()))
-    .or_else(|| env_value("CI").map(|_| "ci".to_string()));
-    if let Some(name) = ci_name {
+    ]) {
         return Some(SpanOriginEnvironment {
             environment_type: Some("ci".to_string()),
-            ci: ci_environment::detect(&name, env_value),
-            name: Some(name),
+            ci: ci_environment::detect(name, env_config::var),
+            name: Some(name.to_string()),
         });
     }
-
-    if let Some(name) = detected_server_environment_name() {
-        return Some(SpanOriginEnvironment {
-            environment_type: Some("server".to_string()),
-            name: Some(name),
-            ci: None,
-        });
+    if env_config::var("CI").is_some_and(|value| is_truthy(&value)) {
+        return detected("ci", "ci");
     }
-
-    None
+    detected_server_environment_name().and_then(|name| detected("server", name))
 }
 
-fn detected_server_environment_name() -> Option<String> {
-    [("VERCEL", "vercel"), ("NETLIFY", "netlify")]
-        .into_iter()
-        .find_map(|(var, name)| std::env::var(var).ok().map(|_| name.to_string()))
+/// The name paired with the first variable that is set and nonblank.
+fn first_set<'a>(signals: &[(&str, &'a str)]) -> Option<&'a str> {
+    signals
+        .iter()
+        .find(|(var, _)| env_config::var(var).is_some())
+        .map(|&(_, name)| name)
+}
+
+/// Whether a nonblank flag value means "on", such as `true` or `1`, rather
+/// than `false` or `0`.
+fn is_truthy(value: &str) -> bool {
+    !["false", "0", "no", "off"]
+        .iter()
+        .any(|falsy| value.trim().eq_ignore_ascii_case(falsy))
+}
+
+fn detected_server_environment_name() -> Option<&'static str> {
+    let aws_execution_env = env_config::var("AWS_EXECUTION_ENV").unwrap_or_default();
+    first_set(&[("VERCEL", "vercel"), ("NETLIFY", "netlify")])
         .or_else(|| {
-            if std::env::var("ECS_CONTAINER_METADATA_URI").is_ok()
-                || std::env::var("ECS_CONTAINER_METADATA_URI_V4").is_ok()
-            {
-                Some("ecs".to_string())
-            } else {
-                None
-            }
+            first_set(&[
+                ("ECS_CONTAINER_METADATA_URI", "ecs"),
+                ("ECS_CONTAINER_METADATA_URI_V4", "ecs"),
+            ])
         })
+        .or_else(|| aws_execution_env.starts_with("AWS_ECS_").then_some("ecs"))
         .or_else(|| {
-            std::env::var("AWS_EXECUTION_ENV").ok().and_then(|value| {
-                if value.starts_with("AWS_ECS_") {
-                    Some("ecs".to_string())
-                } else if value.starts_with("AWS_Lambda_") {
-                    Some("aws_lambda".to_string())
-                } else {
-                    None
-                }
-            })
+            aws_execution_env
+                .starts_with("AWS_Lambda_")
+                .then_some("aws_lambda")
         })
+        .or_else(|| first_set(&[("AWS_LAMBDA_FUNCTION_NAME", "aws_lambda")]))
         .or_else(|| {
-            std::env::var("AWS_LAMBDA_FUNCTION_NAME")
-                .ok()
-                .map(|_| "aws_lambda".to_string())
-        })
-        .or_else(|| {
-            [
+            first_set(&[
                 ("K_SERVICE", "cloud_run"),
                 ("FUNCTION_TARGET", "gcp_functions"),
                 ("KUBERNETES_SERVICE_HOST", "kubernetes"),
@@ -1112,52 +1396,8 @@ fn detected_server_environment_name() -> Option<String> {
                 ("FLY_APP_NAME", "fly"),
                 ("RAILWAY_ENVIRONMENT", "railway"),
                 ("RENDER_SERVICE_NAME", "render"),
-            ]
-            .into_iter()
-            .find_map(|(var, name)| std::env::var(var).ok().map(|_| name.to_string()))
+            ])
         })
-}
-
-fn env_value(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| braintrust_env_file_value(key))
-}
-
-fn braintrust_env_file_value(key: &str) -> Option<String> {
-    let mut dir = std::env::current_dir().ok()?;
-    for _ in 0..=64 {
-        let path: PathBuf = dir.join(".env.braintrust");
-        if path.is_file() {
-            let contents = fs::read_to_string(path).ok()?;
-            for line in contents.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let Some((name, value)) = trimmed.split_once('=') else {
-                    continue;
-                };
-                if name.trim() == key {
-                    return Some(
-                        value
-                            .trim()
-                            .trim_matches('"')
-                            .trim_matches('\'')
-                            .to_string(),
-                    )
-                    .filter(|value| !value.is_empty());
-                }
-            }
-            return None;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
 }
 
 pub(crate) fn epoch_secs() -> f64 {
@@ -1171,7 +1411,6 @@ pub(crate) fn epoch_secs() -> f64 {
 mod tests {
     use super::*;
     use crate::test_utils::{build_test_span, mock_span_builder};
-    use crate::types::{usage_metrics_to_map, UsageMetrics};
     use crate::ProjectLogsIdentifier;
     use serde_json::json;
 
@@ -1255,13 +1494,12 @@ mod tests {
         span.log(
             SpanLog::builder()
                 .metadata([("foo".to_string(), json!("bar"))].into_iter().collect())
-                .metrics(usage_metrics_to_map(UsageMetrics {
-                    prompt_tokens: Some(10),
-                    completion_tokens: Some(5),
-                    total_tokens: Some(15),
-                    reasoning_tokens: None,
-                    ..Default::default()
-                }))
+                .metrics(
+                    crate::extract_openai_usage(&json!({
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }))
+                    .to_metrics(),
+                )
                 .build(),
         );
         span.flush().await.expect("flush");
@@ -1405,6 +1643,104 @@ mod tests {
             captured.payload.error,
             Some(json!({"message": "Something went wrong", "code": 500}))
         );
+    }
+
+    #[test]
+    fn environment_detection_ignores_blank_and_false_signals() {
+        if crate::http::tests::run_isolated(
+            "span::tests::environment_detection_ignores_blank_and_false_signals",
+        ) {
+            return;
+        }
+        for var in [
+            "BRAINTRUST_ENVIRONMENT_TYPE",
+            "BRAINTRUST_ENVIRONMENT_NAME",
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITHUB_RUN_ID",
+            "GITHUB_RUN_ATTEMPT",
+            "GITHUB_SERVER_URL",
+            "GITHUB_REPOSITORY",
+            "GITHUB_JOB",
+            "GITLAB_CI",
+            "CIRCLECI",
+            "BUILDKITE",
+            "JENKINS_URL",
+            "JENKINS_HOME",
+            "TF_BUILD",
+            "TEAMCITY_VERSION",
+            "TRAVIS",
+            "BITBUCKET_BUILD_NUMBER",
+            "VERCEL",
+            "NETLIFY",
+            "ECS_CONTAINER_METADATA_URI",
+            "ECS_CONTAINER_METADATA_URI_V4",
+            "AWS_EXECUTION_ENV",
+            "AWS_LAMBDA_FUNCTION_NAME",
+            "K_SERVICE",
+            "FUNCTION_TARGET",
+            "KUBERNETES_SERVICE_HOST",
+            "DYNO",
+            "FLY_APP_NAME",
+            "RAILWAY_ENVIRONMENT",
+            "RENDER_SERVICE_NAME",
+        ] {
+            std::env::remove_var(var);
+        }
+        let dir = std::env::temp_dir().join(format!("braintrust-detect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let detect = || detect_environment(&Ambient::from_dir(&dir));
+        let env = |environment_type: &str, name: &str| {
+            Some(SpanOriginEnvironment::new(environment_type, Some(name)))
+        };
+
+        std::env::set_var("CI", "");
+        std::env::set_var("GITHUB_ACTIONS", " ");
+        assert_eq!(detect(), None);
+        std::env::set_var("CI", "false");
+        assert_eq!(detect(), None);
+        std::env::set_var("CI", "0");
+        assert_eq!(detect(), None);
+        std::env::set_var("CI", "true");
+        assert_eq!(detect(), env("ci", "ci"));
+        std::env::set_var("GITHUB_ACTIONS", "true");
+        assert_eq!(detect(), env("ci", "github_actions"));
+
+        std::env::remove_var("CI");
+        std::env::remove_var("GITHUB_ACTIONS");
+        std::env::set_var("ECS_CONTAINER_METADATA_URI", "");
+        std::env::set_var("AWS_EXECUTION_ENV", "AWS_Lambda_rust");
+        assert_eq!(detect(), env("server", "aws_lambda"));
+
+        std::env::remove_var("AWS_EXECUTION_ENV");
+        std::fs::write(
+            dir.join(env_config::FILE_NAME),
+            "GITHUB_ACTIONS=true\nGITHUB_RUN_ID=file-only\n",
+        )
+        .unwrap();
+        assert_eq!(detect(), None, "CI detection must ignore dotenv values");
+        std::env::set_var("GITHUB_ACTIONS", "true");
+        assert_eq!(
+            detect(),
+            env("ci", "github_actions"),
+            "CI details must ignore dotenv values"
+        );
+        std::env::remove_var("GITHUB_ACTIONS");
+
+        std::fs::write(
+            dir.join(env_config::FILE_NAME),
+            "BRAINTRUST_ENVIRONMENT_NAME=from_file\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect(),
+            Some(SpanOriginEnvironment {
+                environment_type: None,
+                name: Some("from_file".into()),
+                ci: None,
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1552,7 +1888,10 @@ mod tests {
             !captured.payload.is_merge,
             "custom IDs do not imply a merge"
         );
-        assert_eq!(captured.payload.span_id, "0123456789abcdef");
+        assert_eq!(
+            captured.payload.span_id.as_deref(),
+            Some("0123456789abcdef")
+        );
         assert_eq!(
             captured.payload.row_id,
             "11111111-2222-3333-4444-555555555555"

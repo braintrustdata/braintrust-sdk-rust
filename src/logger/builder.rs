@@ -1,23 +1,37 @@
 use super::{BraintrustClient, ClientInner, LoginState, DEFAULT_API_URL, DEFAULT_APP_URL};
+use crate::api::env_config::{self, Ambient};
 use crate::error::{BraintrustError, Result};
 use crate::http::{build_http_client, CaBundleConfig};
 use crate::log_queue::{LogQueue, LogQueueConfig};
 use crate::span::{SpanOrigin, SpanOriginEnvironment};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
 use url::Url;
 
 // Covers both quick API calls and slower log uploads.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_QUEUE_SIZE: usize = 256;
+/// Legacy name for `BRAINTRUST_PROJECT`, read from the environment only.
+const LEGACY_PROJECT: &str = "BRAINTRUST_DEFAULT_PROJECT";
 
 use super::ClientSettings;
 
 /// Builder for creating a BraintrustClient with configuration.
 ///
-/// Configuration is loaded from environment variables by default,
-/// and can be overridden using builder methods.
+/// Builder methods set explicit configuration. Each setting left unset is
+/// resolved when the client is built, in this order:
+///
+/// 1. a nonblank process environment variable (empty or whitespace-only
+///    values count as unset);
+/// 2. the nearest `.env.braintrust` file in the working directory or one of
+///    its 64 parents, for the variables listed in [`Self::new`];
+/// 3. the SDK default.
+///
+/// The nearest `.env.braintrust` hides any file above it, even when it does
+/// not set the variable. It is read at most once per build, only if a needed
+/// setting is not otherwise configured, and the SDK never copies its values
+/// into the process environment. Later changes to the environment, the
+/// working directory or the file do not affect a built client.
 ///
 /// # Example
 ///
@@ -61,25 +75,34 @@ pub struct BraintrustClientBuilder {
     environment: Option<SpanOriginEnvironment>,
     span_origin: Option<SpanOrigin>,
     user_agent: Option<String>,
+    ambient: Ambient,
 }
 
 impl BraintrustClientBuilder {
-    /// Create a new builder with defaults from environment variables.
+    /// Create a new builder that falls back to ambient configuration.
     ///
-    /// Supported environment variables:
-    /// - `BRAINTRUST_API_KEY`: API key for authentication (required)
+    /// Settings read from the environment, then `.env.braintrust`:
+    /// - `BRAINTRUST_API_KEY`: API key for authentication (required unless login is skipped)
     /// - `BRAINTRUST_APP_URL`: Braintrust app URL (default: `https://www.braintrust.dev`; see [`DEFAULT_APP_URL`])
     /// - `BRAINTRUST_API_URL`: API endpoint URL (default: `https://api.braintrust.dev`; see [`DEFAULT_API_URL`])
     /// - `BRAINTRUST_ORG_NAME`: Organization name (default: first org from login)
-    /// - `BRAINTRUST_DEFAULT_PROJECT`: Default project name
+    /// - `BRAINTRUST_PROJECT`: Default project name. The legacy
+    ///   `BRAINTRUST_DEFAULT_PROJECT` environment variable is used when
+    ///   `BRAINTRUST_PROJECT` is not set in the environment, and before
+    ///   `.env.braintrust`; it is not read from the file.
+    /// - `BRAINTRUST_ENVIRONMENT_TYPE`, `BRAINTRUST_ENVIRONMENT_NAME`:
+    ///   span-origin environment, used instead of CI and platform detection
+    ///   when [`Self::environment`] is not called
+    ///
+    /// Read from the environment only:
     /// - `BRAINTRUST_CUSTOM_CA_BUNDLE`: Additional PEM certificates to trust
     pub fn new() -> Self {
         Self {
-            api_key: std::env::var("BRAINTRUST_API_KEY").ok(),
-            app_url: std::env::var("BRAINTRUST_APP_URL").ok(),
-            api_url: std::env::var("BRAINTRUST_API_URL").ok(),
-            org_name: std::env::var("BRAINTRUST_ORG_NAME").ok(),
-            default_project: std::env::var("BRAINTRUST_DEFAULT_PROJECT").ok(),
+            api_key: None,
+            app_url: None,
+            api_url: None,
+            org_name: None,
+            default_project: None,
             ca_bundle: CaBundleConfig::from_environment(),
             queue_size: DEFAULT_QUEUE_SIZE,
             blocking_login: false,
@@ -92,7 +115,15 @@ impl BraintrustClientBuilder {
             environment: None,
             span_origin: None,
             user_agent: None,
+            ambient: Ambient::new(),
         }
+    }
+
+    /// Search for `.env.braintrust` from `dir` instead of the working directory.
+    #[cfg(test)]
+    pub(crate) fn env_file_root(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.ambient = Ambient::from_dir(dir);
+        self
     }
 
     /// Set the API key (overrides `BRAINTRUST_API_KEY` env var).
@@ -165,7 +196,8 @@ impl BraintrustClientBuilder {
         self
     }
 
-    /// Set the default project name (overrides `BRAINTRUST_DEFAULT_PROJECT` env var).
+    /// Set the default project name (overrides `BRAINTRUST_PROJECT` and the
+    /// legacy `BRAINTRUST_DEFAULT_PROJECT`).
     pub fn default_project(mut self, name: impl Into<String>) -> Self {
         self.default_project = Some(name.into());
         self
@@ -213,6 +245,9 @@ impl BraintrustClientBuilder {
     }
 
     /// Set span-origin environment provenance for spans created by this client.
+    ///
+    /// This replaces `BRAINTRUST_ENVIRONMENT_TYPE`, `BRAINTRUST_ENVIRONMENT_NAME`
+    /// and CI or platform detection.
     pub fn environment(
         mut self,
         environment_type: impl Into<String>,
@@ -233,23 +268,31 @@ impl BraintrustClientBuilder {
 
     /// Build the client, performing login.
     ///
-    /// If `blocking_login` is true, waits for login to complete.
-    /// Otherwise, login happens in the background with retry logic.
+    /// If `blocking_login` is true, waits for login to complete and returns
+    /// its error. Otherwise, login happens in the background, and operations
+    /// that need it wait for its outcome; see [`BraintrustClient::wait_for_login`].
     #[must_use = "await or call blocking_wait to obtain the result"]
     pub fn build(mut self) -> crate::Completion<BraintrustClient, BraintrustError> {
         crate::operation::submit(async move {
+            let ambient = std::mem::take(&mut self.ambient);
             let login = (!self.skip_login).then(|| {
                 (
-                    self.api_key.take(),
-                    self.org_name.take(),
+                    self.api_key
+                        .take()
+                        .or_else(|| ambient.get(env_config::API_KEY)),
+                    self.org_name
+                        .take()
+                        .or_else(|| ambient.get(env_config::ORG_NAME)),
                     self.blocking_login,
                 )
             });
-            let client = self.construct()?;
+            let client = self.construct(&ambient)?;
             if let Some((api_key, org_name, blocking_login)) = login {
                 let api_key = api_key.ok_or_else(|| {
                     BraintrustError::InvalidConfig(
-                        "API key required: set BRAINTRUST_API_KEY or call .api_key()".into(),
+                        "API key required: call .api_key(), set BRAINTRUST_API_KEY, \
+                         or add it to .env.braintrust"
+                            .into(),
                     )
                 })?;
                 if blocking_login {
@@ -271,13 +314,30 @@ impl BraintrustClientBuilder {
     /// shared SDK service; a caller Tokio runtime is not required.
     pub fn build_without_login(mut self) -> Result<BraintrustClient> {
         self.skip_login = true;
-        self.construct()
+        let ambient = std::mem::take(&mut self.ambient);
+        self.construct(&ambient)
     }
 
-    fn construct(self) -> Result<BraintrustClient> {
-        let app_url_str = self.app_url.unwrap_or_else(|| DEFAULT_APP_URL.into());
-        let explicit_api_url = self.api_url.is_some();
-        let api_url_str = self.api_url.unwrap_or_else(|| DEFAULT_API_URL.into());
+    /// Construct the client, resolving unset settings from `ambient`. The API
+    /// key and organization belong to login, which resolves its own.
+    fn construct(self, ambient: &Ambient) -> Result<BraintrustClient> {
+        let app_url_str = self
+            .app_url
+            .or_else(|| ambient.get(env_config::APP_URL))
+            .unwrap_or_else(|| DEFAULT_APP_URL.into());
+        // A URL from the environment or file is configured, like an explicit one.
+        let api_url = self.api_url.or_else(|| ambient.get(env_config::API_URL));
+        let explicit_api_url = api_url.is_some();
+        let api_url_str = api_url.unwrap_or_else(|| DEFAULT_API_URL.into());
+        let default_project = self.default_project.or_else(|| {
+            env_config::var(env_config::PROJECT)
+                .or_else(|| env_config::var(LEGACY_PROJECT))
+                .or_else(|| ambient.file_value(env_config::PROJECT).map(str::to_owned))
+        });
+        let detected_environment = match self.environment {
+            Some(_) => None,
+            None => crate::span::detect_environment(ambient),
+        };
 
         let app_url = Url::parse(&app_url_str)
             .map_err(|e| BraintrustError::InvalidConfig(format!("invalid app_url: {}", e)))?;
@@ -320,14 +380,14 @@ impl BraintrustClientBuilder {
                     explicit_api_url,
                     login_skipped: self.skip_login,
                     environment: self.environment,
+                    detected_environment,
                     span_origin: self.span_origin,
                 }),
                 queue,
                 login_state,
-                login_notify: Arc::new(Notify::new()),
                 background_login: Arc::default(),
                 pending_auth: Arc::default(),
-                default_project: self.default_project,
+                default_project,
                 resource_org: None,
             }),
         };
@@ -353,17 +413,191 @@ mod tests {
         ) {
             return;
         }
-        // Clear any env vars that might be set
-        std::env::remove_var("BRAINTRUST_API_KEY");
+        // A blank variable is unset, and no `.env.braintrust` is in reach.
+        std::env::set_var("BRAINTRUST_API_KEY", " ");
+        let dir = temp_dir();
 
         let result = BraintrustClient::builder()
             .app_url("https://example.com")
+            .env_file_root(&dir)
             .build()
             .await;
 
-        assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(matches!(err, BraintrustError::InvalidConfig(_)));
+        assert!(matches!(&err, BraintrustError::InvalidConfig(message)
+            if message.contains("BRAINTRUST_API_KEY") && message.contains(".env.braintrust")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A fresh directory with no `.env.braintrust`.
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("braintrust-builder-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn temp_env_file(contents: &str) -> std::path::PathBuf {
+        let dir = temp_dir();
+        std::fs::write(dir.join(env_config::FILE_NAME), contents).unwrap();
+        dir
+    }
+
+    fn environment(client: &BraintrustClient) -> Option<SpanOriginEnvironment> {
+        use crate::span::SpanSubmitter;
+        client.span_origin_defaults().0
+    }
+
+    #[test]
+    fn unset_settings_resolve_from_environment_then_env_file() {
+        if crate::http::tests::run_isolated(
+            "logger::builder::tests::unset_settings_resolve_from_environment_then_env_file",
+        ) {
+            return;
+        }
+        std::env::set_var("BRAINTRUST_API_URL", "  ");
+        std::env::set_var("BRAINTRUST_APP_URL", "https://env-app.example.com");
+        std::env::remove_var("BRAINTRUST_PROJECT");
+        std::env::remove_var("BRAINTRUST_DEFAULT_PROJECT");
+        std::env::remove_var("BRAINTRUST_ENVIRONMENT_TYPE");
+        std::env::remove_var("BRAINTRUST_ENVIRONMENT_NAME");
+        let dir = temp_env_file(
+            "BRAINTRUST_API_URL=https://file-api.example.com\n\
+             BRAINTRUST_APP_URL=https://file-app.example.com\n\
+             BRAINTRUST_PROJECT=file-project\n\
+             BRAINTRUST_ENVIRONMENT_TYPE=local\n",
+        );
+
+        let client = BraintrustClient::builder()
+            .env_file_root(&dir)
+            .build_without_login()
+            .unwrap();
+        let settings = &client.inner.queue.core.settings;
+        // Blank environment value: the file wins. Nonblank: the environment wins.
+        assert_eq!(settings.api_url.as_str(), "https://file-api.example.com/");
+        assert_eq!(settings.app_url.as_str(), "https://env-app.example.com/");
+        assert!(client.inner.settings.explicit_api_url);
+        assert_eq!(
+            client.inner.default_project.as_deref(),
+            Some("file-project")
+        );
+        assert_eq!(
+            environment(&client),
+            Some(SpanOriginEnvironment::new("local", None::<String>))
+        );
+        // Resolution never writes the process environment.
+        assert_eq!(std::env::var("BRAINTRUST_API_URL").as_deref(), Ok("  "));
+        assert!(std::env::var_os("BRAINTRUST_PROJECT").is_none());
+        assert!(std::env::var_os("BRAINTRUST_ENVIRONMENT_TYPE").is_none());
+
+        // Explicit options win over both.
+        let client = BraintrustClient::builder()
+            .api_url("https://explicit-api.example.com")
+            .default_project("explicit-project")
+            .environment("server", Some("explicit"))
+            .env_file_root(&dir)
+            .build_without_login()
+            .unwrap();
+        let settings = &client.inner.queue.core.settings;
+        assert_eq!(
+            settings.api_url.as_str(),
+            "https://explicit-api.example.com/"
+        );
+        assert_eq!(
+            client.inner.default_project.as_deref(),
+            Some("explicit-project")
+        );
+        assert_eq!(
+            environment(&client),
+            Some(SpanOriginEnvironment::new("server", Some("explicit")))
+        );
+
+        // Detection runs once, at build.
+        std::env::set_var("BRAINTRUST_ENVIRONMENT_TYPE", "ci");
+        let client = BraintrustClient::builder()
+            .env_file_root(&dir)
+            .build_without_login()
+            .unwrap();
+        std::env::set_var("BRAINTRUST_ENVIRONMENT_TYPE", "server");
+        assert_eq!(
+            environment(&client).and_then(|e| e.environment_type),
+            Some("ci".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_prefers_braintrust_project_then_legacy_alias_then_file() {
+        if crate::http::tests::run_isolated(
+            "logger::builder::tests::project_prefers_braintrust_project_then_legacy_alias_then_file",
+        ) {
+            return;
+        }
+        let dir = temp_env_file("BRAINTRUST_PROJECT=file-project\nBRAINTRUST_DEFAULT_PROJECT=no\n");
+        let project = || {
+            BraintrustClient::builder()
+                .app_url("https://example.com")
+                .api_url("https://example.com")
+                .env_file_root(&dir)
+                .build_without_login()
+                .unwrap()
+                .inner
+                .default_project
+                .clone()
+        };
+        std::env::remove_var("BRAINTRUST_PROJECT");
+        std::env::remove_var("BRAINTRUST_DEFAULT_PROJECT");
+        assert_eq!(project().as_deref(), Some("file-project"));
+        std::env::set_var("BRAINTRUST_DEFAULT_PROJECT", "legacy-project");
+        assert_eq!(project().as_deref(), Some("legacy-project"));
+        std::env::set_var("BRAINTRUST_PROJECT", "\t");
+        assert_eq!(project().as_deref(), Some("legacy-project"));
+        std::env::set_var("BRAINTRUST_PROJECT", "env-project");
+        assert_eq!(project().as_deref(), Some("env-project"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_uses_env_file_key_and_org_when_environment_is_blank() {
+        if crate::http::tests::run_isolated(
+            "logger::builder::tests::login_uses_env_file_key_and_org_when_environment_is_blank",
+        ) {
+            return;
+        }
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        std::env::set_var("BRAINTRUST_API_KEY", "");
+        std::env::remove_var("BRAINTRUST_ORG_NAME");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/apikey/login"))
+            .and(header("authorization", "Bearer file-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "org_info": [
+                    { "id": "org-1", "name": "First" },
+                    { "id": "org-2", "name": "File Org" },
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = temp_env_file(
+            "export BRAINTRUST_API_KEY=\"file-key\"\nBRAINTRUST_ORG_NAME='File Org'\n",
+        );
+
+        let client = BraintrustClient::builder()
+            .app_url(server.uri())
+            .api_url(server.uri())
+            .env_file_root(&dir)
+            .blocking_login(true)
+            .build()
+            .await
+            .unwrap();
+        let state = client.login_state();
+        assert_eq!(state.api_key().as_deref(), Some("file-key"));
+        assert_eq!(state.org_id().as_deref(), Some("org-2"));
+        assert_eq!(std::env::var("BRAINTRUST_API_KEY").as_deref(), Ok(""));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

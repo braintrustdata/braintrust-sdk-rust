@@ -810,3 +810,301 @@ fn pending_reservation_counts_against_its_organization_across_clients() {
         .submission()
         .is_ok());
 }
+
+#[tokio::test]
+async fn feedback_rows_are_never_merged_into_queued_rows_for_the_same_id() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let engine = Engine::manual(ServiceConfig::default());
+    let queue = http_queue(&server, 100);
+    engine.submit(queue.core.clone(), SubmitCommand::test_span(false));
+    let feedback = crate::Feedback::builder()
+        .score("accuracy", 1.0)
+        .build()
+        .into_payloads(crate::feedback::FeedbackTarget {
+            row_id: "same-row".into(),
+            org_id: "org".into(),
+            org_name: None,
+            project_name: None,
+            span_components: None,
+        });
+    for payload in feedback {
+        engine.submit(
+            queue.core.clone(),
+            SubmitCommand {
+                credential: Credential::token_value("token".into()),
+                item: crate::log_queue::submission::QueuedItem::Span {
+                    payload,
+                    parent_info: Some(crate::ParentSpanInfo::ProjectLogs {
+                        object_id: "project".into(),
+                    }),
+                },
+            },
+        );
+    }
+    let barrier = engine.barrier(&queue.core.observation);
+    let jobs = engine.take_jobs();
+    assert_eq!(jobs.len(), 1);
+    for (key, entries) in jobs {
+        engine.clone().process_job(key, entries, None).await;
+    }
+    assert_eq!(barrier.await.unwrap().delivered(), 2);
+    let requests = server.received_requests().await.unwrap();
+    let request = requests
+        .iter()
+        .find(|request| request.url.path() == "/logs3")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["_audit_source"], "api");
+    assert!(rows[0].get("scores").is_none());
+    assert_eq!(rows[1]["_audit_source"], "external");
+    assert_eq!(rows[1]["scores"], serde_json::json!({"accuracy": 1.0}));
+}
+
+/// Queue commands for one feedback call on `same-row`.
+fn feedback_commands(feedback: crate::Feedback) -> Vec<SubmitCommand> {
+    feedback
+        .into_payloads(crate::feedback::FeedbackTarget {
+            row_id: "same-row".into(),
+            org_id: "org".into(),
+            org_name: None,
+            project_name: None,
+            span_components: None,
+        })
+        .into_iter()
+        .map(|payload| SubmitCommand {
+            credential: Credential::token_value("token".into()),
+            item: crate::log_queue::submission::QueuedItem::Span {
+                payload,
+                parent_info: Some(crate::ParentSpanInfo::ProjectLogs {
+                    object_id: "project".into(),
+                }),
+            },
+        })
+        .collect()
+}
+
+/// A merge update of `same-row` that sets one score.
+fn scored_update(score: f64) -> SubmitCommand {
+    let mut command = SubmitCommand::test_span(true);
+    if let crate::log_queue::submission::QueuedItem::Span { payload, .. } = &mut command.item {
+        payload.scores = Some([("accuracy".to_string(), score)].into());
+    }
+    command
+}
+
+/// Rows from every logs3 request, in the order requests arrived.
+async fn uploaded_rows(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/logs3")
+        .flat_map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["rows"].as_array().unwrap().clone()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn updates_after_feedback_are_not_merged_into_rows_sent_before_it() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let engine = Engine::manual(ServiceConfig::default());
+    let queue = http_queue(&server, 100);
+    engine.submit(queue.core.clone(), scored_update(0.1));
+    for command in feedback_commands(crate::Feedback::builder().score("accuracy", 0.5).build()) {
+        engine.submit(queue.core.clone(), command);
+    }
+    engine.submit(queue.core.clone(), scored_update(0.9));
+    let barrier = engine.barrier(&queue.core.observation);
+    for (key, entries) in engine.take_jobs() {
+        engine.clone().process_job(key, entries, None).await;
+    }
+    assert_eq!(barrier.await.unwrap().delivered(), 3);
+    let scores: Vec<_> = uploaded_rows(&server)
+        .await
+        .iter()
+        .map(|row| row["scores"]["accuracy"].clone())
+        .collect();
+    // The latest update is sent last, so it is the value the row keeps.
+    assert_eq!(scores, [0.1, 0.5, 0.9]);
+}
+
+#[tokio::test]
+async fn requests_that_write_one_row_are_sent_in_order() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, Request, Respond, ResponseTemplate,
+    };
+    /// Records when each request arrives and delays the first response.
+    #[derive(Clone, Default)]
+    struct Slow(Arc<Mutex<Vec<(Instant, serde_json::Value)>>>);
+    impl Respond for Slow {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let mut arrivals = self.0.lock().unwrap();
+            arrivals.push((Instant::now(), body["rows"][0].clone()));
+            let response = ResponseTemplate::new(200).set_body_string("{}");
+            if arrivals.len() == 1 {
+                response.set_delay(Duration::from_millis(300))
+            } else {
+                response
+            }
+        }
+    }
+    let server = MockServer::start().await;
+    let slow = Slow::default();
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(slow.clone())
+        .mount(&server)
+        .await;
+    let engine = Engine::manual(ServiceConfig::default());
+    // One row per request, so the original row and its feedback are split.
+    let queue = http_queue(&server, 1);
+    engine.submit(queue.core.clone(), SubmitCommand::test_span(false));
+    for command in feedback_commands(crate::Feedback::builder().score("accuracy", 1.0).build()) {
+        engine.submit(queue.core.clone(), command);
+    }
+    let barrier = engine.barrier(&queue.core.observation);
+    for (key, entries) in engine.take_jobs() {
+        engine.clone().process_job(key, entries, None).await;
+    }
+    assert_eq!(barrier.await.unwrap().delivered(), 2);
+    let arrivals = slow.0.lock().unwrap();
+    assert_eq!(arrivals.len(), 2);
+    assert!(arrivals[0].1.get("scores").is_none(), "{arrivals:?}");
+    assert_eq!(arrivals[1].1["scores"]["accuracy"], 1.0);
+    assert!(
+        arrivals[1].0 - arrivals[0].0 >= Duration::from_millis(250),
+        "the feedback request waits for the original write"
+    );
+}
+
+#[test]
+fn a_feedback_group_is_admitted_whole_or_not_at_all() {
+    let engine = Engine::manual(ServiceConfig::builder().max_org_rows(2).build());
+    let queue = queue();
+    // One retained row for the organization leaves room for one more.
+    assert!(engine
+        .submit(queue.core.clone(), SubmitCommand::test_span(false))
+        .submission()
+        .is_ok());
+    // Before login the reservation is not attributed to the organization.
+    let mut capacity = engine.pending_capacity(&queue.core, None);
+    capacity.grow().unwrap();
+    capacity.grow().unwrap();
+    let commands = feedback_commands(
+        crate::Feedback::builder()
+            .score("accuracy", 1.0)
+            .comment("both rows or neither")
+            .build(),
+    );
+    assert_eq!(commands.len(), 2);
+    let writes = engine.submit_group(queue.core.clone(), commands, Some(&mut capacity));
+    assert!(writes.iter().all(|write| matches!(
+        write.submission(),
+        Err(WriteError::Admission(EnqueueError::Full))
+    )));
+    let intake = engine.intake.lock().unwrap();
+    assert_eq!((intake.retained, intake.reserved), (1, 0));
+}
+
+#[tokio::test]
+async fn a_stopped_request_keeps_later_writes_of_its_rows_behind_it() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, Request, Respond, ResponseTemplate,
+    };
+    /// Records each request's rows; the first attempt fails slowly, so the
+    /// request is retried and sees that one of its owners has expired.
+    #[derive(Clone, Default)]
+    struct Recorded(Arc<Mutex<Vec<Vec<serde_json::Value>>>>);
+    impl Respond for Recorded {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let mut requests = self.0.lock().unwrap();
+            requests.push(body["rows"].as_array().unwrap().clone());
+            if requests.len() == 1 {
+                ResponseTemplate::new(500).set_delay(Duration::from_millis(200))
+            } else {
+                ResponseTemplate::new(200).set_body_string("{}")
+            }
+        }
+    }
+    let server = MockServer::start().await;
+    let recorded = Recorded::default();
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(recorded.clone())
+        .mount(&server)
+        .await;
+    let engine = Engine::manual(ServiceConfig::default());
+    let expiring = http_queue(&server, 2);
+    let active = http_queue(&server, 2);
+    // The first request carries another owner's row and the original write;
+    // the second carries the feedback on that row.
+    let mut other = SubmitCommand::test_span(false);
+    if let crate::log_queue::submission::QueuedItem::Span { payload, .. } = &mut other.item {
+        payload.row_id = "other-row".into();
+    }
+    engine.submit(expiring.core.clone(), other);
+    engine.submit(active.core.clone(), SubmitCommand::test_span(false));
+    for command in feedback_commands(crate::Feedback::builder().score("accuracy", 1.0).build()) {
+        engine.submit(active.core.clone(), command);
+    }
+    let barrier = engine.barrier(&active.core.observation);
+    let (key, entries) = engine.take_jobs().pop().unwrap();
+    assert_eq!(entries.len(), 3);
+    let job = tokio::spawn(engine.clone().process_job(key, entries, None));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Stop the first request before it retries.
+    engine.expire(&expiring.core.observation);
+    job.await.unwrap();
+    // The original write and the feedback behind it are retried in order.
+    for (key, entries) in engine.take_jobs() {
+        engine.clone().process_job(key, entries, None).await;
+    }
+    barrier.await.unwrap();
+    let same_row: Vec<_> = recorded
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .flatten()
+        .filter(|row| row["id"] == "same-row")
+        .map(|row| row.get("scores").cloned())
+        .collect();
+    assert_eq!(
+        same_row,
+        [None, Some(serde_json::json!({"accuracy": 1.0}))],
+        "the feedback is sent only after the original write"
+    );
+}

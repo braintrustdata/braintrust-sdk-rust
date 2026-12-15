@@ -57,8 +57,9 @@ impl SubmitCommand {
             item: QueuedItem::Span {
                 payload: SpanPayload {
                     row_id: "same-row".into(),
-                    span_id: "span".into(),
+                    span_id: Some("span".into()),
                     is_merge,
+                    feedback: None,
                     span_components: None,
                     org_id: "org".into(),
                     org_name: None,
@@ -90,7 +91,7 @@ impl SubmitCommand {
         } = &mut command.item
         {
             payload.row_id = row_id.into();
-            payload.span_id = row_id.into();
+            payload.span_id = Some(row_id.into());
             payload.project_name = Some(project_name.into());
             *parent_info = None;
         }

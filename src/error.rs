@@ -3,6 +3,8 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum BraintrustError {
+    /// A failure shared by every operation that depends on the same work,
+    /// such as a client's background login or an experiment's registration.
     #[error(transparent)]
     Resource(std::sync::Arc<BraintrustError>),
     #[error("invalid configuration: {0}")]
@@ -17,8 +19,6 @@ pub enum BraintrustError {
     ChannelClosed,
     #[error("background task failed: {0}")]
     Background(String),
-    #[error("stream aggregation error: {0}")]
-    StreamAggregation(String),
     /// Top-level `Experiment::log` was called after
     /// spans were started on the experiment, and was rejected before queuing.
     #[error(
@@ -27,6 +27,9 @@ pub enum BraintrustError {
          with ExperimentLogOptions"
     )]
     LogMixedWithSpans,
+    /// The call carried an invalid score and was rejected before queuing.
+    #[error(transparent)]
+    InvalidScore(#[from] crate::InvalidScore),
 }
 
 pub type Result<T> = std::result::Result<T, BraintrustError>;
@@ -56,6 +59,9 @@ impl From<crate::ExecutionError> for BraintrustError {
 
 impl From<crate::WriteError> for BraintrustError {
     fn from(error: crate::WriteError) -> Self {
+        if let crate::WriteError::InvalidScore(invalid) = error {
+            return Self::InvalidScore(invalid);
+        }
         if let crate::WriteError::Delivery(cause) = &error {
             if let Some(Self::Api { status, message }) = cause.cause().downcast_ref::<Self>() {
                 return Self::Api {

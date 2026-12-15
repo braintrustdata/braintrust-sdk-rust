@@ -13,10 +13,10 @@ use crate::experiments::api::{
     BaseExperimentFetcher, ExperimentComparisonFetcher, ExperimentRegisterRequest,
     ExperimentRegistrar,
 };
-use crate::experiments::feedback::Feedback;
 use crate::experiments::metadata::{
     BaseExperimentInfo, ExportedExperiment, ProjectMetadata, RepoInfo,
 };
+use crate::feedback::{Feedback, FeedbackTarget};
 
 use crate::experiments::summary::{ExperimentSummary, MetricSummary, ScoreSummary};
 use crate::internal::writes::{Write, Writes};
@@ -130,11 +130,14 @@ impl<
     ///
     /// Returns the span ID which can be used with `log_feedback()`.
     ///
-    /// An event is rejected when this is called, with
-    /// [`BraintrustError::LogMixedWithSpans`](crate::BraintrustError::LogMixedWithSpans)
-    /// and nothing queued, if [`start_span`](Self::start_span) or
-    /// [`traced`](Self::traced) was already called on this experiment. Log on
-    /// the span instead, or see [`Self::log_with_options`].
+    /// An event is rejected when this is called, with nothing queued, if:
+    ///
+    /// - it has an invalid score, with
+    ///   [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore);
+    /// - [`start_span`](Self::start_span) or [`traced`](Self::traced) was
+    ///   already called on this experiment, with
+    ///   [`BraintrustError::LogMixedWithSpans`](crate::BraintrustError::LogMixedWithSpans).
+    ///   Log on the span instead, or see [`Self::log_with_options`].
     pub fn log(&self, event: SpanLog) -> crate::Completion<String, crate::BraintrustError> {
         self.log_with_options(event, ExperimentLogOptions::default())
     }
@@ -149,7 +152,12 @@ impl<
         if self.called_start_span.load(Ordering::Acquire) && !options.allow_concurrent_with_spans {
             return crate::Completion::rejected(crate::BraintrustError::LogMixedWithSpans);
         }
-        let reservation = match self.submitter.reserve_pending() {
+        if let Err(invalid) = event.check_scores() {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            return crate::Completion::rejected(error.into());
+        }
+        let reservation = match self.submitter.reserve_pending(1) {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
         };
@@ -253,15 +261,27 @@ impl<
         }
     }
 
-    /// Log feedback on an existing span/record.
+    /// Log feedback on an existing row of this experiment, by the row ID that
+    /// [`log`](Self::log) returns or `SpanHandle::row_id()` reports.
     ///
-    /// Use this to add scores, comments, or other feedback after the initial log.
+    /// Scores, expected and tags are merged into the row without changing its
+    /// trace identity, and a comment is recorded as a comment on it; see
+    /// [`Feedback`]. Feedback with an invalid score or nothing to record is
+    /// rejected when this is called, and nothing from it is queued. Otherwise
+    /// the completion resolves once all of its rows are admitted together.
     pub fn log_feedback(
         &self,
         id: &str,
         feedback: Feedback,
     ) -> crate::Completion<(), crate::BraintrustError> {
-        let reservation = match self.submitter.reserve_pending() {
+        if let Err(error) = feedback.validate() {
+            if let crate::BraintrustError::InvalidScore(invalid) = &error {
+                self.submitter
+                    .report_rejected(&crate::WriteError::InvalidScore(invalid.clone()));
+            }
+            return crate::Completion::rejected(error);
+        }
+        let reservation = match self.submitter.reserve_pending(feedback.row_count()) {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
         };
@@ -273,74 +293,22 @@ impl<
                 .prepare_write(&write, reservation.as_ref())
                 .await?;
             let _write = write;
-
-            // Create a merge payload for the existing span
-            let mut scores = HashMap::new();
-            if let Some(fb_scores) = feedback.scores {
-                scores = fb_scores;
-            }
-
-            let mut metadata_map = Map::new();
-            if let Some(fb_metadata) = feedback.metadata {
-                metadata_map = fb_metadata;
-            }
-
-            // Add feedback-specific fields to metadata
-            if let Some(comment) = feedback.comment {
-                metadata_map.insert("comment".to_string(), Value::String(comment));
-            }
-            if let Some(source) = feedback.source {
-                metadata_map.insert("source".to_string(), Value::String(source));
-            }
-
-            // Note: We don't set project_name here because the destination is
-            // determined by the experiment_id via parent_info.
-            let payload = SpanPayload {
-                row_id: id.to_string(),
-                span_id: id.to_string(), // Use same ID for merge
-                is_merge: true,
-                span_components: None,
+            let target = FeedbackTarget {
+                row_id: id,
                 org_id: experiment.org_id.clone(),
                 org_name: experiment.org_name.clone(),
                 project_name: None,
-                input: None,
-                output: None,
-                expected: feedback.expected,
-                error: None,
-                scores: (!scores.is_empty()).then_some(scores),
-                metadata: (!metadata_map.is_empty()).then_some(metadata_map),
-                metrics: None,
-                tags: feedback.tags,
-                context: None,
-                span_attributes: None,
-                extra: HashMap::new(),
+                span_components: None,
             };
-
-            let parent_info = ParentSpanInfo::Experiment {
-                object_id: metadata.experiment_id.clone(),
-            };
-
-            let credential = Credential::token_value(experiment.token.clone());
-            if let Some(reservation) = reservation {
-                reservation.publish(|capacity| {
-                    Ok(vec![experiment.submitter.submit_reserved(
-                        credential,
-                        payload,
-                        Some(parent_info),
-                        None,
-                        capacity.ok_or_else(|| {
-                            crate::BraintrustError::Background("missing pending capacity".into())
-                        })?,
-                    )])
-                })?;
-            } else {
-                drop(
-                    experiment
-                        .submitter
-                        .submit(credential, payload, Some(parent_info), None),
-                );
-            }
-            Ok(())
+            crate::feedback::publish(&*experiment.submitter, reservation, || {
+                Ok((
+                    Credential::token_value(experiment.token.clone()),
+                    Some(ParentSpanInfo::Experiment {
+                        object_id: metadata.experiment_id,
+                    }),
+                    feedback.into_payloads(target),
+                ))
+            })
         })
     }
 
@@ -605,13 +573,21 @@ impl<
     /// Update an existing span by ID, merging new data with existing data.
     ///
     /// This is useful for adding information to a span after it has been created,
-    /// such as adding scores or metadata computed later.
+    /// such as adding scores or metadata computed later. An update with an
+    /// invalid score is rejected when this is called with
+    /// [`BraintrustError::InvalidScore`](crate::BraintrustError::InvalidScore),
+    /// and nothing from it is queued.
     pub fn update_span(
         &self,
         id: &str,
         event: SpanLog,
     ) -> crate::Completion<(), crate::BraintrustError> {
-        let reservation = match self.submitter.reserve_pending() {
+        if let Err(invalid) = event.check_scores() {
+            let error = crate::WriteError::InvalidScore(invalid);
+            self.submitter.report_rejected(&error);
+            return crate::Completion::rejected(error.into());
+        }
+        let reservation = match self.submitter.reserve_pending(1) {
             Ok(reservation) => reservation,
             Err(error) => return crate::Completion::rejected(error),
         };
@@ -624,10 +600,12 @@ impl<
                 .await?;
             let _write = write;
 
+            // No span id: the update leaves the row's trace identity alone.
             let payload = SpanPayload {
                 row_id: id.to_string(),
-                span_id: id.to_string(),
+                span_id: None,
                 is_merge: true,
+                feedback: None,
                 span_components: None,
                 org_id: experiment.org_id.clone(),
                 org_name: experiment.org_name.clone(),

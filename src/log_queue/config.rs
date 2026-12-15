@@ -13,45 +13,40 @@ const DEFAULT_NUM_RETRIES: usize = 2;
 const DEFAULT_MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
 
 fn default_queue_max_size() -> usize {
-    std::env::var("BRAINTRUST_QUEUE_DROP_EXCEEDING_MAXSIZE")
-        .ok()
+    crate::api::env_config::var("BRAINTRUST_QUEUE_DROP_EXCEEDING_MAXSIZE")
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_QUEUE_MAX_SIZE)
 }
 
 fn default_queue_drop_logging_period() -> Duration {
     Duration::from_secs(
-        std::env::var("BRAINTRUST_QUEUE_DROP_LOGGING_PERIOD")
-            .ok()
+        crate::api::env_config::var("BRAINTRUST_QUEUE_DROP_LOGGING_PERIOD")
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_QUEUE_DROP_LOGGING_PERIOD_SECS),
     )
 }
 
 fn default_batch_max_items() -> usize {
-    std::env::var("BRAINTRUST_DEFAULT_BATCH_SIZE")
-        .ok()
+    crate::api::env_config::var("BRAINTRUST_DEFAULT_BATCH_SIZE")
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_BATCH_MAX_ITEMS)
 }
 
 fn default_batch_max_bytes() -> usize {
-    std::env::var("BRAINTRUST_MAX_REQUEST_SIZE")
-        .ok()
+    crate::api::env_config::var("BRAINTRUST_MAX_REQUEST_SIZE")
         .and_then(|s| s.parse::<usize>().ok())
         .map(|size| size / 2)
         .unwrap_or(DEFAULT_BATCH_MAX_BYTES)
 }
 
 fn default_num_retries() -> usize {
-    std::env::var("BRAINTRUST_NUM_RETRIES")
-        .ok()
+    crate::api::env_config::var("BRAINTRUST_NUM_RETRIES")
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_NUM_RETRIES)
 }
 
 fn default_flush_chunk_size() -> usize {
-    if std::env::var_os("BRAINTRUST_LOG_FLUSH_CHUNK_SIZE").is_some() {
+    if crate::api::env_config::var("BRAINTRUST_LOG_FLUSH_CHUNK_SIZE").is_some() {
         tracing::warn!(
             "BRAINTRUST_LOG_FLUSH_CHUNK_SIZE is deprecated and has no effect. \
              Use BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS to bound upload concurrency."
@@ -61,7 +56,7 @@ fn default_flush_chunk_size() -> usize {
 }
 
 fn default_max_concurrent_log_requests() -> usize {
-    if let Ok(s) = std::env::var("BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS") {
+    if let Some(s) = crate::api::env_config::var("BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS") {
         match s.parse::<usize>() {
             Ok(v) if v > 0 => return v,
             _ => tracing::warn!(
@@ -76,21 +71,17 @@ fn default_max_concurrent_log_requests() -> usize {
 
 fn default_sync_flush() -> bool {
     matches!(
-        std::env::var("BRAINTRUST_SYNC_FLUSH").ok().as_deref(),
+        crate::api::env_config::var("BRAINTRUST_SYNC_FLUSH").as_deref(),
         Some("1") | Some("true") | Some("yes")
     )
 }
 
 fn default_failed_publish_payloads_dir() -> Option<PathBuf> {
-    std::env::var("BRAINTRUST_FAILED_PUBLISH_PAYLOADS_DIR")
-        .ok()
-        .map(PathBuf::from)
+    crate::api::env_config::var("BRAINTRUST_FAILED_PUBLISH_PAYLOADS_DIR").map(PathBuf::from)
 }
 
 fn default_all_publish_payloads_dir() -> Option<PathBuf> {
-    std::env::var("BRAINTRUST_ALL_PUBLISH_PAYLOADS_DIR")
-        .ok()
-        .map(PathBuf::from)
+    crate::api::env_config::var("BRAINTRUST_ALL_PUBLISH_PAYLOADS_DIR").map(PathBuf::from)
 }
 
 /// Configuration for the log queue and pipeline workers.

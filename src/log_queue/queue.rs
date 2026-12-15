@@ -95,6 +95,30 @@ impl LogQueue {
             )
     }
 
+    /// Queue related rows together: all of them, or none if any does not fit.
+    pub(crate) fn submit_group(
+        &self,
+        credential: Credential,
+        payloads: Vec<SpanPayload>,
+        parent_info: Option<ParentSpanInfo>,
+        capacity: Option<&mut super::engine::PendingCapacity>,
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        let commands = payloads
+            .into_iter()
+            .map(|payload| SubmitCommand {
+                credential: credential.clone(),
+                item: QueuedItem::Span {
+                    payload,
+                    parent_info: parent_info.clone(),
+                },
+            })
+            .collect();
+        crate::service::global()
+            .expect("initialized service")
+            .engine
+            .submit_group(self.core.clone(), commands, capacity)
+    }
+
     pub(crate) fn submit(
         &self,
         credential: Credential,

@@ -236,8 +236,8 @@ mod tests {
             id: id.to_string(),
             is_merge: Some(true),
             merge_paths: None,
-            span_id: format!("span-{}", id),
-            root_span_id: format!("root-{}", id),
+            span_id: Some(format!("span-{}", id)),
+            root_span_id: Some(format!("root-{}", id)),
             span_parents: None,
             destination: LogDestination::experiment("exp-123"),
             org_id: "org-1".to_string(),
@@ -253,7 +253,7 @@ mod tests {
             context: None,
             span_attributes: None,
             extra: HashMap::new(),
-            created: Utc::now(),
+            created: Some(Utc::now()),
             xact_id: None,
             object_delete: None,
             audit_source: None,
@@ -724,31 +724,31 @@ mod tests {
     fn test_identity_fields_preserved() {
         let target_created = Utc::now();
         let mut target = make_base_row("target-id");
-        target.span_id = "target-span".to_string();
-        target.root_span_id = "target-root".to_string();
+        target.span_id = Some("target-span".to_string());
+        target.root_span_id = Some("target-root".to_string());
         target.span_parents = Some(vec!["parent1".to_string()]);
         target.destination = LogDestination::experiment("target-exp");
         target.org_id = "target-org".to_string();
-        target.created = target_created;
+        target.created = Some(target_created);
 
         let source_created = Utc::now();
         let mut source = make_base_row("source-id");
-        source.span_id = "source-span".to_string();
-        source.root_span_id = "source-root".to_string();
+        source.span_id = Some("source-span".to_string());
+        source.root_span_id = Some("source-root".to_string());
         source.span_parents = Some(vec!["parent2".to_string()]);
         source.destination = LogDestination::experiment("source-exp");
         source.org_id = "source-org".to_string();
-        source.created = source_created;
+        source.created = Some(source_created);
 
         merge_row_into(&mut target, source);
 
         // Identity fields should be preserved from target
         assert_eq!(target.id, "target-id");
-        assert_eq!(target.span_id, "target-span");
-        assert_eq!(target.root_span_id, "target-root");
+        assert_eq!(target.span_id.as_deref(), Some("target-span"));
+        assert_eq!(target.root_span_id.as_deref(), Some("target-root"));
         assert_eq!(target.span_parents, Some(vec!["parent1".to_string()]));
         assert_eq!(target.org_id, "target-org");
-        assert_eq!(target.created, target_created);
+        assert_eq!(target.created, Some(target_created));
         // Destination is also an identity field
         match target.destination {
             LogDestination::Experiment { experiment_id } => {

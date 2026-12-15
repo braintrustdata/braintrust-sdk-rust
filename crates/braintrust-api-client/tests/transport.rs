@@ -94,6 +94,28 @@ async fn explicit_url_wins_over_discovery() {
 }
 
 #[tokio::test]
+async fn login_keeps_the_default_api_url_when_the_organization_has_none() {
+    let app = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/apikey/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"org_info":[{"id":"org", "name":"org"}]})),
+        )
+        .expect(1)
+        .mount(&app)
+        .await;
+    let client = Client::builder()
+        .api_key("test-key")
+        .app_url(app.uri())
+        .default_api_url("https://private.example")
+        .build_with_login()
+        .await
+        .unwrap();
+    assert_eq!(client.baseurl(), "https://private.example");
+}
+
+#[tokio::test]
 async fn plain_build_and_login_do_not_retarget_the_client() {
     let app = MockServer::start().await;
     let api = MockServer::start().await;
