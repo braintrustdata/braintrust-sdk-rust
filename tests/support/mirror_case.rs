@@ -38,6 +38,7 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
         serde_json::from_slice::<serde_json::Value>(&mock_requests[0].body).unwrap(),
         original
     );
+    proxy.drain().await;
     let backend_requests = backend.received_requests().await.unwrap();
     assert_eq!(backend_requests.len(), 1);
     assert_eq!(
@@ -50,10 +51,10 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
         "Bearer real-key"
     );
     let mirrored: serde_json::Value = serde_json::from_slice(&backend_requests[0].body).unwrap();
-    assert_eq!(
-        mirrored["rows"][0],
-        json!({"project_id": "real-project", "log_id": "g", "id": "row", "span_attributes": {"name": "example"}})
-    );
+    assert_eq!(mirrored["rows"][0]["project_id"], "real-project");
+    assert_eq!(mirrored["rows"][0]["log_id"], "g");
+    assert_eq!(mirrored["rows"][0]["span_attributes"]["name"], "example");
+    assert_ne!(mirrored["rows"][0]["id"], "row");
 }
 
 #[tokio::test]
@@ -96,6 +97,7 @@ async fn sdk_trace_reaches_mock_and_backend() {
     );
     span.flush().await.unwrap();
     let original = mock.received_requests().await.unwrap();
+    proxy.drain().await;
     let mirrored = backend.received_requests().await.unwrap();
     let original = original
         .iter()
@@ -109,8 +111,92 @@ async fn sdk_trace_reaches_mock_and_backend() {
         mirrored["rows"][0]["span_attributes"]["name"],
         "mirrored-span"
     );
-    assert_eq!(
+    assert_ne!(
         mirrored["rows"][0]["span_id"],
         original["rows"][0]["span_id"]
     );
+}
+
+#[tokio::test]
+async fn slow_backend_does_not_delay_mock_response_and_drain_waits_for_upload() {
+    use std::time::Duration;
+    let mock = MockServer::start().await;
+    let backend = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
+        .mount(&backend)
+        .await;
+    let proxy = support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project").await;
+    let response = tokio::time::timeout(
+        Duration::from_millis(300),
+        reqwest::Client::new()
+            .post(format!("{}/logs3", proxy.uri()))
+            .json(&json!({"rows": [{"id": "row"}]}))
+            .send(),
+    )
+    .await
+    .expect("mock response should not wait for backend")
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), proxy.drain())
+            .await
+            .is_err()
+    );
+    proxy.drain().await;
+    assert_eq!(backend.received_requests().await.unwrap().len(), 1);
+    reqwest::Client::new()
+        .post(format!("{}/logs3", proxy.uri()))
+        .json(&json!({"rows": [{"id": "another-row"}]}))
+        .send()
+        .await
+        .unwrap();
+    drop(proxy);
+    assert_eq!(backend.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn fixture_ids_are_isolated_and_consistent_across_updates() {
+    let mock = MockServer::start().await;
+    let backend = MockServer::start().await;
+    for server in [&mock, &backend] {
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+    let first = support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project").await;
+    let second = support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project").await;
+    let client = reqwest::Client::new();
+    let payload = json!({"rows": [{"id": "row", "span_id": "child", "root_span_id": "root", "span_parents": ["root", "parent"]}]});
+    for proxy in [&first, &first, &second] {
+        client
+            .post(format!("{}/logs3", proxy.uri()))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        proxy.drain().await;
+    }
+    let requests = backend.received_requests().await.unwrap();
+    let rows: Vec<serde_json::Value> = requests
+        .iter()
+        .map(|request| {
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["rows"][0].clone()
+        })
+        .collect();
+    assert_eq!(rows[0], rows[1]);
+    assert_ne!(rows[0]["id"], rows[2]["id"]);
+    assert_ne!(rows[0]["span_id"], rows[2]["span_id"]);
+    assert_ne!(rows[0]["root_span_id"], rows[2]["root_span_id"]);
+    assert_eq!(rows[0]["root_span_id"], rows[0]["span_parents"][0]);
+    assert_eq!(rows[2]["root_span_id"], rows[2]["span_parents"][0]);
+    assert_ne!(rows[0]["span_parents"][1], rows[2]["span_parents"][1]);
 }

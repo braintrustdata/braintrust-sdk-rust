@@ -7,20 +7,30 @@ use axum::{
     Router,
 };
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 
 #[derive(Clone)]
 struct Config {
     mock_url: String,
-    backend_url: String,
-    api_key: String,
-    project_id: String,
+    uploads: mpsc::Sender<Upload>,
     client: reqwest::Client,
 }
 
 pub struct Proxy {
     uri: String,
     task: tokio::task::JoinHandle<()>,
+    uploads: Option<mpsc::Sender<Upload>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+enum Upload {
+    Payload(bytes::Bytes),
+    Drain(tokio::sync::oneshot::Sender<()>),
+    Stop,
 }
 
 impl Proxy {
@@ -37,11 +47,44 @@ impl Proxy {
     }
 
     pub async fn start(mock_url: &str, backend_url: &str, api_key: &str, project_id: &str) -> Self {
+        let (uploads, receiver) = mpsc::channel();
+        let backend_url = backend_url.trim_end_matches('/').to_owned();
+        let api_key = api_key.to_owned();
+        let project_id = project_id.to_owned();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("create mirror runtime");
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("create mirror client");
+            let mut ids = HashMap::new();
+            for upload in receiver {
+                match upload {
+                    Upload::Payload(body) => {
+                        if let Err(error) = runtime.block_on(mirror(
+                            &client,
+                            &backend_url,
+                            &api_key,
+                            &project_id,
+                            &mut ids,
+                            &body,
+                        )) {
+                            eprintln!("failed to mirror test traces: {error:#}");
+                        }
+                    }
+                    Upload::Drain(done) => {
+                        let _ = done.send(());
+                    }
+                    Upload::Stop => break,
+                }
+            }
+        });
         let config = Arc::new(Config {
             mock_url: mock_url.trim_end_matches('/').to_owned(),
-            backend_url: backend_url.trim_end_matches('/').to_owned(),
-            api_key: api_key.to_owned(),
-            project_id: project_id.to_owned(),
+            uploads: uploads.clone(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
@@ -60,7 +103,23 @@ impl Proxy {
                 eprintln!("test trace proxy failed: {error}");
             }
         });
-        Self { uri, task }
+        Self {
+            uri,
+            task,
+            uploads: Some(uploads),
+            worker: Some(worker),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn drain(&self) {
+        let (done, received) = tokio::sync::oneshot::channel();
+        self.uploads
+            .as_ref()
+            .unwrap()
+            .send(Upload::Drain(done))
+            .expect("mirror worker stopped");
+        received.await.expect("mirror worker stopped");
     }
 
     pub fn uri(&self) -> String {
@@ -71,6 +130,17 @@ impl Proxy {
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.task.abort();
+        // Process all accepted uploads before the fixture disappears.
+        if let Some(uploads) = self.uploads.take() {
+            if uploads.send(Upload::Stop).is_err() {
+                eprintln!("test trace mirror worker stopped");
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                eprintln!("test trace mirror worker panicked");
+            }
+        }
     }
 }
 
@@ -94,43 +164,13 @@ async fn forward(State(config): State<Arc<Config>>, request: Request) -> Respons
             mock = mock.header(name, value);
         }
     }
-    let mock = mock.body(body.clone()).send();
-    let mirror = async {
-        if parts.method != axum::http::Method::POST || parts.uri.path() != "/logs3" {
-            return;
-        }
-        let result = async {
-            let mut payload: Value = serde_json::from_slice(&body)?;
-            let rows = payload
-                .get_mut("rows")
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| anyhow::anyhow!("missing rows"))?;
-            for row in rows {
-                let row = row
-                    .as_object_mut()
-                    .ok_or_else(|| anyhow::anyhow!("row is not an object"))?;
-                for key in ["experiment_id", "dataset_id", "prompt_session_id"] {
-                    row.remove(key);
-                }
-                row.insert("project_id".into(), config.project_id.clone().into());
-                row.insert("log_id".into(), "g".into());
-            }
-            config
-                .client
-                .post(format!("{}/logs3", config.backend_url))
-                .bearer_auth(&config.api_key)
-                .json(&payload)
-                .send()
-                .await?
-                .error_for_status()?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if let Err(error) = result {
-            eprintln!("failed to mirror test traces: {error:#}");
-        }
-    };
-    let (response, ()) = tokio::join!(mock, mirror);
+    if parts.method == axum::http::Method::POST
+        && parts.uri.path() == "/logs3"
+        && config.uploads.send(Upload::Payload(body.clone())).is_err()
+    {
+        eprintln!("test trace mirror worker stopped");
+    }
+    let response = mock.body(body).send().await;
     match response {
         Ok(response) => {
             let status = response.status();
@@ -152,5 +192,58 @@ async fn forward(State(config): State<Arc<Config>>, request: Request) -> Respons
             .status(StatusCode::BAD_GATEWAY)
             .body(Body::empty())
             .unwrap(),
+    }
+}
+
+async fn mirror(
+    client: &reqwest::Client,
+    backend_url: &str,
+    api_key: &str,
+    project_id: &str,
+    ids: &mut HashMap<String, String>,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let mut payload: Value = serde_json::from_slice(body)?;
+    let rows = payload
+        .get_mut("rows")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("missing rows"))?;
+    for row in rows {
+        let row = row
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("row is not an object"))?;
+        for key in ["experiment_id", "dataset_id", "prompt_session_id"] {
+            row.remove(key);
+        }
+        row.insert("project_id".into(), project_id.into());
+        row.insert("log_id".into(), "g".into());
+        for key in ["id", "span_id", "root_span_id"] {
+            if let Some(value) = row.get_mut(key) {
+                remap_id(value, ids);
+            }
+        }
+        if let Some(parents) = row.get_mut("span_parents").and_then(Value::as_array_mut) {
+            for parent in parents {
+                remap_id(parent, ids);
+            }
+        }
+    }
+    client
+        .post(format!("{backend_url}/logs3"))
+        .bearer_auth(api_key)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+fn remap_id(value: &mut Value, ids: &mut HashMap<String, String>) {
+    if let Some(original) = value.as_str() {
+        *value = ids
+            .entry(original.to_owned())
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone()
+            .into();
     }
 }
