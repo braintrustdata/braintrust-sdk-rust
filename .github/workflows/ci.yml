@@ -15,10 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, toolchain: stable }
-          - { os: macos-latest, toolchain: stable }
-          - { os: windows-latest, toolchain: stable }
-          - { os: ubuntu-latest, toolchain: "1.88.0" }
+          - { os: ubuntu-24.04, toolchain: stable }
+          - { os: macos-26, toolchain: stable }
+          - { os: windows-2025, toolchain: stable }
+          - { os: ubuntu-24.04, toolchain: "1.88.0" }
 
     steps:
       - name: Checkout
@@ -63,7 +63,7 @@ jobs:
 
   # Check documentation builds
   docs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
