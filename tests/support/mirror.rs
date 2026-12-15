@@ -51,18 +51,28 @@ impl Proxy {
         let backend_url = backend_url.trim_end_matches('/').to_owned();
         let api_key = api_key.to_owned();
         let project_id = project_id.to_owned();
-        let ci_metadata: serde_json::Map<String, Value> = [
-            ("GITHUB_RUN_ID", "github_run_id"),
-            ("GITHUB_RUN_ATTEMPT", "github_run_attempt"),
-        ]
-        .into_iter()
-        .filter_map(|(env, key)| {
-            std::env::var(env)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(|v| (key.to_owned(), v.into()))
-        })
-        .collect();
+        let env_value = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let mut ci_metadata = serde_json::Map::new();
+        if let Some(run_id) = env_value("GITHUB_RUN_ID") {
+            if let Some(repository) = env_value("GITHUB_REPOSITORY") {
+                let server = env_value("GITHUB_SERVER_URL")
+                    .unwrap_or_else(|| "https://github.com".to_owned());
+                ci_metadata.insert(
+                    "github_run_url".into(),
+                    format!(
+                        "{}/{repository}/actions/runs/{run_id}",
+                        server.trim_end_matches('/')
+                    )
+                    .into(),
+                );
+            }
+            if let Some(job) = env_value("GITHUB_JOB") {
+                ci_metadata.insert("github_job".into(), job.into());
+            }
+        }
+        if let Some(attempt) = env_value("GITHUB_RUN_ATTEMPT") {
+            ci_metadata.insert("github_run_attempt".into(), attempt.into());
+        }
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
