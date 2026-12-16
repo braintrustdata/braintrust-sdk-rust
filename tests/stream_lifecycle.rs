@@ -267,3 +267,30 @@ async fn finish_reports_final_delivery_failure_after_provider_eof() {
         Err(braintrust_sdk_rust::WriteError::Delivery(_))
     ));
 }
+
+#[tokio::test]
+async fn finish_before_eof_delivers_partial_output_without_polling_the_provider_again() {
+    let server = MockServer::start().await;
+    let client = client(&server).await;
+    let span = client
+        .span_builder_with_credentials("token", "org")
+        .project_name("test-project")
+        .build();
+    let inner = stream::iter([Ok::<_, ProviderError>(json!({
+        "choices": [{"delta": {"content": "partial"}}]
+    }))])
+    .chain(stream::poll_fn(|_| {
+        panic!("finish must not poll the provider again")
+    }));
+    let row_id = span.row_id().clone();
+    let mut wrapped = wrap_stream_with_span(inner, span, openai());
+    assert!(matches!(wrapped.next().await, Some(Ok(_))));
+
+    wrapped.finish().await.unwrap();
+
+    assert!(rows(&server).await.iter().any(|row| {
+        row["id"] == row_id.as_str()
+            && row["metrics"]["end"].is_number()
+            && row["output"][0]["message"]["content"] == "partial"
+    }));
+}
