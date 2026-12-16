@@ -33,10 +33,10 @@ async fn flush_rows(rows: usize) -> (Vec<usize>, Duration) {
     for i in 0..rows {
         let exported = {
             let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-            components.set_object_id(Some("proj-id".to_string()));
-            components.set_row_id(Some(format!("row-{i}").parse().unwrap()));
-            components.set_span_id(Some(format!("span-{i}").parse().unwrap()));
-            components.set_root_span_id(Some(format!("root-{i}").parse().unwrap()));
+            components.object_id = Some("proj-id".to_string());
+            components.row_id = Some(format!("row-{i}").parse().unwrap());
+            components.span_id = Some(format!("span-{i}").parse().unwrap());
+            components.root_span_id = Some(format!("root-{i}").parse().unwrap());
             components
         }
         .to_str();
@@ -120,10 +120,10 @@ async fn rate_limited_project_does_not_block_other_projects() {
     for (project, i) in destinations {
         let exported = {
             let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-            components.set_object_id(Some(project.to_string()));
-            components.set_row_id(Some(format!("row-{i}").parse().unwrap()));
-            components.set_span_id(Some(format!("span-{i}").parse().unwrap()));
-            components.set_root_span_id(Some(format!("root-{i}").parse().unwrap()));
+            components.object_id = Some(project.to_string());
+            components.row_id = Some(format!("row-{i}").parse().unwrap());
+            components.span_id = Some(format!("span-{i}").parse().unwrap());
+            components.root_span_id = Some(format!("root-{i}").parse().unwrap());
             components
         }
         .to_str();

@@ -98,43 +98,45 @@ struct ProjectLogsMetadataArgs {
 ///
 /// The exported string, and each ID's [`as_str`](SpanId::as_str) value, are
 /// safe to persist. Parsing a persisted value yields an equal ID, and later SDK
-/// versions keep reading the V3 and V4 encodings.
+/// versions keep reading the V3 and V4 encodings. Use [`Self::new`] to build
+/// a reference and set the fields you need. More fields may be added over time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SpanComponents {
     /// The type of object this span belongs to
-    pub(crate) object_type: SpanObjectType,
+    pub object_type: SpanObjectType,
 
     /// Object ID (experiment_id, project_id, or prompt_session_id depending on object_type)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) object_id: Option<String>,
+    pub object_id: Option<String>,
 
     /// Metadata arguments for computing object metadata
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) compute_object_metadata_args: Option<Map<String, Value>>,
+    pub compute_object_metadata_args: Option<Map<String, Value>>,
 
     /// The stored row, targeted by feedback and updates.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) row_id: Option<RowId>,
+    pub row_id: Option<RowId>,
 
     /// The span within its trace.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) span_id: Option<SpanId>,
+    pub span_id: Option<SpanId>,
 
     /// The trace, written as `root_span_id`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) root_span_id: Option<TraceId>,
+    pub root_span_id: Option<TraceId>,
 
     /// Direct parent span IDs for this span.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) span_parents: Option<Vec<SpanId>>,
+    pub span_parents: Option<Vec<SpanId>>,
 
     /// Event data to propagate to child spans (e.g., prompt versions, metadata)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) propagated_event: Option<Map<String, Value>>,
+    pub propagated_event: Option<Map<String, Value>>,
 }
 
 impl SpanComponents {
-    /// Start an export for the given object type.
+    /// Create a new SpanComponents with required fields
     pub fn new(object_type: SpanObjectType) -> Self {
         Self {
             object_type,
@@ -146,84 +148,6 @@ impl SpanComponents {
             span_parents: None,
             propagated_event: None,
         }
-    }
-
-    /// The kind of object that stores the span.
-    pub fn object_type(&self) -> SpanObjectType {
-        self.object_type
-    }
-
-    /// The destination's object ID.
-    pub fn object_id(&self) -> Option<&str> {
-        self.object_id.as_deref()
-    }
-
-    /// Set the destination's object ID, or clear it with `None`.
-    pub fn set_object_id(&mut self, object_id: Option<String>) {
-        self.object_id = object_id;
-    }
-
-    /// Arguments for resolving the destination when no object ID is available.
-    pub fn compute_object_metadata_args(&self) -> Option<&Map<String, Value>> {
-        self.compute_object_metadata_args.as_ref()
-    }
-
-    /// Set or clear the arguments for resolving the destination.
-    pub fn set_compute_object_metadata_args(
-        &mut self,
-        compute_object_metadata_args: Option<Map<String, Value>>,
-    ) {
-        self.compute_object_metadata_args = compute_object_metadata_args;
-    }
-
-    /// The row targeted by span updates and feedback.
-    pub fn row_id(&self) -> Option<&RowId> {
-        self.row_id.as_ref()
-    }
-
-    /// Set the row ID, or clear it with `None`.
-    pub fn set_row_id(&mut self, row_id: Option<RowId>) {
-        self.row_id = row_id;
-    }
-
-    /// The span's ID within its trace.
-    pub fn span_id(&self) -> Option<&SpanId> {
-        self.span_id.as_ref()
-    }
-
-    /// Set the span ID, or clear it with `None`.
-    pub fn set_span_id(&mut self, span_id: Option<SpanId>) {
-        self.span_id = span_id;
-    }
-
-    /// The trace ID carried as the root span ID.
-    pub fn root_span_id(&self) -> Option<&TraceId> {
-        self.root_span_id.as_ref()
-    }
-
-    /// Set the trace ID, or clear it with `None`.
-    pub fn set_root_span_id(&mut self, root_span_id: Option<TraceId>) {
-        self.root_span_id = root_span_id;
-    }
-
-    /// The span's direct parents.
-    pub fn span_parents(&self) -> Option<&[SpanId]> {
-        self.span_parents.as_deref()
-    }
-
-    /// Set the direct parent IDs, or clear them with `None`.
-    pub fn set_span_parents(&mut self, span_parents: Option<Vec<SpanId>>) {
-        self.span_parents = span_parents;
-    }
-
-    /// Event data inherited by child spans.
-    pub fn propagated_event(&self) -> Option<&Map<String, Value>> {
-        self.propagated_event.as_ref()
-    }
-
-    /// Set the event inherited by child spans, or clear it with `None`.
-    pub fn set_propagated_event(&mut self, propagated_event: Option<Map<String, Value>>) {
-        self.propagated_event = propagated_event;
     }
 
     /// Parse an exported string in the V3 or V4 encoding.
@@ -893,6 +817,16 @@ mod tests {
         let decoded = SpanComponents::parse(&components.to_str()).unwrap();
         assert_eq!(decoded.span_id, components.span_id);
         assert_eq!(decoded.root_span_id, components.root_span_id);
+    }
+
+    #[test]
+    fn v4_parse_accepts_an_unknown_optional_field() {
+        let mut bytes = vec![ENCODING_VERSION_V4, SpanObjectType::ProjectLogs as u8, 0];
+        bytes.extend_from_slice(br#"{"object_id":"project","future_field":{"value":1}}"#);
+
+        let decoded = SpanComponents::parse(&BASE64.encode(bytes)).unwrap();
+        assert_eq!(decoded.object_type, SpanObjectType::ProjectLogs);
+        assert_eq!(decoded.object_id.as_deref(), Some("project"));
     }
 
     #[test]

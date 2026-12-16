@@ -162,10 +162,10 @@ async fn tracked_stateless_update_reports_automatic_delivery_failure() {
         .unwrap();
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.set_object_id(Some("project".into()));
-        components.set_row_id(Some("row".parse().unwrap()));
-        components.set_span_id(Some("span".parse().unwrap()));
-        components.set_root_span_id(Some("root".parse().unwrap()));
+        components.object_id = Some("project".into());
+        components.row_id = Some("row".parse().unwrap());
+        components.span_id = Some("span".parse().unwrap());
+        components.root_span_id = Some("root".parse().unwrap());
         components
     }
     .to_str();

@@ -44,7 +44,6 @@ mod summary;
 pub use builder::{ExperimentBuilder, ExperimentBuilderError};
 pub use experiment::{Experiment, ExperimentLogOptions};
 pub use metadata::{
-    BaseExperimentInfo, ExportedExperiment, GitMetadataCollect, GitMetadataField,
-    GitMetadataSettings, ProjectMetadata, RepoInfo, RepoInfoBuilder,
+    BaseExperimentInfo, ExportedExperiment, ProjectMetadata, RepoInfo, RepoInfoBuilder,
 };
 pub use summary::{ExperimentSummary, MetricSummary, ScoreSummary};

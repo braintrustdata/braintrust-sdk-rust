@@ -42,8 +42,7 @@ pub use delivery::{
 pub use error::{BraintrustError, HttpError, Result};
 pub use experiments::{
     BaseExperimentInfo, ExperimentBuilderError, ExperimentLogOptions, ExperimentSummary,
-    ExportedExperiment, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
-    ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
+    ExportedExperiment, MetricSummary, ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use ids::{InvalidId, RowId, SpanId, TraceId};

@@ -13,9 +13,9 @@ pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Result<String, TokenError
 /// Supplies the bearer token for queued uploads when they are sent.
 ///
 /// The queue calls [`TokenProvider::token`] on the SDK service's runtime. Cache
-/// tokens that are expensive to mint. Each
-/// call is bounded by [`crate::ServiceConfig::token_provider_timeout`], and a
-/// failed call is retried like an upload. Once retries run out, the rows
+/// tokens that are expensive to mint. Set the timeout with
+/// `token_provider_timeout` on the [service configuration](crate::ServiceConfig)
+/// builder. Failed calls are retried like uploads. Once retries run out, the rows
 /// waiting on it are dropped and counted in [`crate::DroppedRows::upload_failed`].
 ///
 /// Implement it with `#[async_trait]`, or by returning a boxed future from a
