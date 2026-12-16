@@ -6,6 +6,43 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
 };
 
+#[test]
+fn github_run_attribution_uses_the_available_environment_fields() {
+    let get = |name: &str| {
+        match name {
+            "GITHUB_RUN_ID" => Some(" 42 "),
+            "GITHUB_SERVER_URL" => Some("https://github.example/"),
+            "GITHUB_REPOSITORY" => Some("owner/repo"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    };
+    let run = support::mirror::GitHubRun::from_env(get).unwrap();
+    assert_eq!(run.id, "42");
+    assert_eq!(
+        run.url.as_deref(),
+        Some("https://github.example/owner/repo/actions/runs/42")
+    );
+
+    for id in [None, Some(" ")] {
+        assert!(support::mirror::GitHubRun::from_env(|name| {
+            if name == "GITHUB_RUN_ID" {
+                id.map(str::to_owned)
+            } else {
+                get(name)
+            }
+        })
+        .is_none());
+    }
+
+    let id_only = support::mirror::GitHubRun::from_env(|name| {
+        (name == "GITHUB_RUN_ID").then(|| "42".to_owned())
+    })
+    .unwrap();
+    assert_eq!(id_only.id, "42");
+    assert!(id_only.url.is_none());
+}
+
 #[tokio::test]
 async fn preserves_comment_links_and_attributes_mirrored_rows_to_the_ci_run() {
     let mock = MockServer::start().await;

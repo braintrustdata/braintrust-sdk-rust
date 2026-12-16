@@ -19,13 +19,12 @@ pub struct GitHubRun {
 }
 
 impl GitHubRun {
-    fn from_env() -> Option<Self> {
-        fn nonblank(name: &str) -> Option<String> {
-            std::env::var(name)
-                .ok()
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let nonblank = |name| {
+            get(name)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
-        }
+        };
 
         let id = nonblank("GITHUB_RUN_ID")?;
         let url = nonblank("GITHUB_SERVER_URL")
@@ -76,7 +75,7 @@ impl Proxy {
                 &backend_url,
                 &api_key,
                 &project_id,
-                GitHubRun::from_env(),
+                GitHubRun::from_env(|name| std::env::var(name).ok()),
             )
             .await,
         )
