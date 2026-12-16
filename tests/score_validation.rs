@@ -122,10 +122,10 @@ async fn uploaded_rows(server: &MockServer) -> Vec<Value> {
 
 fn exported_project_span() -> String {
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.object_id = Some("proj-id".into());
-    components.row_id = Some("row-id".parse().unwrap());
-    components.span_id = Some("span-id".parse().unwrap());
-    components.root_span_id = Some("root-id".parse().unwrap());
+    components.set_object_id(Some("proj-id".into()));
+    components.set_row_id(Some("row-id".parse().unwrap()));
+    components.set_span_id(Some("span-id".parse().unwrap()));
+    components.set_root_span_id(Some("root-id".parse().unwrap()));
     components.to_str()
 }
 
@@ -268,14 +268,14 @@ async fn client_span_updates_check_scores_the_exported_span_propagates() {
     let client = client(&server);
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".into());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
-        components.propagated_event = Some(serde_json::Map::from_iter([(
+        components.set_object_id(Some("proj-id".into()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
+        components.set_propagated_event(Some(serde_json::Map::from_iter([(
             "scores".to_string(),
             json!({"accuracy": 2.0}),
-        )]));
+        )])));
         components.to_str()
     };
     // The propagated score would overwrite the caller's valid one.

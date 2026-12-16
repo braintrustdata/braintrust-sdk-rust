@@ -298,8 +298,8 @@ async fn client_update_span_without_exported_ids_leaves_trace_identity_alone() {
     let client = offline_client(&server);
     let mut components =
         braintrust_sdk_rust::SpanComponents::new(braintrust_sdk_rust::SpanObjectType::Experiment);
-    components.object_id = Some("exp-id".into());
-    components.row_id = Some("row-id".parse().unwrap());
+    components.set_object_id(Some("exp-id".into()));
+    components.set_row_id(Some("row-id".parse().unwrap()));
     client
         .update_span_with_credentials_tracked(
             "token",
@@ -362,8 +362,8 @@ async fn span_feedback_with_only_a_comment_leaves_the_child_span_in_its_trace() 
         .parent_info(
             ParentSpanInfo::span(
                 SpanObjectType::ProjectLogs,
-                exported.span_id.clone().unwrap(),
-                exported.root_span_id.clone().unwrap(),
+                exported.span_id().cloned().unwrap(),
+                exported.root_span_id().cloned().unwrap(),
             )
             .object_id("proj-id")
             .build(),
@@ -385,7 +385,7 @@ async fn span_feedback_with_only_a_comment_leaves_the_child_span_in_its_trace() 
     let rows = uploaded_rows(&server).await;
     let original = span_rows(&rows);
     assert_eq!(original.len(), 1, "{rows:?}");
-    assert_eq!(original[0]["span_parents"], json!([exported.span_id]));
+    assert_eq!(original[0]["span_parents"], json!([exported.span_id()]));
     let feedback = feedback_rows(&rows);
     assert_eq!(
         feedback.len(),
@@ -410,10 +410,10 @@ async fn exported_span_feedback_ignores_the_exported_trace_ids() {
     let server = server().await;
     let client = logged_in_client(&server).await;
     let mut components = SpanComponents::new(SpanObjectType::Experiment);
-    components.object_id = Some("exp-id".into());
-    components.row_id = Some("row-id".parse().unwrap());
-    components.span_id = Some("span-id".parse().unwrap());
-    components.root_span_id = Some("root-id".parse().unwrap());
+    components.set_object_id(Some("exp-id".into()));
+    components.set_row_id(Some("row-id".parse().unwrap()));
+    components.set_span_id(Some("span-id".parse().unwrap()));
+    components.set_root_span_id(Some("root-id".parse().unwrap()));
     client
         .log_span_feedback(
             &components.to_str(),
@@ -452,8 +452,8 @@ async fn every_target_rejects_feedback_with_nothing_to_record_or_an_invalid_scor
         .build();
     let project = client.project("demo-project");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.object_id = Some("proj-id".into());
-    components.row_id = Some("row-id".parse().unwrap());
+    components.set_object_id(Some("proj-id".into()));
+    components.set_row_id(Some("row-id".parse().unwrap()));
     let exported = components.to_str();
 
     let empty = || {

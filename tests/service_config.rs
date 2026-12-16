@@ -46,7 +46,6 @@ async fn configuration_child() {
             BraintrustClient::builder()
                 .api_url(server.uri())
                 .app_url(server.uri())
-                .checked_delivery(true)
                 .build_without_login()
                 .unwrap()
         })

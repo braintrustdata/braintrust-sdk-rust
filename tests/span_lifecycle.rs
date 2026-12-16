@@ -92,10 +92,10 @@ async fn client_update_span_uses_exported_ids_for_project_logs() {
         .expect("client");
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".to_string());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
+        components.set_object_id(Some("proj-id".to_string()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
         components
     }
     .to_str();
@@ -163,10 +163,10 @@ async fn client_update_span_with_credentials_works_without_priming_login_state()
 
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".to_string());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
+        components.set_object_id(Some("proj-id".to_string()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
         components
     }
     .to_str();
@@ -238,13 +238,15 @@ async fn client_update_span_skip_span_origin_preserves_only_explicit_context() {
     for (index, (context, propagated_context)) in contexts.iter().enumerate() {
         let exported = {
             let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-            components.object_id = Some("proj-id".to_string());
-            components.row_id = Some(format!("row-{index}").parse().unwrap());
-            components.span_id = Some(format!("span-{index}").parse().unwrap());
-            components.root_span_id = Some(format!("span-{index}").parse().unwrap());
-            components.propagated_event = propagated_context
-                .as_ref()
-                .map(|context| Map::from_iter([("context".to_string(), context.clone())]));
+            components.set_object_id(Some("proj-id".to_string()));
+            components.set_row_id(Some(format!("row-{index}").parse().unwrap()));
+            components.set_span_id(Some(format!("span-{index}").parse().unwrap()));
+            components.set_root_span_id(Some(format!("span-{index}").parse().unwrap()));
+            components.set_propagated_event(
+                propagated_context
+                    .as_ref()
+                    .map(|context| Map::from_iter([("context".to_string(), context.clone())])),
+            );
             components
         }
         .to_str();
@@ -368,11 +370,11 @@ async fn client_update_span_includes_exported_span_parents() {
         .expect("client");
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".to_string());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
-        components.span_parents = Some(vec!["parent-id".parse().unwrap()]);
+        components.set_object_id(Some("proj-id".to_string()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
+        components.set_span_parents(Some(vec!["parent-id".parse().unwrap()]));
         components
     }
     .to_str();
@@ -426,11 +428,11 @@ async fn client_update_span_with_credentials_includes_exported_span_parents() {
 
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".to_string());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
-        components.span_parents = Some(vec!["parent-id".parse().unwrap()]);
+        components.set_object_id(Some("proj-id".to_string()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
+        components.set_span_parents(Some(vec!["parent-id".parse().unwrap()]));
         components
     }
     .to_str();
@@ -484,12 +486,12 @@ async fn client_update_span_with_credentials_inherits_exported_propagated_event(
 
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".to_string());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
-        components.span_parents = Some(vec!["parent-id".parse().unwrap()]);
-        components.propagated_event = Some(Map::from_iter([
+        components.set_object_id(Some("proj-id".to_string()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
+        components.set_span_parents(Some(vec!["parent-id".parse().unwrap()]));
+        components.set_propagated_event(Some(Map::from_iter([
             (
                 INTERNAL_OVERRIDE_PAGINATION_KEY_FIELD.to_string(),
                 json!("p07589456150966042624"),
@@ -514,7 +516,7 @@ async fn client_update_span_with_credentials_inherits_exported_propagated_event(
                 "span_attributes".to_string(),
                 json!({ "purpose": "scorer", "skip_realtime": true }),
             ),
-        ]));
+        ])));
         components
     }
     .to_str();
@@ -730,10 +732,10 @@ async fn client_update_span_resolves_project_name_from_exported_compute_metadata
 
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.compute_object_metadata_args = Some(compute_object_metadata_args);
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
+        components.set_compute_object_metadata_args(Some(compute_object_metadata_args));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
         components
     }
     .to_str();
@@ -822,7 +824,6 @@ async fn clients_share_project_resolution_within_an_organization() {
         BraintrustClient::builder()
             .app_url(server.uri())
             .api_url(server.uri())
-            .checked_delivery(true)
             .build_without_login()
             .unwrap()
     };
@@ -860,14 +861,14 @@ async fn forwarded_unknown_span_type_keeps_every_span_attribute() {
     // An export from another SDK whose span category this SDK does not know.
     let exported = {
         let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-        components.object_id = Some("proj-id".to_string());
-        components.row_id = Some("row-id".parse().unwrap());
-        components.span_id = Some("span-id".parse().unwrap());
-        components.root_span_id = Some("root-id".parse().unwrap());
-        components.propagated_event = Some(Map::from_iter([(
+        components.set_object_id(Some("proj-id".to_string()));
+        components.set_row_id(Some("row-id".parse().unwrap()));
+        components.set_span_id(Some("span-id".parse().unwrap()));
+        components.set_root_span_id(Some("root-id".parse().unwrap()));
+        components.set_propagated_event(Some(Map::from_iter([(
             "span_attributes".to_string(),
             json!({ "type": "future_category", "skip_realtime": true }),
-        )]));
+        )])));
         components
     }
     .to_str();

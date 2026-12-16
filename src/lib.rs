@@ -47,7 +47,7 @@ pub use experiments::{
 };
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use ids::{InvalidId, RowId, SpanId, TraceId};
-pub use log_queue::{DroppedRows, LogQueueConfig, TokenError, TokenFuture, TokenProvider};
+pub use log_queue::{DroppedRows, TokenError, TokenFuture, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, DEFAULT_API_URL, DEFAULT_APP_URL,
 };
