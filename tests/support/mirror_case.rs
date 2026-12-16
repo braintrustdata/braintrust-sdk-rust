@@ -7,7 +7,7 @@ use wiremock::{
 };
 
 #[tokio::test]
-async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
+async fn preserves_comment_links_and_attributes_mirrored_rows_to_the_ci_run() {
     let mock = MockServer::start().await;
     let backend = MockServer::start().await;
     Mock::given(method("POST"))
@@ -20,10 +20,26 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&backend)
         .await;
-    let proxy =
-        support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "real-key", "real-project")
-            .await;
-    let original = json!({"api_version": 2, "rows": [{"experiment_id": "fake-experiment", "id": "row", "span_attributes": {"name": "example"}}]});
+    let run_url = "https://github.example/owner/repo/actions/runs/42";
+    let proxy = support::mirror::Proxy::start(
+        &mock.uri(),
+        &backend.uri(),
+        "real-key",
+        "real-project",
+        Some(support::mirror::GitHubRun {
+            id: "42".into(),
+            url: Some(run_url.into()),
+        }),
+    )
+    .await;
+    let original = json!({"api_version": 2, "rows": [
+        {"experiment_id": "fake-experiment", "id": "row",
+         "span_attributes": {"name": "example"}, "metadata": {"fixture": true},
+         "context": {"span_origin": {"name": "fixture"}}},
+        {"experiment_id": "fake-experiment", "id": "comment-row",
+         "comment": {"text": "looks good"}, "origin": {"id": "row"}},
+        {"dataset_id": "fake-dataset", "id": "dataset-row", "metadata": null}
+    ]});
     let response = reqwest::Client::new()
         .post(format!("{}/logs3", proxy.uri()))
         .bearer_auth("fake-key")
@@ -55,6 +71,20 @@ async fn forwards_trace_rows_without_changing_the_mock_request_or_response() {
     assert_eq!(mirrored["rows"][0]["log_id"], "g");
     assert_eq!(mirrored["rows"][0]["span_attributes"]["name"], "example");
     assert_ne!(mirrored["rows"][0]["id"], "row");
+    assert_eq!(mirrored["rows"][0]["metadata"]["fixture"], true);
+    assert_eq!(
+        mirrored["rows"][0]["context"],
+        original["rows"][0]["context"]
+    );
+    assert_eq!(
+        mirrored["rows"][1]["origin"]["id"],
+        mirrored["rows"][0]["id"]
+    );
+    assert_eq!(mirrored["rows"][1]["comment"]["text"], "looks good");
+    for row in mirrored["rows"].as_array().unwrap() {
+        assert_eq!(row["metadata"]["github_run_id"], "42");
+        assert_eq!(row["metadata"]["github_run_url"], run_url);
+    }
 }
 
 #[tokio::test]
@@ -76,9 +106,14 @@ async fn sdk_trace_reaches_mock_and_backend() {
             .mount(server)
             .await;
     }
-    let proxy =
-        support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "real-key", "real-project")
-            .await;
+    let proxy = support::mirror::Proxy::start(
+        &mock.uri(),
+        &backend.uri(),
+        "real-key",
+        "real-project",
+        None,
+    )
+    .await;
     let client = braintrust_sdk_rust::BraintrustClient::builder()
         .api_key("fake-key")
         .api_url(proxy.uri())
@@ -136,7 +171,8 @@ async fn slow_backend_does_not_delay_mock_response_and_drain_waits_for_upload() 
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
         .mount(&backend)
         .await;
-    let proxy = support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project").await;
+    let proxy =
+        support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project", None).await;
     let response = tokio::time::timeout(
         Duration::from_millis(300),
         reqwest::Client::new()
@@ -176,8 +212,10 @@ async fn fixture_ids_are_isolated_and_consistent_across_updates() {
             .mount(server)
             .await;
     }
-    let first = support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project").await;
-    let second = support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project").await;
+    let first =
+        support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project", None).await;
+    let second =
+        support::mirror::Proxy::start(&mock.uri(), &backend.uri(), "key", "project", None).await;
     let client = reqwest::Client::new();
     let payload = json!({"rows": [{"id": "row", "span_id": "child", "root_span_id": "root", "span_parents": ["root", "parent"]}]});
     for proxy in [&first, &first, &second] {
