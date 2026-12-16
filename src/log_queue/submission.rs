@@ -57,6 +57,7 @@ impl SubmitCommand {
             item: QueuedItem::Span {
                 payload: SpanPayload {
                     row_id: "same-row".into(),
+                    created_at: None,
                     position: None,
                     is_merge,
                     feedback: None,

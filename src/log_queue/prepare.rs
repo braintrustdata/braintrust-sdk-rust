@@ -120,7 +120,7 @@ impl SpanRoute {
                 position
                     .span_parents
                     .map(|parents| parents.into_iter().map(String::from).collect()),
-                Some(chrono::Utc::now()),
+                Some(payload.created_at.unwrap_or_else(chrono::Utc::now)),
             ),
             None => (None, None, None, (!payload.is_merge).then(chrono::Utc::now)),
         };
@@ -241,6 +241,7 @@ mod tests {
                 root_span_id: "root".parse().unwrap(),
                 span_parents: Some(vec!["parent".parse().unwrap()]),
             }),
+            created_at: None,
             is_merge: false,
             feedback: None,
             span_components: None,

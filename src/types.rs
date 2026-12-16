@@ -624,6 +624,7 @@ pub(crate) struct SpanPayload {
     pub row_id: String,
     /// `None` for row-only writes such as feedback.
     pub position: Option<SpanPosition>,
+    pub created_at: Option<DateTime<Utc>>,
     pub is_merge: bool,
     /// Set on feedback rows: their audit source, and they are never folded
     /// into other queued rows, so their provenance survives.

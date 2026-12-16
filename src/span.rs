@@ -287,6 +287,7 @@ pub struct SpanBuilder<S: SpanSubmitter> {
     default_root_type: SpanType,
     purpose: Option<String>,
     start_time_override: Option<f64>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
     environment: Option<SpanOriginEnvironment>,
     span_id_override: Option<SpanId>,
     root_span_id_override: Option<TraceId>,
@@ -310,6 +311,7 @@ impl<S: SpanSubmitter> Clone for SpanBuilder<S> {
             default_root_type: self.default_root_type.clone(),
             purpose: self.purpose.clone(),
             start_time_override: self.start_time_override,
+            created_at: self.created_at,
             environment: self.environment.clone(),
             span_id_override: self.span_id_override.clone(),
             root_span_id_override: self.root_span_id_override.clone(),
@@ -478,6 +480,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
             default_root_type: SpanType::Task,
             purpose: None,
             start_time_override: None,
+            created_at: None,
             environment,
             span_id_override: None,
             root_span_id_override: None,
@@ -489,6 +492,15 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
 
     pub fn start_time(mut self, start_time: f64) -> Self {
         self.start_time_override = Some(start_time);
+        self
+    }
+
+    /// Set the row's creation timestamp for a span recorded from historical data.
+    ///
+    /// This timestamp is used by queries over `created`. Use [Self::start_time]
+    /// to set the independent span timing metric.
+    pub fn created_at(mut self, created_at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.created_at = Some(created_at);
         self
     }
 
@@ -677,6 +689,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
                 org_name: self.org_name,
                 project_name: self.project_name,
                 start_time,
+                created_at: self.created_at,
                 span_type,
                 purpose: self.purpose,
                 name: self.name,
@@ -1245,6 +1258,7 @@ struct SpanData {
     skip_span_origin: bool,
     span_attributes_extra: HashMap<String, Value>,
     start_time: Option<f64>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
     end_time: Option<f64>,
     propagated_event: Option<Map<String, Value>>,
     dataset_record_origin: Option<crate::types::DatasetRecordOrigin>,
@@ -1314,6 +1328,7 @@ impl From<SpanData> for SpanPayload {
         Self {
             row_id: data.row_id,
             position: data.position,
+            created_at: data.created_at,
             is_merge: data.has_flushed, // First flush = false (replace), subsequent = true (merge)
             feedback: None,
             span_components: None,
