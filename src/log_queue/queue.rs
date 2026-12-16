@@ -1,6 +1,6 @@
 use super::config::LogQueueConfig;
 use super::core::{LogQueueCore, QueueSettings};
-use super::credential::{Credential, TokenProvider};
+use super::credential::Credential;
 use super::observation::DroppedRows;
 use super::submission::{QueuedItem, SubmitCommand};
 use crate::logger::LoginState;
@@ -144,18 +144,28 @@ impl LogQueue {
 
     pub(crate) fn submit_rows(
         &self,
-        token: &str,
+        credential: Credential,
         org_id: &str,
         org_name: Option<&str>,
-        rows: impl IntoIterator<Item = Map<String, Value>>,
-    ) {
-        self.submit_rows_with(
-            Credential::token_value(token.into()),
-            org_id,
-            org_name,
-            rows,
-        );
+        rows: Vec<Map<String, Value>>,
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        let commands = rows
+            .into_iter()
+            .map(|row| SubmitCommand {
+                credential: credential.clone(),
+                item: QueuedItem::Row {
+                    org_id: org_id.into(),
+                    org_name: org_name.map(str::to_owned),
+                    row,
+                },
+            })
+            .collect();
+        crate::service::global()
+            .expect("initialized service")
+            .engine
+            .submit_many(self.core.clone(), commands)
     }
+
     pub(crate) fn submit_rows_tracked(
         &self,
         token: &str,
@@ -187,46 +197,6 @@ impl LogQueue {
             .collect()
     }
 
-    pub(crate) fn submit_rows_with_provider(
-        &self,
-        provider: Arc<dyn TokenProvider>,
-        org_id: &str,
-        org_name: Option<&str>,
-        rows: impl IntoIterator<Item = Map<String, Value>>,
-    ) {
-        self.submit_rows_with(Credential::Provider(provider), org_id, org_name, rows);
-    }
-    fn submit_rows_with(
-        &self,
-        credential: Credential,
-        org_id: &str,
-        org_name: Option<&str>,
-        rows: impl IntoIterator<Item = Map<String, Value>>,
-    ) {
-        // Never run caller iterator code while holding the shared intake lock.
-        let mut rows = rows.into_iter();
-        loop {
-            let commands: Vec<_> = rows
-                .by_ref()
-                .take(1024)
-                .map(|row| SubmitCommand {
-                    credential: credential.clone(),
-                    item: QueuedItem::Row {
-                        org_id: org_id.into(),
-                        org_name: org_name.map(str::to_owned),
-                        row,
-                    },
-                })
-                .collect();
-            if commands.is_empty() {
-                break;
-            }
-            crate::service::global()
-                .expect("initialized service")
-                .engine
-                .submit_many(self.core.clone(), commands);
-        }
-    }
     pub(crate) fn account_rejected(&self, count: usize, error: crate::EnqueueError) {
         match error {
             crate::EnqueueError::Full => self.core.record_full(count),
