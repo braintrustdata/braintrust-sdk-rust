@@ -370,9 +370,16 @@ impl BraintrustClient {
                 .await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                client
-                    .update_span_internal(api_key, org_id, org_name, &exported, event, capacity)
-                    .map(|write| vec![write])
+                let payload = client.span_update_payload(org_id, org_name, &exported, event)?;
+                let credential = Credential::token_value(api_key);
+                let queue = &client.inner.queue;
+                let write = match capacity {
+                    Some(capacity) => {
+                        queue.submit_reserved(credential, payload, None, None, capacity)
+                    }
+                    None => queue.submit(credential, payload, None, None),
+                };
+                Ok(vec![write])
             })
         })
     }
@@ -393,12 +400,17 @@ impl BraintrustClient {
         if let Err(invalid) = check_update_scores(exported, &event) {
             return Err(self.reject_invalid_score(invalid).into());
         }
-        self.inner
+        let payload = self.span_update_payload(org_id.into(), None, exported, event)?;
+        let credential = Credential::token_value(token.into());
+        let queue = &self.inner.queue;
+        Ok(self
+            .inner
             .pending_auth
-            .direct(|| {
-                self.update_span_internal(token.into(), org_id.into(), None, exported, event, None)
-            })
-            .unwrap_or_else(|| Err(pending_auth::closed()))
+            .direct(|| queue.submit(credential, payload, None, None))
+            .unwrap_or_else(|| {
+                queue.account_closed(1);
+                crate::Completion::rejected(crate::EnqueueError::Closed.into())
+            }))
     }
 
     /// Report a write rejected for an invalid score to failure watches, such as
@@ -410,15 +422,13 @@ impl BraintrustClient {
         error
     }
 
-    fn update_span_internal(
+    fn span_update_payload(
         &self,
-        token: String,
         org_id: String,
         org_name: Option<String>,
         exported: &str,
         event: crate::span::SpanLog,
-        capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
-    ) -> Result<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+    ) -> Result<SpanPayload> {
         let (components, row_id) = exported_row(exported)?;
 
         // Without exported span ids the update leaves the row's trace identity alone.
@@ -464,7 +474,7 @@ impl BraintrustClient {
             event_data.apply_propagated_event(propagated_event);
         }
 
-        let payload = SpanPayload {
+        Ok(SpanPayload {
             row_id: row_id.into(),
             position,
             is_merge: true,
@@ -484,25 +494,7 @@ impl BraintrustClient {
             context: event_data.context,
             span_attributes: event_data.span_attributes,
             extra: event_data.extra,
-        };
-
-        let completion = match capacity {
-            Some(capacity) => self.inner.queue.submit_reserved(
-                Credential::token_value(token),
-                payload,
-                None,
-                None,
-                capacity,
-            ),
-            None => self
-                .inner
-                .queue
-                .submit(Credential::token_value(token), payload, None, None),
-        };
-        if let Err(error) = completion.submission() {
-            return Err(BraintrustError::Background(error.to_string()));
-        }
-        Ok(completion)
+        })
     }
 
     fn uses_login_route(&self, token: &str) -> bool {

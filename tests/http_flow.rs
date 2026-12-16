@@ -306,3 +306,64 @@ async fn raw_row_completions_distinguish_partial_admission_from_delivery() {
     assert_eq!(body["rows"].as_array().unwrap().len(), 1);
     assert_eq!(body["rows"][0]["id"], "accepted");
 }
+
+#[tokio::test]
+async fn credentialed_update_reports_full_and_closed_through_submission() {
+    use braintrust_sdk_rust::{EnqueueError, SpanComponents, SpanObjectType, WriteError};
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .api_url(server.uri())
+        .with_queue_max_size(1)
+        .with_batch_linger(Duration::from_secs(60))
+        .build_without_login()
+        .unwrap();
+    let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+    components.object_id = Some("project".into());
+    components.row_id = Some("row".parse().unwrap());
+    let exported = components.to_str();
+    let update =
+        || client.update_span_with_credentials("token", "org", &exported, SpanLog::default());
+
+    let accepted = update().unwrap();
+    assert!(accepted.submission().is_ok());
+    let full = update().unwrap();
+    assert!(matches!(
+        full.submission(),
+        Err(WriteError::Admission(EnqueueError::Full))
+    ));
+    assert!(matches!(
+        full.await,
+        Err(WriteError::Admission(EnqueueError::Full))
+    ));
+    assert_eq!(
+        client
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .delivered(),
+        1
+    );
+    accepted.await.unwrap();
+
+    let closed = update().unwrap();
+    assert!(matches!(
+        closed.submission(),
+        Err(WriteError::Admission(EnqueueError::Closed))
+    ));
+    assert!(matches!(
+        closed.await,
+        Err(WriteError::Admission(EnqueueError::Closed))
+    ));
+    assert!(matches!(
+        client.update_span_with_credentials("token", "org", "invalid", SpanLog::default()),
+        Err(BraintrustError::InvalidConfig(_))
+    ));
+}
