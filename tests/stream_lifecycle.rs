@@ -99,6 +99,31 @@ async fn exhaustion_finalizes_once_after_role_only_and_usage_only_chunks() {
 }
 
 #[tokio::test]
+async fn stream_recording_preserves_an_explicit_span_type_opt_out() {
+    let server = MockServer::start().await;
+    let client = client(&server).await;
+    let span = client
+        .span_builder_with_credentials("token", "org")
+        .project_name("test-project")
+        .span_type(None)
+        .build();
+    let chunks = stream::iter([Ok::<_, ProviderError>(
+        json!({"choices":[{"delta":{"content":"hello"}}]}),
+    )]);
+
+    wrap_stream_with_span(chunks, span, openai())
+        .collect::<Vec<_>>()
+        .await;
+    client.shutdown(Duration::from_secs(5)).await.unwrap();
+
+    let rows = rows(&server).await;
+    assert!(rows.iter().any(|row| row["metrics"]["end"].is_number()));
+    assert!(rows
+        .iter()
+        .all(|row| row["span_attributes"].get("type").is_none()));
+}
+
+#[tokio::test]
 async fn records_typed_items_with_configured_provider_and_ttft_from_span_start() {
     #[derive(serde::Serialize)]
     struct Chunk {
