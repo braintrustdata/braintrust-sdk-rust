@@ -3,8 +3,8 @@ use std::sync::Arc;
 use support::MockServer;
 
 use braintrust_sdk_rust::{
-    BraintrustClient, DeliveryError, EnqueueError, FlushError, ParentSpanInfo, SpanHandle, SpanLog,
-    WriteError,
+    BraintrustClient, DeliveryError, EnqueueError, FlushError, ParentSpanInfo, SpanBuilder,
+    SpanLog, WriteError,
 };
 use serde_json::{json, Value};
 use wiremock::{
@@ -21,11 +21,10 @@ async fn client(server: &MockServer) -> BraintrustClient {
         .await
         .unwrap()
 }
-fn span(client: &BraintrustClient) -> SpanHandle {
+fn span_builder(client: &BraintrustClient) -> SpanBuilder {
     client
         .span_builder_with_credentials("token", "org")
         .parent_info(ParentSpanInfo::project_logs("project"))
-        .build()
 }
 async fn delivery_error(
     completion: braintrust_sdk_rust::Completion<braintrust_sdk_rust::DeliveryReceipt, WriteError>,
@@ -56,7 +55,7 @@ async fn repeated_ends_share_a_retired_failure_without_replaying_or_poisoning_fr
         .mount(&server)
         .await;
     let client = client(&server).await;
-    let finished = span(&client);
+    let finished = span_builder(&client).start_time(100.0).build();
     let first = finished.end_with_time(123.0);
     let second = finished.clone().end_with_time(456.0);
     let flush = client.flush();
@@ -72,7 +71,7 @@ async fn repeated_ends_share_a_retired_failure_without_replaying_or_poisoning_fr
     assert_eq!(client.flush().await.unwrap().delivered(), 0);
     assert!(Arc::ptr_eq(&error, &delivery_error(finished.end()).await));
     assert_eq!(finished.end_time(), Some(123.0));
-    let fresh = span(&client);
+    let fresh = span_builder(&client).build();
     fresh.end().await.unwrap();
     assert_eq!(client.flush().await.unwrap().delivered(), 0);
     let weak = Arc::downgrade(&error);
@@ -104,12 +103,13 @@ async fn finishing_a_parent_does_not_finish_its_child_and_explicit_updates_remai
         .mount(&server)
         .await;
     let client = client(&server).await;
-    let parent = span(&client);
+    let parent = span_builder(&client).start_time(1.0).build();
     let context = parent.export().unwrap();
     let exported = context.to_str();
     let child = client
         .span_builder_with_credentials("token", "org")
         .parent_info(context.to_parent_span_info().unwrap())
+        .start_time(2.0)
         .build();
     parent.end_with_time(10.0).await.unwrap();
     assert_eq!(child.end_time(), None);
@@ -141,6 +141,7 @@ async fn finishing_a_parent_does_not_finish_its_child_and_explicit_updates_remai
         .collect();
     assert_eq!(bodies[1]["rows"][0]["input"], "child still active");
     assert!(bodies[1]["rows"][0]["metrics"].get("end").is_none());
+    assert_eq!(bodies[2]["rows"][0]["metrics"]["start"], 2.0);
     assert_eq!(bodies[2]["rows"][0]["metrics"]["end"], 20.0, "{bodies:?}");
     assert_eq!(bodies[3]["rows"][0]["id"], parent.row_id().as_str());
     assert_eq!(bodies[3]["rows"][0]["output"], "explicit patch");
@@ -151,7 +152,7 @@ async fn finishing_a_parent_does_not_finish_its_child_and_explicit_updates_remai
 async fn final_admission_rejection_is_visible_and_keeps_the_chosen_timestamp() {
     let server = MockServer::start().await;
     let client = client(&server).await;
-    let span = span(&client);
+    let span = span_builder(&client).start_time(100.0).build();
     client
         .shutdown(std::time::Duration::from_secs(1))
         .await
@@ -199,6 +200,7 @@ async fn named_experiment_span_keeps_its_initial_name_in_the_final_snapshot() {
         .await
         .unwrap()
         .name("original")
+        .start_time(100.0)
         .build();
     span.end_with_time(123.0).await.unwrap();
     span.log(SpanLog::builder().name("too late").build())
@@ -208,4 +210,6 @@ async fn named_experiment_span_keeps_its_initial_name_in_the_final_snapshot() {
     let request = requests.iter().find(|r| r.url.path() == "/logs3").unwrap();
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["rows"][0]["span_attributes"]["name"], "original");
+    assert_eq!(body["rows"][0]["metrics"]["start"], 100.0);
+    assert_eq!(body["rows"][0]["metrics"]["end"], 123.0);
 }
