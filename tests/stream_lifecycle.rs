@@ -190,7 +190,7 @@ async fn role_only_stream_does_not_record_time_to_first_token() {
 }
 
 #[tokio::test]
-async fn stream_exhaustion_waits_for_its_final_write_without_flushing_unrelated_work() {
+async fn provider_eof_does_not_wait_for_span_delivery() {
     use std::sync::Arc;
     struct Gate {
         entered: tokio::sync::Notify,
@@ -210,14 +210,8 @@ async fn stream_exhaustion_waits_for_its_final_write_without_flushing_unrelated_
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(0),
     });
-    let unrelated = client
-        .span_builder_with_token_provider(gate.clone(), "held-org")
-        .project_name("test-project")
-        .build()
-        .end();
-    gate.entered.notified().await;
     let span = client
-        .span_builder_with_credentials("token", "org")
+        .span_builder_with_token_provider(gate.clone(), "org")
         .project_name("test-project")
         .build();
     let mut wrapped = wrap_stream_with_span(
@@ -228,15 +222,48 @@ async fn stream_exhaustion_waits_for_its_final_write_without_flushing_unrelated_
         openai(),
     );
     assert!(matches!(wrapped.next().await, Some(Ok(_))));
-    let finished = tokio::time::timeout(Duration::from_secs(3), wrapped.next()).await;
-    gate.release.add_permits(1);
-    unrelated.await.unwrap();
-    assert!(
-        matches!(finished, Ok(None)),
-        "unrelated write must not delay stream exhaustion"
-    );
+    gate.entered.notified().await;
+    assert!(matches!(
+        futures::poll!(wrapped.next()),
+        std::task::Poll::Ready(None)
+    ));
+    assert!(matches!(
+        futures::poll!(wrapped.next()),
+        std::task::Poll::Ready(None)
+    ));
+
+    let mut delivery = wrapped.finish();
+    assert!(delivery.submission().is_ok());
+    assert!(futures::poll!(&mut delivery).is_pending());
+    gate.release.add_permits(16);
+    delivery.await.unwrap();
     assert!(rows(&server)
         .await
         .iter()
         .any(|row| row["id"] == span.row_id().as_str() && row["metrics"]["end"].is_number()));
+}
+
+#[tokio::test]
+async fn finish_reports_final_delivery_failure_after_provider_eof() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let client = client(&server).await;
+    let span = client
+        .span_builder_with_credentials("token", "org")
+        .project_name("test-project")
+        .build();
+    let mut wrapped = wrap_stream_with_span(
+        stream::empty::<Result<Value, ProviderError>>(),
+        span,
+        openai(),
+    );
+    assert!(wrapped.next().await.is_none());
+    assert!(matches!(
+        wrapped.finish().await,
+        Err(braintrust_sdk_rust::WriteError::Delivery(_))
+    ));
 }
