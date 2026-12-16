@@ -119,6 +119,7 @@ impl Feedback {
         }
         let row = |row_id: String, is_merge: bool, extra: HashMap<String, Value>| SpanPayload {
             row_id,
+            created_at: None,
             position: None,
             is_merge,
             feedback: Some(self.source),

@@ -485,6 +485,7 @@ impl BraintrustClient {
 
         let payload = SpanPayload {
             row_id: row_id.into(),
+            created_at: None,
             position,
             is_merge: true,
             feedback: None,

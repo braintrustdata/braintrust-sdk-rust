@@ -209,3 +209,40 @@ async fn named_experiment_span_keeps_its_initial_name_in_the_final_snapshot() {
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["rows"][0]["span_attributes"]["name"], "original");
 }
+
+#[tokio::test]
+async fn backfilled_span_keeps_its_creation_date_through_completion() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let client = client(&server).await;
+    let start = 1_704_067_200.0;
+    let span = client
+        .span_builder_with_credentials("token", "org")
+        .parent_info(ParentSpanInfo::project_logs("project"))
+        .created_at("2024-01-01T00:00:00Z".parse().unwrap())
+        .start_time(start)
+        .build();
+
+    span.log(SpanLog::builder().input(json!("historical work")).build())
+        .await
+        .unwrap();
+    span.end_with_time(start + 2.0).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let uploads: Vec<Value> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/logs3")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(uploads.len(), 2);
+    for body in uploads {
+        let row = &body["rows"][0];
+        assert_eq!(row["created"], "2024-01-01T00:00:00Z");
+        assert_eq!(row["metrics"]["start"], start);
+    }
+}
