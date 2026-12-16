@@ -56,6 +56,28 @@ fn api_status(error: &BraintrustError) -> Option<u16> {
 }
 
 #[tokio::test]
+async fn login_debug_redacts_the_key_and_keeps_routing_information() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/apikey/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "org_info": [{"id": "probe-org-id", "name": "probe-org-name"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = background_client(&server).await;
+    let login = promptly(client.wait_for_login()).await.unwrap();
+
+    assert_eq!(login.api_key().as_deref(), Some("test-key"));
+    let debug = format!("{login:?}");
+    assert!(!debug.contains("test-key"));
+    assert!(debug.contains("probe-org-id"));
+    assert!(debug.contains("probe-org-name"));
+    assert!(debug.contains(&server.uri()));
+}
+
+#[tokio::test]
 async fn rejected_login_reaches_every_waiter_and_pending_write_without_retrying() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
