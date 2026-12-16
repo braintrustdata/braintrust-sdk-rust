@@ -13,6 +13,32 @@ use std::{
     time::Duration,
 };
 
+pub struct GitHubRun {
+    pub id: String,
+    pub url: Option<String>,
+}
+
+impl GitHubRun {
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let nonblank = |name| {
+            get(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+
+        let id = nonblank("GITHUB_RUN_ID")?;
+        let url = nonblank("GITHUB_SERVER_URL")
+            .zip(nonblank("GITHUB_REPOSITORY"))
+            .map(|(server, repository)| {
+                format!(
+                    "{}/{repository}/actions/runs/{id}",
+                    server.trim_end_matches('/')
+                )
+            });
+        Some(Self { id, url })
+    }
+}
+
 #[derive(Clone)]
 struct Config {
     mock_url: String,
@@ -43,10 +69,25 @@ impl Proxy {
             .expect("BRAINTRUST_API_KEY is required when test trace mirroring is enabled");
         let backend_url = std::env::var("BRAINTRUST_TEST_MIRROR_API_URL")
             .unwrap_or_else(|_| "https://api.braintrust.dev".to_owned());
-        Some(Self::start(mock_url, &backend_url, &api_key, &project_id).await)
+        Some(
+            Self::start(
+                mock_url,
+                &backend_url,
+                &api_key,
+                &project_id,
+                GitHubRun::from_env(|name| std::env::var(name).ok()),
+            )
+            .await,
+        )
     }
 
-    pub async fn start(mock_url: &str, backend_url: &str, api_key: &str, project_id: &str) -> Self {
+    pub async fn start(
+        mock_url: &str,
+        backend_url: &str,
+        api_key: &str,
+        project_id: &str,
+        github_run: Option<GitHubRun>,
+    ) -> Self {
         let (uploads, receiver) = mpsc::channel();
         let backend_url = backend_url.trim_end_matches('/').to_owned();
         let api_key = api_key.to_owned();
@@ -69,6 +110,7 @@ impl Proxy {
                             &backend_url,
                             &api_key,
                             &project_id,
+                            github_run.as_ref(),
                             &mut ids,
                             &body,
                         )) {
@@ -200,6 +242,7 @@ async fn mirror(
     backend_url: &str,
     api_key: &str,
     project_id: &str,
+    github_run: Option<&GitHubRun>,
     ids: &mut HashMap<String, String>,
     body: &[u8],
 ) -> anyhow::Result<()> {
@@ -225,6 +268,26 @@ async fn mirror(
         if let Some(parents) = row.get_mut("span_parents").and_then(Value::as_array_mut) {
             for parent in parents {
                 remap_id(parent, ids);
+            }
+        }
+        if row.contains_key("comment") {
+            if let Some(target) = row
+                .get_mut("origin")
+                .and_then(|origin| origin.get_mut("id"))
+            {
+                remap_id(target, ids);
+            }
+        }
+        if let Some(run) = github_run {
+            let metadata = row.entry("metadata").or_insert(Value::Null);
+            if metadata.is_null() {
+                *metadata = Value::Object(Default::default());
+            }
+            if let Some(metadata) = metadata.as_object_mut() {
+                metadata.insert("github_run_id".into(), run.id.as_str().into());
+                if let Some(url) = &run.url {
+                    metadata.insert("github_run_url".into(), url.as_str().into());
+                }
             }
         }
     }
