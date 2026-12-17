@@ -606,3 +606,26 @@ async fn attachment_uploads_reuse_the_storage_connection_across_client_clones() 
     .await
     .expect("uploads should reuse one storage connection");
 }
+
+#[tokio::test]
+async fn insert_functions_json_preserves_slug_references_and_validation_errors() {
+    let server = MockServer::start().await;
+    let body = json!({"functions":[{"slug":"test-prompt","prompt_data":{"tool_functions":[{"type":"slug","project_id":"00000000-0000-4000-8000-000000000001","slug":"test-tool"}]}}]});
+    Mock::given(method("POST"))
+        .and(path("/insert-functions"))
+        .and(header("authorization", "Bearer test-key"))
+        .and(body_json(body.clone()))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "valid": false,
+            "results": [{"issues": [{"code": "invalid", "path": [], "message": "test error", "blocking": true}]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = client(&server)
+        .insert_functions_json(&body)
+        .await
+        .unwrap_err();
+    let validation = error.downcast_ref::<FunctionValidationError>().unwrap();
+    assert_eq!(validation.report.results[0].issues[0].message, "test error");
+}
