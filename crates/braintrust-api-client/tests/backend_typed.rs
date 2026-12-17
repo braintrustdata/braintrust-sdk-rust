@@ -606,3 +606,49 @@ async fn attachment_uploads_reuse_the_storage_connection_across_client_clones() 
     .await
     .expect("uploads should reuse one storage connection");
 }
+
+#[tokio::test]
+async fn insert_function_definitions_preserves_slug_references_and_validation_errors() {
+    let server = MockServer::start().await;
+    let project_id = "00000000-0000-4000-8000-000000000001";
+    let body = json!({"functions": [{
+        "name": "Test prompt",
+        "slug": "test-prompt",
+        "project_id": project_id,
+        "function_data": {"type": "prompt"},
+        "prompt_data": {"tool_functions": [
+            {"type": "slug", "project_id": project_id, "slug": "test-tool"},
+            {"type": "function", "id": "test-saved-tool"},
+            {"type": "global", "name": "test-global-tool"}
+        ]},
+        "environments": [{"slug": "test-env"}],
+        "description": null
+    }, {
+        "name": "Test topic map",
+        "slug": "test-topic-map",
+        "project_id": project_id,
+        "function_data": {
+            "type": "topic_map",
+            "embedding_model": "test-embedding",
+            "source_facet_function": {"type": "global", "name": "test-facet", "function_type": "facet"}
+        }
+    }]});
+    Mock::given(method("POST"))
+        .and(path("/insert-functions"))
+        .and(header("authorization", "Bearer test-key"))
+        .and(body_json(body.clone()))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "valid": false,
+            "results": [{"issues": [{"code": "invalid", "path": [], "message": "test error", "blocking": true}]}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let request: InsertFunctionsRequest<BundleFunction> = serde_json::from_value(body).unwrap();
+    let error = client(&server)
+        .insert_function_definitions(&request)
+        .await
+        .unwrap_err();
+    let validation = error.downcast_ref::<FunctionValidationError>().unwrap();
+    assert_eq!(validation.report.results[0].issues[0].message, "test error");
+}

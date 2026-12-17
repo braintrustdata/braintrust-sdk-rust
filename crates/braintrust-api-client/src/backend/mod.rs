@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod btql;
 pub mod extensions;
+mod function_insert;
 pub mod mcp;
 pub use btql::{BtqlOptions, Pagination};
 

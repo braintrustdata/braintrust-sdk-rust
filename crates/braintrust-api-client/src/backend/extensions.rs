@@ -1,4 +1,8 @@
 //! Typed operations for backend interfaces not represented completely in OpenAPI.
+pub use super::function_insert::{
+    BundleEnvironment, BundleFunction, BundleFunctionData, BundleIfExists, BundlePromptData,
+    BundleTool, BundleToolReference, BundleTopicMap,
+};
 use super::{BackendClient, HttpError, WithHeaders};
 use crate::types;
 use anyhow::Result;
@@ -374,10 +378,11 @@ impl FunctionInsert {
         }
     }
 }
+/// A batch of functions saved together.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct InsertFunctionsRequest {
-    pub functions: Vec<FunctionInsert>,
+pub struct InsertFunctionsRequest<F = FunctionInsert> {
+    pub functions: Vec<F>,
 }
 
 impl InsertFunctionsRequest {
@@ -386,6 +391,13 @@ impl InsertFunctionsRequest {
         Self { functions }
     }
 }
+impl InsertFunctionsRequest<BundleFunction> {
+    /// Construct a request that can refer to tools by their slug in the bundle.
+    pub fn from_bundle(functions: Vec<BundleFunction>) -> Self {
+        Self { functions }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct InsertedFunction {
@@ -738,6 +750,21 @@ impl BackendClient {
     pub async fn insert_functions(
         &self,
         request: &InsertFunctionsRequest,
+    ) -> Result<InsertFunctionsResponse> {
+        self.insert_functions_request(request).await
+    }
+
+    /// Insert function definitions, including references to tools in the same bundle.
+    pub async fn insert_function_definitions(
+        &self,
+        request: &InsertFunctionsRequest<BundleFunction>,
+    ) -> Result<InsertFunctionsResponse> {
+        self.insert_functions_request(request).await
+    }
+
+    async fn insert_functions_request<F: Serialize>(
+        &self,
+        request: &InsertFunctionsRequest<F>,
     ) -> Result<InsertFunctionsResponse> {
         match self.post("/insert-functions", request).await {
             Err(error)
