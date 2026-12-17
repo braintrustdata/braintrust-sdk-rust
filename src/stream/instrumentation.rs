@@ -1,7 +1,9 @@
 //! Stream polling and span lifecycle, independent of provider accumulation.
 use super::format::FormatAccumulator;
 use super::StreamRecording;
-use crate::{span::epoch_secs, Completion, DeliveryReceipt, SpanHandle, SpanLog, WriteError};
+use crate::{
+    span::epoch_secs, Completion, DeliveryReceipt, SpanHandle, SpanLog, SpanType, WriteError,
+};
 use futures::Stream;
 use serde::Serialize;
 use std::{
@@ -19,7 +21,9 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 ///
 /// Items may be raw JSON values or typed provider SDK chunks; anything that
 /// serializes to the provider's JSON shape works. `metadata.provider` is logged
-/// immediately. `time_to_first_token` is measured from the span's start, so
+/// immediately. The span is recorded as `llm` unless its builder explicitly
+/// selected a span type or opted out with `span_type(None)`.
+/// `time_to_first_token` is measured from the span's start, so
 /// start the span before sending the request. Provider errors are yielded
 /// unchanged and their message is logged as the span's error.
 ///
@@ -54,10 +58,11 @@ where
     E: fmt::Display,
 {
     drop(
-        span.log(
+        span.log_with_default_span_type(
             SpanLog::builder()
                 .metadata_entry("provider", recording.provider())
                 .build(),
+            Some(SpanType::Llm),
         ),
     );
     let started = span.start_time().unwrap_or_else(epoch_secs);

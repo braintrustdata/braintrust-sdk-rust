@@ -654,6 +654,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
                 span_parents: None,
             },
         };
+        let span_type_explicit = matches!(&self.span_type, SpanTypeChoice::Explicit(_));
         let span_type = match self.span_type {
             SpanTypeChoice::Explicit(span_type) => span_type,
             SpanTypeChoice::Default => position
@@ -691,6 +692,7 @@ impl<S: SpanSubmitter> SpanBuilder<S> {
                 start_time,
                 created_at: self.created_at,
                 span_type,
+                span_type_explicit,
                 purpose: self.purpose,
                 name: self.name,
                 dataset_record_origin: self.dataset_record_origin,
@@ -815,6 +817,14 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         &self,
         event: SpanLog,
     ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
+        self.log_with_default_span_type(event, None)
+    }
+
+    pub(crate) fn log_with_default_span_type(
+        &self,
+        event: SpanLog,
+        default_span_type: Option<SpanType>,
+    ) -> crate::Completion<crate::DeliveryReceipt, crate::WriteError> {
         let mut inner = self
             .inner
             .lock()
@@ -825,6 +835,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
         if inner.end_time.is_some() {
             tracing::warn!(row_id = %self.row_id, "ignoring mutation of a finished span");
             return crate::Completion::finished(Ok(crate::DeliveryReceipt::new()));
+        }
+        if let Some(span_type) = default_span_type.filter(|_| !inner.span_type_explicit) {
+            inner.span_type = Some(span_type);
         }
         apply_span_log_to_data(&mut inner, event);
         let payload = current_span_payload(&mut inner);
@@ -1236,6 +1249,7 @@ struct SpanData {
     project_name: Option<String>,
     name: Option<String>,
     span_type: Option<SpanType>,
+    span_type_explicit: bool,
     purpose: Option<String>,
     input: Option<Value>,
     output: Option<Value>,
