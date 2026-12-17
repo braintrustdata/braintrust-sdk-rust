@@ -644,7 +644,7 @@ async fn insert_function_definitions_preserves_slug_references_and_validation_er
         .expect(1)
         .mount(&server)
         .await;
-    let request: BundleInsertRequest = serde_json::from_value(body).unwrap();
+    let request: InsertFunctionsRequest<BundleFunction> = serde_json::from_value(body).unwrap();
     let error = client(&server)
         .insert_function_definitions(&request)
         .await

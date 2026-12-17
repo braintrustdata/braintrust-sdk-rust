@@ -3,19 +3,6 @@ use crate::types;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-/// A batch of function definitions saved together.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct BundleInsertRequest {
-    pub functions: Vec<BundleFunction>,
-}
-
-impl BundleInsertRequest {
-    pub fn new(functions: Vec<BundleFunction>) -> Self {
-        Self { functions }
-    }
-}
-
 /// The insert-time form of a function, before the backend resolves bundle references.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
