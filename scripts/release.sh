@@ -103,7 +103,7 @@ prepare() {
 }
 
 publish() {
-    local version tag previous status crate tmp remote_tag
+    local version tag previous status crate tmp
     require_clean
     version=$(current_version)
     tag="v$version"
@@ -130,11 +130,8 @@ publish() {
     else
         git tag "$tag"
     fi
-    # A matching local tag may remain after an earlier push failed.
-    remote_tag=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
-    if [[ -z "$remote_tag" ]]; then
-        git push origin "refs/tags/$tag"
-    fi
+    # Pushing even an existing tag rejects a concurrent conflicting remote tag.
+    git push origin "refs/tags/$tag"
 
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' RETURN
