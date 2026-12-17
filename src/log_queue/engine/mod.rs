@@ -252,13 +252,9 @@ impl Engine {
     pub fn submit_many(
         self: &Arc<Self>,
         core: Arc<LogQueueCore>,
-        commands: impl IntoIterator<Item = SubmitCommand>,
-    ) {
-        self.enqueue(
-            core,
-            commands.into_iter().map(|command| (command, None)),
-            None,
-        );
+        commands: Vec<SubmitCommand>,
+    ) -> Vec<Completion<DeliveryReceipt, WriteError>> {
+        self.submit_observed_many(core, commands, None, false)
     }
     /// Admit related writes, such as one feedback call's rows, together: all of
     /// them are queued or, if any would not fit its organization or the queue,
@@ -270,6 +266,15 @@ impl Engine {
         commands: Vec<SubmitCommand>,
         permit: Option<&mut PendingCapacity>,
     ) -> Vec<Completion<DeliveryReceipt, WriteError>> {
+        self.submit_observed_many(core, commands, permit, true)
+    }
+    fn submit_observed_many(
+        self: &Arc<Self>,
+        core: Arc<LogQueueCore>,
+        commands: Vec<SubmitCommand>,
+        permit: Option<&mut PendingCapacity>,
+        all_or_none: bool,
+    ) -> Vec<Completion<DeliveryReceipt, WriteError>> {
         let mut completions = Vec::with_capacity(commands.len());
         let commands: Vec<_> = commands
             .into_iter()
@@ -280,7 +285,7 @@ impl Engine {
                 (command, Some(sender))
             })
             .collect();
-        let results = self.enqueue_with(core, commands, permit, true);
+        let results = self.enqueue_with(core, commands, permit, all_or_none);
         for (completion, result) in completions.iter_mut().zip(results) {
             completion.record_issuance(result.map_err(WriteError::Admission));
         }

@@ -301,7 +301,7 @@ async fn client_update_span_without_exported_ids_leaves_trace_identity_alone() {
     components.object_id = Some("exp-id".into());
     components.row_id = Some("row-id".parse().unwrap());
     client
-        .update_span_with_credentials_tracked(
+        .update_span_with_credentials(
             "token",
             "org-id",
             &components.to_str(),

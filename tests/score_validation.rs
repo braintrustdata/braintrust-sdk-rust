@@ -234,26 +234,19 @@ async fn client_span_updates_reject_invalid_scores() {
         let update = client.update_span(&exported, invalid_log(name, value));
         assert!(update.is_err(), "rejected at issuance");
         assert_rejected(update.await.unwrap_err(), name, value);
-        let tracked = client.update_span_with_credentials_tracked(
+        let tracked = client.update_span_with_credentials(
             "token",
             "org-id",
             &exported,
             invalid_log(name, value),
         );
         assert_rejected(tracked.unwrap_err(), name, value);
-        let untracked = client.update_span_with_credentials(
-            "token",
-            "org-id",
-            &exported,
-            invalid_log(name, value),
-        );
-        assert_rejected(untracked.unwrap_err(), name, value);
     }
     client.flush().await.expect("flush");
     assert!(uploaded_rows(&server).await.is_empty());
 
     client
-        .update_span_with_credentials_tracked("token", "org-id", &exported, boundary_log())
+        .update_span_with_credentials("token", "org-id", &exported, boundary_log())
         .expect("admitted")
         .await
         .expect("delivered");
@@ -283,13 +276,6 @@ async fn client_span_updates_check_scores_the_exported_span_propagates() {
     let rejected = client.update_span(&exported, update());
     assert!(rejected.is_err(), "rejected at issuance");
     assert_rejected(rejected.await.unwrap_err(), "accuracy", 2.0);
-    assert_rejected(
-        client
-            .update_span_with_credentials_tracked("token", "org-id", &exported, update())
-            .unwrap_err(),
-        "accuracy",
-        2.0,
-    );
     assert_rejected(
         client
             .update_span_with_credentials("token", "org-id", &exported, update())

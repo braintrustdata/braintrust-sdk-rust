@@ -170,7 +170,7 @@ async fn tracked_stateless_update_reports_automatic_delivery_failure() {
     }
     .to_str();
     let completion = client
-        .update_span_with_credentials_tracked(
+        .update_span_with_credentials(
             "token",
             "org",
             &exported,
@@ -246,7 +246,7 @@ async fn a_failing_token_provider_is_retried_before_rows_are_dropped() {
         .build_without_login()
         .unwrap();
     let provider = std::sync::Arc::new(FailsOnce(Default::default()));
-    client.log_rows_with_token_provider(
+    let mut writes = client.log_rows_with_token_provider(
         provider.clone(),
         "org",
         None,
@@ -255,7 +255,115 @@ async fn a_failing_token_provider_is_retried_before_rows_are_dropped() {
             .unwrap()
             .clone()],
     );
+    assert!(writes[0].submission().is_ok());
     assert_eq!(client.flush().await.unwrap().delivered(), 1);
+    writes.pop().unwrap().await.unwrap();
     assert_eq!(client.dropped_rows().upload_failed, 0);
     assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn raw_row_completions_distinguish_partial_admission_from_delivery() {
+    use braintrust_sdk_rust::{EnqueueError, WriteError};
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .api_url(server.uri())
+        .with_queue_max_size(1)
+        .with_batch_linger(Duration::from_secs(60))
+        .build_without_login()
+        .unwrap();
+    let rows = ["accepted", "rejected"].map(|id| {
+        json!({"id": id, "project_id": "project", "log_id": "g"})
+            .as_object()
+            .unwrap()
+            .clone()
+    });
+
+    let writes = client.log_rows_with_credentials("token", "org", None, rows);
+    let [accepted, rejected]: [_; 2] = writes.try_into().unwrap();
+    assert!(accepted.submission().is_ok());
+    assert!(matches!(
+        rejected.submission(),
+        Err(WriteError::Admission(EnqueueError::Full))
+    ));
+    assert_eq!(client.flush().await.unwrap().delivered(), 1);
+    accepted.await.unwrap();
+    assert!(matches!(
+        rejected.await,
+        Err(WriteError::Admission(EnqueueError::Full))
+    ));
+    let requests = server.received_requests().await.unwrap();
+    let upload = requests.iter().find(|r| r.url.path() == "/logs3").unwrap();
+    let body: Value = serde_json::from_slice(&upload.body).unwrap();
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(body["rows"][0]["id"], "accepted");
+}
+
+#[tokio::test]
+async fn credentialed_update_reports_full_and_closed_through_submission() {
+    use braintrust_sdk_rust::{EnqueueError, SpanComponents, SpanObjectType, WriteError};
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/logs3"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = BraintrustClient::builder()
+        .api_url(server.uri())
+        .with_queue_max_size(1)
+        .with_batch_linger(Duration::from_secs(60))
+        .build_without_login()
+        .unwrap();
+    let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+    components.object_id = Some("project".into());
+    components.row_id = Some("row".parse().unwrap());
+    let exported = components.to_str();
+    let update =
+        || client.update_span_with_credentials("token", "org", &exported, SpanLog::default());
+
+    let accepted = update().unwrap();
+    assert!(accepted.submission().is_ok());
+    let full = update().unwrap();
+    assert!(matches!(
+        full.submission(),
+        Err(WriteError::Admission(EnqueueError::Full))
+    ));
+    assert!(matches!(
+        full.await,
+        Err(WriteError::Admission(EnqueueError::Full))
+    ));
+    assert_eq!(
+        client
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .delivered(),
+        1
+    );
+    accepted.await.unwrap();
+
+    let closed = update().unwrap();
+    assert!(matches!(
+        closed.submission(),
+        Err(WriteError::Admission(EnqueueError::Closed))
+    ));
+    assert!(matches!(
+        closed.await,
+        Err(WriteError::Admission(EnqueueError::Closed))
+    ));
+    assert!(matches!(
+        client.update_span_with_credentials("token", "org", "invalid", SpanLog::default()),
+        Err(BraintrustError::InvalidConfig(_))
+    ));
 }

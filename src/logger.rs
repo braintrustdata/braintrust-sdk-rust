@@ -370,39 +370,27 @@ impl BraintrustClient {
                 .await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                client
-                    .update_span_internal(api_key, org_id, org_name, &exported, event, capacity)
-                    .map(|write| vec![write])
+                let payload = client.span_update_payload(org_id, org_name, &exported, event)?;
+                let credential = Credential::token_value(api_key);
+                let queue = &client.inner.queue;
+                let write = match capacity {
+                    Some(capacity) => {
+                        queue.submit_reserved(credential, payload, None, None, capacity)
+                    }
+                    None => queue.submit(credential, payload, None, None),
+                };
+                Ok(vec![write])
             })
         })
     }
 
     /// Update an existing span using explicit credentials instead of shared login state.
     ///
-    /// This is the safe entrypoint for multi-tenant `skip_login` clients: the
-    /// supplied credentials travel with the queued row and are NOT written into
-    /// the client's shared login state.
+    /// The supplied credentials travel with the row. Validation and admission happen
+    /// before this method returns. Check the completion's submission result for
+    /// queue rejection and await it to confirm delivery. Invalid input is returned
+    /// immediately without queuing a write.
     pub fn update_span_with_credentials(
-        &self,
-        token: impl Into<String>,
-        org_id: impl Into<String>,
-        exported: &str,
-        event: crate::span::SpanLog,
-    ) -> Result<()> {
-        let token = token.into();
-        let org_id = org_id.into();
-
-        self.update_span_with_credentials_tracked(token, org_id, exported, event)
-            .map(|_| ())
-    }
-
-    /// Update an existing span and retain its eventual delivery result.
-    ///
-    /// Validation and admission are performed before this method returns. The
-    /// returned completion observes delivery even if it finishes before a flush.
-    /// An update with an invalid score returns [`BraintrustError::InvalidScore`]
-    /// and nothing from it is queued.
-    pub fn update_span_with_credentials_tracked(
         &self,
         token: impl Into<String>,
         org_id: impl Into<String>,
@@ -412,12 +400,17 @@ impl BraintrustClient {
         if let Err(invalid) = check_update_scores(exported, &event) {
             return Err(self.reject_invalid_score(invalid).into());
         }
-        self.inner
+        let payload = self.span_update_payload(org_id.into(), None, exported, event)?;
+        let credential = Credential::token_value(token.into());
+        let queue = &self.inner.queue;
+        Ok(self
+            .inner
             .pending_auth
-            .direct(|| {
-                self.update_span_internal(token.into(), org_id.into(), None, exported, event, None)
-            })
-            .unwrap_or_else(|| Err(pending_auth::closed()))
+            .direct(|| queue.submit(credential, payload, None, None))
+            .unwrap_or_else(|| {
+                queue.account_closed(1);
+                crate::Completion::rejected(crate::EnqueueError::Closed.into())
+            }))
     }
 
     /// Report a write rejected for an invalid score to failure watches, such as
@@ -429,15 +422,13 @@ impl BraintrustClient {
         error
     }
 
-    fn update_span_internal(
+    fn span_update_payload(
         &self,
-        token: String,
         org_id: String,
         org_name: Option<String>,
         exported: &str,
         event: crate::span::SpanLog,
-        capacity: Option<&mut crate::log_queue::engine::PendingCapacity>,
-    ) -> Result<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+    ) -> Result<SpanPayload> {
         let (components, row_id) = exported_row(exported)?;
 
         // Without exported span ids the update leaves the row's trace identity alone.
@@ -483,7 +474,7 @@ impl BraintrustClient {
             event_data.apply_propagated_event(propagated_event);
         }
 
-        let payload = SpanPayload {
+        Ok(SpanPayload {
             row_id: row_id.into(),
             created_at: None,
             position,
@@ -504,25 +495,7 @@ impl BraintrustClient {
             context: event_data.context,
             span_attributes: event_data.span_attributes,
             extra: event_data.extra,
-        };
-
-        let completion = match capacity {
-            Some(capacity) => self.inner.queue.submit_reserved(
-                Credential::token_value(token),
-                payload,
-                None,
-                None,
-                capacity,
-            ),
-            None => self
-                .inner
-                .queue
-                .submit(Credential::token_value(token), payload, None, None),
-        };
-        if let Err(error) = completion.submission() {
-            return Err(BraintrustError::Background(error.to_string()));
-        }
-        Ok(completion)
+        })
     }
 
     fn uses_login_route(&self, token: &str) -> bool {
@@ -918,58 +891,71 @@ impl BraintrustClient {
     /// `token`/`org_id` pairs are never sent in the same request. `org_name`, when
     /// set, is sent as the `x-bt-org-name` header.
     ///
-    /// Returns immediately; the background worker batches and uploads the rows. Use
-    /// [`BraintrustClient::flush`] to wait for delivery and
-    /// [`BraintrustClient::dropped_rows`] to observe rows that were discarded.
+    /// Returns one completion per input row, in input order. Admission is
+    /// attempted before returning, and may succeed for only part of the input.
+    /// Check each completion's submission result for rejection, or await it to
+    /// confirm delivery. Dropping the completions leaves accepted rows queued.
     pub fn log_rows_with_credentials(
         &self,
         token: &str,
         org_id: &str,
         org_name: Option<&str>,
         rows: impl IntoIterator<Item = Map<String, Value>>,
-    ) {
-        self.submit_row_chunks(rows, |rows| {
-            self.inner.queue.submit_rows(token, org_id, org_name, rows);
-        });
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        self.submit_row_chunks(
+            Credential::token_value(token.into()),
+            org_id,
+            org_name,
+            rows,
+        )
     }
 
     /// Queue caller-built rows for upload to `/logs3`, fetching the token from
     /// `provider` when they are sent.
     ///
-    /// Behaves like [`BraintrustClient::log_rows_with_credentials`], except that the
-    /// token is requested when the rows are uploaded rather than when they are
-    /// queued, so rows that wait in the queue still go out with a current token.
-    /// Rows are batched together only if they share the provider `Arc` and
-    /// `org_id`. See [`TokenProvider`] for how the provider is called.
+    /// Returns one completion per input row, in input order, as in
+    /// [`Self::log_rows_with_credentials`]. Rows are batched together only if
+    /// they share the provider `Arc` and `org_id`. See [`TokenProvider`].
     pub fn log_rows_with_token_provider(
         &self,
         provider: Arc<dyn TokenProvider>,
         org_id: &str,
         org_name: Option<&str>,
         rows: impl IntoIterator<Item = Map<String, Value>>,
-    ) {
-        self.submit_row_chunks(rows, |rows| {
-            self.inner
-                .queue
-                .submit_rows_with_provider(provider.clone(), org_id, org_name, rows);
-        });
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
+        self.submit_row_chunks(Credential::Provider(provider), org_id, org_name, rows)
     }
 
     fn submit_row_chunks(
         &self,
+        credential: Credential,
+        org_id: &str,
+        org_name: Option<&str>,
         rows: impl IntoIterator<Item = Map<String, Value>>,
-        mut submit: impl FnMut(Vec<Map<String, Value>>),
-    ) {
+    ) -> Vec<crate::Completion<crate::DeliveryReceipt, crate::WriteError>> {
         let mut rows = rows.into_iter().fuse();
+        let mut completions = Vec::new();
         loop {
             // Run arbitrary caller iterator code outside the admission lock.
             let chunk: Vec<_> = rows.by_ref().take(64).collect();
             let count = chunk.len();
             if count == 0 {
-                break;
+                return completions;
             }
-            if self.inner.pending_auth.direct(|| submit(chunk)).is_none() {
-                self.inner.queue.account_closed(count);
+            match self.inner.pending_auth.direct(|| {
+                self.inner
+                    .queue
+                    .submit_rows(credential.clone(), org_id, org_name, chunk)
+            }) {
+                Some(chunk) => completions.extend(chunk),
+                None => {
+                    self.inner.queue.account_closed(count);
+                    completions.extend(
+                        (0..count).map(|_| {
+                            crate::Completion::rejected(crate::EnqueueError::Closed.into())
+                        }),
+                    );
+                }
             }
         }
     }

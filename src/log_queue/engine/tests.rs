@@ -409,7 +409,7 @@ fn global_limits_include_buffered_scopes_and_reject_only_incoming_rows() {
     let b = queue();
     engine.submit_many(
         a.core.clone(),
-        [SubmitCommand::test_row("a1"), SubmitCommand::test_row("a2")],
+        vec![SubmitCommand::test_row("a1"), SubmitCommand::test_row("a2")],
     );
     engine.submit(b.core.clone(), SubmitCommand::test_row("b"));
     assert_eq!(engine.intake.lock().unwrap().records.len(), 2);
@@ -570,7 +570,7 @@ fn a_dropped_job_requeues_unsettled_rows_ahead_of_later_ones() {
     let a = queue();
     engine.submit_many(
         a.core.clone(),
-        [
+        vec![
             SubmitCommand::test_row("delivered"),
             SubmitCommand::test_row("in-flight"),
             SubmitCommand::test_row("unsent"),
