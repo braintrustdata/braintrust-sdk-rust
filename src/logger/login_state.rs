@@ -11,7 +11,6 @@ pub struct LoginState {
     inner: Arc<std::sync::OnceLock<LoginStateInner>>,
 }
 
-#[derive(Debug, Clone)]
 struct LoginStateInner {
     api_key: String,
     org_id: String,
@@ -82,12 +81,16 @@ impl LoginState {
 
 impl std::fmt::Debug for LoginState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.inner.get() {
-            Some(inner) => f.debug_struct("LoginState").field("inner", inner).finish(),
-            None => f
-                .debug_struct("LoginState")
-                .field("inner", &"<not logged in>")
-                .finish(),
+        let mut debug = f.debug_struct("LoginState");
+        debug.field("is_logged_in", &self.is_logged_in());
+        if let Some(inner) = self.inner.get() {
+            debug
+                .field("api_key", &"<redacted>")
+                .field("org_id", &inner.org_id)
+                .field("org_name", &inner.org_name)
+                .field("api_url", &inner.api_url)
+                .field("app_url", &inner.app_url);
         }
+        debug.finish()
     }
 }
