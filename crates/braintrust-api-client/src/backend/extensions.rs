@@ -1,4 +1,8 @@
 //! Typed operations for backend interfaces not represented completely in OpenAPI.
+pub use super::function_insert::{
+    BundleEnvironment, BundleFunction, BundleFunctionData, BundleIfExists, BundleInsertRequest,
+    BundlePromptData, BundleTool, BundleToolReference, BundleTopicMap,
+};
 use super::{BackendClient, HttpError, WithHeaders};
 use crate::types;
 use anyhow::Result;
@@ -745,7 +749,7 @@ impl BackendClient {
     /// Insert function definitions, including references to tools in the same bundle.
     pub async fn insert_function_definitions(
         &self,
-        request: &types::InsertFunctionsRequest,
+        request: &BundleInsertRequest,
     ) -> Result<InsertFunctionsResponse> {
         self.insert_functions_request(request).await
     }

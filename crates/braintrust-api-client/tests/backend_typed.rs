@@ -610,7 +610,29 @@ async fn attachment_uploads_reuse_the_storage_connection_across_client_clones() 
 #[tokio::test]
 async fn insert_function_definitions_preserves_slug_references_and_validation_errors() {
     let server = MockServer::start().await;
-    let body = json!({"functions":[{"name":"Test prompt","project_id":"00000000-0000-4000-8000-000000000001","slug":"test-prompt","function_data":{"type":"prompt"},"prompt_data":{"tool_functions":[{"type":"slug","project_id":"00000000-0000-4000-8000-000000000001","slug":"test-tool"}]}}]});
+    let project_id = "00000000-0000-4000-8000-000000000001";
+    let body = json!({"functions": [{
+        "name": "Test prompt",
+        "slug": "test-prompt",
+        "project_id": project_id,
+        "function_data": {"type": "prompt"},
+        "prompt_data": {"tool_functions": [
+            {"type": "slug", "project_id": project_id, "slug": "test-tool"},
+            {"type": "function", "id": "test-saved-tool"},
+            {"type": "global", "name": "test-global-tool"}
+        ]},
+        "environments": [{"slug": "test-env"}],
+        "description": null
+    }, {
+        "name": "Test topic map",
+        "slug": "test-topic-map",
+        "project_id": project_id,
+        "function_data": {
+            "type": "topic_map",
+            "embedding_model": "test-embedding",
+            "source_facet_function": {"type": "global", "name": "test-facet", "function_type": "facet"}
+        }
+    }]});
     Mock::given(method("POST"))
         .and(path("/insert-functions"))
         .and(header("authorization", "Bearer test-key"))
@@ -622,7 +644,7 @@ async fn insert_function_definitions_preserves_slug_references_and_validation_er
         .expect(1)
         .mount(&server)
         .await;
-    let request: types::InsertFunctionsRequest = serde_json::from_value(body).unwrap();
+    let request: BundleInsertRequest = serde_json::from_value(body).unwrap();
     let error = client(&server)
         .insert_function_definitions(&request)
         .await

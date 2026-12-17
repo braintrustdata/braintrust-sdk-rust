@@ -4,9 +4,7 @@ output_dir = "src/generated"
 module_name = "api_types"
 non_exhaustive_models = true
 non_exhaustive_enums = true
-# The bundle upload request follows the backend functionInputDefinitionSchema
-# in api-ts/src/function_validation.ts. Keep it out of the public spec.
-overlays = ["openapi-client.overlay.yaml", "insert-functions.overlay.json"]
+overlays = ["openapi-client.overlay.yaml"]
 
 [generator.builders]
 enabled = true
