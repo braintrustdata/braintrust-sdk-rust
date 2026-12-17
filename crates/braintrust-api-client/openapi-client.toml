@@ -1,10 +1,12 @@
 [generator]
-spec_path = "https://raw.githubusercontent.com/braintrustdata/braintrust-openapi/3816abf3664f873e367fb7c771eb8dcb7192f527/openapi/spec.json"
+spec_path = "https://raw.githubusercontent.com/braintrustdata/braintrust-openapi/6edf845c7b0800f75176278f00ed019c8045e6bf/openapi/spec.json"
 output_dir = "src/generated"
 module_name = "api_types"
 non_exhaustive_models = true
 non_exhaustive_enums = true
-overlays = ["openapi-client.overlay.yaml"]
+# The bundle upload request follows the backend functionInputDefinitionSchema
+# in api-ts/src/function_validation.ts. Keep it out of the public spec.
+overlays = ["openapi-client.overlay.yaml", "insert-functions.overlay.json"]
 
 [generator.builders]
 enabled = true
