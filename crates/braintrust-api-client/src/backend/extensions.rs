@@ -742,9 +742,11 @@ impl BackendClient {
         self.insert_functions_request(request).await
     }
 
-    /// Insert function definitions without converting them through the generated
-    /// model, which may lag behind the definitions accepted by the backend.
-    pub async fn insert_functions_json(&self, request: &Value) -> Result<InsertFunctionsResponse> {
+    /// Insert function definitions, including references to tools in the same bundle.
+    pub async fn insert_function_definitions(
+        &self,
+        request: &types::InsertFunctionsRequest,
+    ) -> Result<InsertFunctionsResponse> {
         self.insert_functions_request(request).await
     }
 
