@@ -221,7 +221,9 @@ calls passed through as streamed), usage metrics, `time_to_first_token` measured
 from the span's start, `metadata.model` and `metadata.provider`. Items can be raw
 JSON values or typed SDK chunks that implement `Serialize`; a provider error's
 `Display` message becomes the span's error. Start the span before sending the
-request.
+request. Provider EOF is returned as soon as the final span is queued. Call
+`stream.finish().await` to confirm delivery separately, or drain the client
+before process exit.
 
 ```rust,no_run
 use braintrust_sdk_rust::{wrap_stream_with_span, SpanHandle, StreamRecording};

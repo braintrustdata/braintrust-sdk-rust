@@ -6,7 +6,6 @@ use futures::Stream;
 use serde::Serialize;
 use std::{
     fmt,
-    future::Future,
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -24,9 +23,9 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// start the span before sending the request. Provider errors are yielded
 /// unchanged and their message is logged as the span's error.
 ///
-/// Exhaustion waits for final delivery. Dropping early submits the partial
-/// output and final span immediately; drain the client before exiting to
-/// observe delivery.
+/// Provider exhaustion submits the final span and returns immediately.
+/// Call [`RecordedStream::finish`] to observe its delivery. Dropping the
+/// stream early submits the partial output and final span.
 ///
 /// ```no_run
 /// use braintrust_sdk_rust::{wrap_stream_with_span, SpanHandle, StreamRecording};
@@ -71,8 +70,7 @@ where
             last_update: Instant::now(),
             ttft: false,
         },
-        finalizing: None,
-        done: false,
+        delivery: None,
     }
 }
 
@@ -155,15 +153,31 @@ impl Drop for Recorder {
 pub struct RecordedStream<S> {
     inner: Pin<Box<S>>,
     recorder: Recorder,
-    finalizing: Option<Completion<DeliveryReceipt, WriteError>>,
-    done: bool,
+    delivery: Option<Completion<DeliveryReceipt, WriteError>>,
 }
 
 impl<S> fmt::Debug for RecordedStream<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordedStream")
-            .field("done", &self.done)
+            .field("finished", &self.delivery.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl<S> RecordedStream<S> {
+    /// Stop reading the provider stream and observe the final span write.
+    ///
+    /// If the provider already reached EOF, this returns the completion for the
+    /// write submitted at EOF. Otherwise it submits the partial output and ends
+    /// the span immediately. Await the completion to confirm delivery or use
+    /// [`Completion::submission`] to check admission.
+    pub fn finish(mut self) -> Completion<DeliveryReceipt, WriteError> {
+        // The recorder owns a span until finish() consumes it and stores the
+        // returned completion in delivery.
+        self.delivery
+            .take()
+            .or_else(|| self.recorder.finish())
+            .expect("a recorded stream owns its span or its delivery completion")
     }
 }
 
@@ -177,33 +191,22 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.done {
+        if this.delivery.is_some() {
             return Poll::Ready(None);
         }
-        if this.finalizing.is_none() {
-            match this.inner.as_mut().poll_next(cx) {
-                Poll::Ready(Some(item)) => {
-                    match &item {
-                        Ok(value) => this.recorder.push(value),
-                        Err(error) => this.recorder.fail(error),
-                    }
-                    return Poll::Ready(Some(item));
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                match &item {
+                    Ok(value) => this.recorder.push(value),
+                    Err(error) => this.recorder.fail(error),
                 }
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => this.finalizing = this.recorder.finish(),
+                Poll::Ready(Some(item))
+            }
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                this.delivery = this.recorder.finish();
+                Poll::Ready(None)
             }
         }
-        if let Some(future) = &mut this.finalizing {
-            match Pin::new(future).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    tracing::warn!(%error, "Failed to deliver final stream span")
-                }
-                Poll::Ready(Ok(_)) => {}
-            }
-        }
-        this.finalizing = None;
-        this.done = true;
-        Poll::Ready(None)
     }
 }
