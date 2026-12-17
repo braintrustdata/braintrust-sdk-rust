@@ -43,7 +43,6 @@ async fn clients_share_the_configured_request_limit() {
             let client = BraintrustClient::builder()
                 .api_url(server.uri())
                 .app_url(server.uri())
-                .checked_delivery(true)
                 .build_without_login()
                 .unwrap();
             client.log_rows_with_credentials(

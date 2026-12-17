@@ -42,12 +42,11 @@ pub use delivery::{
 pub use error::{BraintrustError, HttpError, Result};
 pub use experiments::{
     BaseExperimentInfo, ExperimentBuilderError, ExperimentLogOptions, ExperimentSummary,
-    ExportedExperiment, GitMetadataCollect, GitMetadataField, GitMetadataSettings, MetricSummary,
-    ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
+    ExportedExperiment, MetricSummary, ProjectMetadata, RepoInfo, RepoInfoBuilder, ScoreSummary,
 };
 pub use feedback::{Feedback, FeedbackBuilder, FeedbackSource};
 pub use ids::{InvalidId, RowId, SpanId, TraceId};
-pub use log_queue::{DroppedRows, LogQueueConfig, TokenError, TokenFuture, TokenProvider};
+pub use log_queue::{DroppedRows, TokenError, TokenFuture, TokenProvider};
 pub use logger::{
     BraintrustClient, BraintrustClientBuilder, LoginState, DEFAULT_API_URL, DEFAULT_APP_URL,
 };

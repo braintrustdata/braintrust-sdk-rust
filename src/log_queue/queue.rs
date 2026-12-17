@@ -16,11 +16,10 @@ pub struct LogQueue {
 }
 
 impl LogQueue {
-    pub fn new(
+    pub(crate) fn new(
         config: LogQueueConfig,
         login_state: LoginState,
         client: crate::http::SharedHttp,
-        _worker_queue_size: usize,
         api_url: Url,
         app_url: Url,
     ) -> Self {

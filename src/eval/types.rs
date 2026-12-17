@@ -224,7 +224,7 @@ impl<I, O, E> EvalSummary<I, O, E> {
     /// Statistics are listed in the order their score names first appear in
     /// `results`. Skipped scores are not counted, so a name whose scores were
     /// all skipped has no statistics.
-    pub fn compute_stats(results: &[EvalResult<I, O, E>]) -> Vec<ScoreStats> {
+    pub(crate) fn compute_stats(results: &[EvalResult<I, O, E>]) -> Vec<ScoreStats> {
         let mut order: Vec<(String, Vec<f64>)> = Vec::new();
         let mut index = std::collections::HashMap::new();
         for score in results.iter().flat_map(|result| &result.scores) {

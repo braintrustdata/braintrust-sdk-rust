@@ -227,7 +227,6 @@ async fn queued_overflow_retries_the_reference_without_reuploading_or_leaking_cr
         .blocking_login(true)
         .app_url(app.uri())
         .api_url(api.uri())
-        .checked_delivery(true)
         .build()
         .await
         .unwrap();

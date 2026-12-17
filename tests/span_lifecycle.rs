@@ -822,7 +822,6 @@ async fn clients_share_project_resolution_within_an_organization() {
         BraintrustClient::builder()
             .app_url(server.uri())
             .api_url(server.uri())
-            .checked_delivery(true)
             .build_without_login()
             .unwrap()
     };

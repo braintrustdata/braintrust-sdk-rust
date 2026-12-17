@@ -141,6 +141,9 @@ pub(crate) fn credential_digest(token: &str) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault};
     BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(token)
 }
+// Target capacity for each shared resolution cache. Active entries may exceed it.
+const RESOLUTION_CACHE_CAPACITY: usize = 256;
+
 /// Project IDs belong to an organization, not to whichever token resolved them,
 /// so rotating credentials reuse earlier registrations.
 #[derive(Hash, PartialEq, Eq)]
@@ -156,7 +159,7 @@ pub(crate) fn project(
 ) -> impl Deref<Target = OnceCell<String>> + use<> {
     static PROJECTS: OnceLock<Cache<ProjectKey, String>> = OnceLock::new();
     PROJECTS
-        .get_or_init(|| Cache::new(crate::service::config().max_cached_resolutions))
+        .get_or_init(|| Cache::new(RESOLUTION_CACHE_CAPACITY))
         .entry(ProjectKey {
             app_url: app_url.to_owned(),
             org,
@@ -167,7 +170,7 @@ pub(crate) fn project(
 pub(crate) fn capabilities(endpoint: &str) -> impl Deref<Target = OnceCell<Option<usize>>> + use<> {
     static CAPABILITIES: OnceLock<Cache<String, Option<usize>>> = OnceLock::new();
     CAPABILITIES
-        .get_or_init(|| Cache::new(crate::service::config().max_cached_resolutions))
+        .get_or_init(|| Cache::new(RESOLUTION_CACHE_CAPACITY))
         .entry(endpoint.trim_end_matches('/').to_owned())
 }
 

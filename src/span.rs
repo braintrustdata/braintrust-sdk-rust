@@ -1056,13 +1056,6 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .end_time
     }
 
-    /// Kept for compatibility: delivery is continuous, so logged span data is
-    /// already on its way and there is nothing to trigger. Use
-    /// [`Self::flush`] to wait for delivery.
-    pub fn trigger_flush(&self) -> crate::Completion<(), crate::BraintrustError> {
-        crate::Completion::finished(Ok(()))
-    }
-
     /// Export the span as SpanComponents for passing to other systems or SDKs.
     /// This creates a serializable representation that can be used as a parent span
     /// in another context (e.g., across service boundaries via HTTP headers).

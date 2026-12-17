@@ -1086,13 +1086,6 @@ impl BraintrustClient {
             crate::operation::submit(pending_auth::join(barrier, pending))
         }
     }
-
-    /// Kept for compatibility: delivery is continuous, so accepted rows are
-    /// already on their way and there is nothing to trigger. Use
-    /// [`Self::flush`] to wait for delivery.
-    pub fn trigger_flush(&self) -> crate::Completion<(), BraintrustError> {
-        crate::Completion::finished(Ok(()))
-    }
 }
 
 #[async_trait::async_trait]
@@ -1542,13 +1535,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builder_capacity_is_enforced_even_with_the_legacy_unbounded_setting() {
+    async fn builder_queue_capacity_is_enforced() {
         let client = BraintrustClient::builder()
             .app_url("https://example.com")
             .api_url("https://example.com")
             .skip_login(true)
             .with_queue_max_size(1)
-            .enforce_queue_size_limit(false)
             .build()
             .await
             .expect("client");
@@ -2228,7 +2220,6 @@ mod tests {
             .app_url(server.uri())
             .api_url(server.uri())
             .skip_login(true)
-            .checked_delivery(true)
             .build()
             .await
             .expect("client");
@@ -2326,7 +2317,6 @@ mod tests {
             .await;
         let client = BraintrustClient::builder()
             .api_url(server.uri())
-            .checked_delivery(true)
             .build_without_login()
             .unwrap();
         let state = Arc::new(State {
@@ -2696,7 +2686,6 @@ mod tests {
             BraintrustClient::builder()
                 .app_url(server.uri())
                 .api_url(server.uri())
-                .checked_delivery(true)
                 .build_without_login()
                 .unwrap()
         };

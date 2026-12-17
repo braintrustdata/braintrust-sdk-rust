@@ -10,7 +10,6 @@ use url::Url;
 
 // Covers both quick API calls and slower log uploads.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_QUEUE_SIZE: usize = 256;
 /// Legacy name for `BRAINTRUST_PROJECT`, read from the environment only.
 const LEGACY_PROJECT: &str = "BRAINTRUST_DEFAULT_PROJECT";
 
@@ -60,7 +59,6 @@ pub struct BraintrustClientBuilder {
     org_name: Option<String>,
     default_project: Option<String>,
     ca_bundle: Option<CaBundleConfig>,
-    queue_size: usize,
     blocking_login: bool,
     skip_login: bool,
     /// Maximum items per HTTP batch.
@@ -68,11 +66,8 @@ pub struct BraintrustClientBuilder {
     /// Maximum bytes per HTTP batch.
     batch_max_bytes: Option<usize>,
     batch_linger: Option<std::time::Duration>,
-    /// Maximum queue capacity (None = unlimited).
+    /// Override the default capacity for retained rows.
     queue_max_size: Option<usize>,
-    /// Whether the queue should enforce `queue_max_size`.
-    enforce_queue_size_limit: bool,
-    checked_delivery: bool,
     environment: Option<SpanOriginEnvironment>,
     span_origin: Option<SpanOrigin>,
     user_agent: Option<String>,
@@ -105,15 +100,12 @@ impl BraintrustClientBuilder {
             org_name: None,
             default_project: None,
             ca_bundle: CaBundleConfig::from_environment(),
-            queue_size: DEFAULT_QUEUE_SIZE,
             blocking_login: false,
             skip_login: false,
             batch_max_items: None,
             batch_max_bytes: None,
             batch_linger: None,
             queue_max_size: None,
-            enforce_queue_size_limit: true,
-            checked_delivery: false,
             environment: None,
             span_origin: None,
             user_agent: None,
@@ -160,7 +152,7 @@ impl BraintrustClientBuilder {
     }
 
     /// Set the maximum bytes per HTTP batch.
-    /// Default: 6 MB (or `BRAINTRUST_MAX_REQUEST_SIZE` env var).
+    /// Default: 3 MiB, or half of `BRAINTRUST_MAX_REQUEST_SIZE` when set.
     pub fn with_batch_max_bytes(mut self, max_bytes: usize) -> Self {
         self.batch_max_bytes = Some(max_bytes);
         self
@@ -171,21 +163,6 @@ impl BraintrustClientBuilder {
     /// Default: 15,000 (or `BRAINTRUST_QUEUE_DROP_EXCEEDING_MAXSIZE` env var).
     pub fn with_queue_max_size(mut self, max_size: usize) -> Self {
         self.queue_max_size = Some(max_size);
-        self
-    }
-
-    /// Legacy compatibility setting. Delivery admission is always bounded by
-    /// `with_queue_max_size`, including in-flight writes. This value is ignored.
-    pub fn enforce_queue_size_limit(mut self, enforce: bool) -> Self {
-        self.enforce_queue_size_limit = enforce;
-        self
-    }
-
-    /// Legacy compatibility setting. Delivery is always automatic and flush
-    /// reports failures in covered active work. This value is ignored. Await a
-    /// write completion to observe that write's result independently of flush.
-    pub fn checked_delivery(mut self, checked: bool) -> Self {
-        self.checked_delivery = checked;
         self
     }
 
@@ -225,14 +202,6 @@ impl BraintrustClientBuilder {
     /// This overrides `BRAINTRUST_CUSTOM_CA_BUNDLE`.
     pub fn custom_ca_bundle_pem(mut self, pem: impl AsRef<[u8]>) -> Self {
         self.ca_bundle = Some(CaBundleConfig::from_pem(pem, "custom CA bundle"));
-        self
-    }
-
-    /// Legacy worker command capacity, retained for source compatibility.
-    /// The shared service coalesces wakeups. Use `with_queue_max_size` or
-    /// [`crate::ServiceConfig`] to limit retained rows.
-    pub fn queue_size(mut self, size: usize) -> Self {
-        self.queue_size = size;
         self
     }
 
@@ -371,8 +340,6 @@ impl BraintrustClientBuilder {
             .maybe_batch_max_bytes(self.batch_max_bytes)
             .maybe_batch_linger(self.batch_linger)
             .maybe_queue_max_size(self.queue_max_size)
-            .enforce_queue_size_limit(self.enforce_queue_size_limit)
-            .checked_delivery(self.checked_delivery)
             .build();
 
         // This queue facade carries routing and observation state. Intake and
@@ -381,7 +348,6 @@ impl BraintrustClientBuilder {
             log_config,
             login_state.clone(),
             http_client,
-            self.queue_size,
             api_url,
             app_url,
         );

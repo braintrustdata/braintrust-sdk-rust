@@ -218,7 +218,7 @@ impl StreamMetadata {
     }
 
     /// Convert to a serde_json Map for logging.
-    pub fn to_map(&self) -> Option<serde_json::Map<String, Value>> {
+    pub(crate) fn to_map(&self) -> Option<serde_json::Map<String, Value>> {
         if self.is_empty() {
             return None;
         }

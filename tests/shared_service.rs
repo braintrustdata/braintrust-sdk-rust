@@ -22,7 +22,6 @@ fn client(server: &MockServer) -> BraintrustClient {
     BraintrustClient::builder()
         .app_url(server.uri())
         .api_url(server.uri())
-        .checked_delivery(true)
         .build_without_login()
         .unwrap()
 }
@@ -78,7 +77,6 @@ async fn delivery_survives_the_constructing_runtime() {
             BraintrustClient::builder()
                 .api_url(&endpoint)
                 .app_url(&endpoint)
-                .checked_delivery(true)
                 .skip_login(true)
                 .build()
                 .await
@@ -282,7 +280,6 @@ async fn retry_sleep_releases_capacity_for_healthy_orgs() {
         .api_url(server.uri())
         .app_url(server.uri())
         .with_batch_max_items(1)
-        .checked_delivery(true)
         .build_without_login()
         .unwrap();
     // A different org must be able to send while this one retries.
@@ -364,7 +361,6 @@ async fn org_selection_uses_discovered_endpoints_without_retargeting_existing_wo
         .app_url(app.uri())
         .org_name("a")
         .blocking_login(true)
-        .checked_delivery(true)
         .build()
         .await
         .unwrap();

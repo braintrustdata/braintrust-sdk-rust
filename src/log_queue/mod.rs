@@ -13,7 +13,7 @@ mod row_key;
 mod submission;
 
 // Public API exports
-pub use config::LogQueueConfig;
+pub(crate) use config::LogQueueConfig;
 pub(crate) use credential::Credential;
 pub use credential::{TokenError, TokenFuture, TokenProvider};
 pub use observation::DroppedRows;

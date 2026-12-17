@@ -3,10 +3,9 @@ use crate::log_queue::{Credential, LogQueue, LogQueueConfig};
 use crate::LoginState;
 fn queue() -> LogQueue {
     LogQueue::new(
-        LogQueueConfig::builder().sync_flush(true).build(),
+        LogQueueConfig::default(),
         LoginState::new(),
         crate::http::build_http_client(std::time::Duration::from_secs(1), None, None).unwrap(),
-        32,
         "http://localhost".parse().unwrap(),
         "http://localhost".parse().unwrap(),
     )
@@ -46,14 +45,9 @@ fn accepting_work_freezes_routing_before_later_login_discovery() {
 }
 fn http_queue(server: &wiremock::MockServer, max_items: usize) -> LogQueue {
     LogQueue::new(
-        LogQueueConfig::builder()
-            .sync_flush(true)
-            .checked_delivery(true)
-            .batch_max_items(max_items)
-            .build(),
+        LogQueueConfig::builder().batch_max_items(max_items).build(),
         LoginState::new(),
         crate::http::build_http_client(std::time::Duration::from_secs(30), None, None).unwrap(),
-        32,
         server.uri().parse().unwrap(),
         server.uri().parse().unwrap(),
     )
@@ -704,14 +698,9 @@ async fn upload_timeout_preserves_the_original_error_for_flush_and_write() {
         .mount(&server)
         .await;
     let queue = LogQueue::new(
-        LogQueueConfig::builder()
-            .sync_flush(true)
-            .checked_delivery(true)
-            .num_retries(0)
-            .build(),
+        LogQueueConfig::builder().num_retries(0).build(),
         LoginState::new(),
         crate::http::build_http_client(std::time::Duration::from_millis(100), None, None).unwrap(),
-        32,
         server.uri().parse().unwrap(),
         server.uri().parse().unwrap(),
     );
@@ -1120,13 +1109,10 @@ async fn a_linger_ended_early_stops_its_timer() {
     let engine = Arc::new(Engine::new(ServiceConfig::default()));
     let queue = LogQueue::new(
         LogQueueConfig::builder()
-            .sync_flush(true)
-            .checked_delivery(true)
             .batch_linger(std::time::Duration::from_secs(60))
             .build(),
         LoginState::new(),
         crate::http::build_http_client(std::time::Duration::from_secs(30), None, None).unwrap(),
-        32,
         server.uri().parse().unwrap(),
         server.uri().parse().unwrap(),
     );

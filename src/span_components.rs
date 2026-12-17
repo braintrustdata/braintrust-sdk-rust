@@ -98,7 +98,8 @@ struct ProjectLogsMetadataArgs {
 ///
 /// The exported string, and each ID's [`as_str`](SpanId::as_str) value, are
 /// safe to persist. Parsing a persisted value yields an equal ID, and later SDK
-/// versions keep reading the V3 and V4 encodings.
+/// versions keep reading the V3 and V4 encodings. Use [`Self::new`] to build
+/// a reference and set the fields you need. More fields may be added over time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SpanComponents {
@@ -816,6 +817,16 @@ mod tests {
         let decoded = SpanComponents::parse(&components.to_str()).unwrap();
         assert_eq!(decoded.span_id, components.span_id);
         assert_eq!(decoded.root_span_id, components.root_span_id);
+    }
+
+    #[test]
+    fn v4_parse_accepts_an_unknown_optional_field() {
+        let mut bytes = vec![ENCODING_VERSION_V4, SpanObjectType::ProjectLogs as u8, 0];
+        bytes.extend_from_slice(br#"{"object_id":"project","future_field":{"value":1}}"#);
+
+        let decoded = SpanComponents::parse(&BASE64.encode(bytes)).unwrap();
+        assert_eq!(decoded.object_type, SpanObjectType::ProjectLogs);
+        assert_eq!(decoded.object_id.as_deref(), Some("project"));
     }
 
     #[test]

@@ -11,7 +11,6 @@ pub(crate) const DEFAULT_BATCH_MAX_BYTES: usize = 3 * 1024 * 1024; // 3MB (half 
 // When BRAINTRUST_NUM_RETRIES=N is set, both SDKs produce N+1 total attempts
 // (TypeScript does `numTries = env + 1`; Rust loops `0..=num_retries`).
 const DEFAULT_NUM_RETRIES: usize = 2;
-const DEFAULT_MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
 
 fn default_queue_max_size() -> usize {
     crate::api::env_config::var("BRAINTRUST_QUEUE_DROP_EXCEEDING_MAXSIZE")
@@ -60,37 +59,6 @@ fn default_num_retries() -> usize {
         .unwrap_or(DEFAULT_NUM_RETRIES)
 }
 
-fn default_flush_chunk_size() -> usize {
-    if crate::api::env_config::var("BRAINTRUST_LOG_FLUSH_CHUNK_SIZE").is_some() {
-        tracing::warn!(
-            "BRAINTRUST_LOG_FLUSH_CHUNK_SIZE is deprecated and has no effect. \
-             Use BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS to bound upload concurrency."
-        );
-    }
-    0
-}
-
-fn default_max_concurrent_log_requests() -> usize {
-    if let Some(s) = crate::api::env_config::var("BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS") {
-        match s.parse::<usize>() {
-            Ok(v) if v > 0 => return v,
-            _ => tracing::warn!(
-                value = %s,
-                "BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS must be a positive integer, using default ({})",
-                DEFAULT_MAX_CONCURRENT_LOG_REQUESTS
-            ),
-        }
-    }
-    DEFAULT_MAX_CONCURRENT_LOG_REQUESTS
-}
-
-fn default_sync_flush() -> bool {
-    matches!(
-        crate::api::env_config::var("BRAINTRUST_SYNC_FLUSH").as_deref(),
-        Some("1") | Some("true") | Some("yes")
-    )
-}
-
 fn default_failed_publish_payloads_dir() -> Option<PathBuf> {
     crate::api::env_config::var("BRAINTRUST_FAILED_PUBLISH_PAYLOADS_DIR").map(PathBuf::from)
 }
@@ -99,21 +67,9 @@ fn default_all_publish_payloads_dir() -> Option<PathBuf> {
     crate::api::env_config::var("BRAINTRUST_ALL_PUBLISH_PAYLOADS_DIR").map(PathBuf::from)
 }
 
-/// Configuration for the log queue and pipeline workers.
-///
-/// Defaults are loaded from environment variables, matching the TypeScript SDK's
-/// behavior. Use the builder to override individual fields:
-///
-/// ```
-/// use braintrust_sdk_rust::LogQueueConfig;
-///
-/// let config = LogQueueConfig::builder()
-///     .batch_max_items(50)
-///     .num_retries(5)
-///     .build();
-/// ```
+/// Configuration for the internal log queue and delivery workers.
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LogQueueConfig {
+pub(crate) struct LogQueueConfig {
     /// Max queue size (BRAINTRUST_QUEUE_DROP_EXCEEDING_MAXSIZE, default: 15000)
     #[builder(default = default_queue_max_size())]
     queue_max_size: usize,
@@ -126,7 +82,7 @@ pub struct LogQueueConfig {
     #[builder(default = default_batch_max_items())]
     batch_max_items: usize,
 
-    /// Max bytes per batch (BRAINTRUST_MAX_REQUEST_SIZE / 2, default: 3MB)
+    /// Max bytes per batch (BRAINTRUST_MAX_REQUEST_SIZE / 2, default: 3 MiB)
     #[builder(default = default_batch_max_bytes())]
     batch_max_bytes: usize,
 
@@ -143,36 +99,11 @@ pub struct LogQueueConfig {
     #[builder(default = default_num_retries())]
     num_retries: usize,
 
-    /// Legacy compatibility value. Delivery is always automatic; ignored.
-    #[builder(default = default_sync_flush())]
-    sync_flush: bool,
-
-    /// Legacy compatibility value. Flush reports covered active failures and
-    /// delivery remains automatic; ignored.
-    #[builder(default = false)]
-    checked_delivery: bool,
-
-    /// Deprecated and ignored, matching the TypeScript SDK. Flushes now batch every
-    /// drained row and bound upload concurrency with `max_concurrent_log_requests`.
-    #[builder(default = default_flush_chunk_size())]
-    flush_chunk_size: usize,
-
-    /// Legacy concurrency configuration snapshot, retained for compatibility.
-    /// The shared service reads `BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS` once at
-    /// initialization. Use [`crate::ServiceConfig`] for explicit process-wide limits.
-    #[builder(default = default_max_concurrent_log_requests())]
-    max_concurrent_log_requests: usize,
-
     /// Debug: save failed payloads (BRAINTRUST_FAILED_PUBLISH_PAYLOADS_DIR)
     failed_publish_payloads_dir: Option<PathBuf>,
 
     /// Debug: save all payloads (BRAINTRUST_ALL_PUBLISH_PAYLOADS_DIR)
     all_publish_payloads_dir: Option<PathBuf>,
-
-    /// Legacy compatibility value. Admission is always bounded by queue_max_size,
-    /// including in-flight work; ignored.
-    #[builder(default = true)]
-    enforce_queue_size_limit: bool,
 }
 
 impl Default for LogQueueConfig {
@@ -206,23 +137,6 @@ impl LogQueueConfig {
         self.num_retries
     }
 
-    pub fn sync_flush(&self) -> bool {
-        self.sync_flush
-    }
-
-    pub fn checked_delivery(&self) -> bool {
-        self.checked_delivery
-    }
-
-    #[deprecated(note = "has no effect; use `max_concurrent_log_requests`")]
-    pub fn flush_chunk_size(&self) -> usize {
-        self.flush_chunk_size
-    }
-
-    pub fn max_concurrent_log_requests(&self) -> usize {
-        self.max_concurrent_log_requests.max(1)
-    }
-
     pub fn failed_publish_payloads_dir(&self) -> Option<PathBuf> {
         self.failed_publish_payloads_dir
             .clone()
@@ -233,10 +147,6 @@ impl LogQueueConfig {
         self.all_publish_payloads_dir
             .clone()
             .or_else(default_all_publish_payloads_dir)
-    }
-
-    pub fn enforce_queue_size_limit(&self) -> bool {
-        self.enforce_queue_size_limit
     }
 }
 
@@ -251,30 +161,6 @@ mod tests {
         assert_eq!(config.batch_max_items(), DEFAULT_BATCH_MAX_ITEMS);
         assert_eq!(config.batch_max_bytes(), DEFAULT_BATCH_MAX_BYTES);
         assert_eq!(config.num_retries(), DEFAULT_NUM_RETRIES);
-        assert!(!config.sync_flush());
-        assert!(config.enforce_queue_size_limit());
-        if std::env::var("BRAINTRUST_MAX_CONCURRENT_LOG_REQUESTS").is_err() {
-            assert_eq!(
-                config.max_concurrent_log_requests(),
-                DEFAULT_MAX_CONCURRENT_LOG_REQUESTS
-            );
-        }
-    }
-
-    #[test]
-    fn test_max_concurrent_log_requests_is_at_least_one() {
-        let config = LogQueueConfig::builder()
-            .max_concurrent_log_requests(0)
-            .build();
-        assert_eq!(config.max_concurrent_log_requests(), 1);
-    }
-
-    #[test]
-    fn test_enforce_queue_size_limit_can_be_enabled() {
-        let config = LogQueueConfig::builder()
-            .enforce_queue_size_limit(true)
-            .build();
-        assert!(config.enforce_queue_size_limit());
     }
 
     #[test]
@@ -283,33 +169,11 @@ mod tests {
             .queue_max_size(5000)
             .batch_max_items(50)
             .num_retries(5)
-            .sync_flush(true)
             .build();
 
         assert_eq!(config.queue_max_size(), 5000);
         assert_eq!(config.batch_max_items(), 50);
         assert_eq!(config.num_retries(), 5);
-        assert!(config.sync_flush());
-    }
-
-    #[test]
-    fn test_sync_flush_env_var_accepts_truthy_strings() {
-        for truthy in &["1", "true", "yes"] {
-            unsafe { std::env::set_var("BRAINTRUST_SYNC_FLUSH", truthy) };
-            assert!(
-                default_sync_flush(),
-                "BRAINTRUST_SYNC_FLUSH={truthy} should enable sync flush"
-            );
-        }
-        for falsy in &["0", "false", "no", ""] {
-            unsafe { std::env::set_var("BRAINTRUST_SYNC_FLUSH", falsy) };
-            assert!(
-                !default_sync_flush(),
-                "BRAINTRUST_SYNC_FLUSH={falsy} should not enable sync flush"
-            );
-        }
-        unsafe { std::env::remove_var("BRAINTRUST_SYNC_FLUSH") };
-        assert!(!default_sync_flush(), "unset should not enable sync flush");
     }
 
     #[test]
