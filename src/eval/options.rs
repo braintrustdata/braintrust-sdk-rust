@@ -34,18 +34,31 @@ pub struct EvalOpts<I, O, E = O> {
     pub(crate) quiet: bool,
     /// Explicit reporter; overrides the default terminal output.
     pub(crate) reporter: Option<Box<dyn super::EvalReporter<I, O, E>>>,
+    /// Ordered reporters that replace the default terminal reporter.
+    pub(crate) reporters: Option<Vec<Box<dyn super::EvalReporter<I, O, E>>>>,
 }
 
 impl<I, O, E> EvalOpts<I, O, E> {
     /// Set run-owned output, overriding the default reporter.
     pub fn with_reporter(mut self, reporter: impl super::EvalReporter<I, O, E> + 'static) -> Self {
+        self.reporters = None;
         self.reporter = Some(Box::new(reporter));
+        self
+    }
+
+    /// Replace the default terminal reporter with an ordered list of reporters.
+    ///
+    /// An empty list suppresses terminal reporting. A reporter that fails is
+    /// disabled without affecting the evaluation or other reporters.
+    pub fn with_reporters(mut self, reporters: Vec<Box<dyn super::EvalReporter<I, O, E>>>) -> Self {
+        self.reporter = None;
+        self.reporters = Some(reporters);
         self
     }
 
     pub(crate) fn take_reporter(&mut self) -> Box<dyn super::EvalReporter<I, O, E>> {
         self.reporter.take().unwrap_or_else(|| {
-            if self.quiet {
+            if self.quiet || self.reporters.is_some() {
                 Box::new(super::SilentReporter)
             } else {
                 Box::new(super::TerminalReporter::default())

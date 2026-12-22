@@ -33,6 +33,9 @@ pub enum ReportStage {
 /// the final summary is in source order. `finished` also receives partial summaries
 /// after source or recording failures.
 ///
+/// With `EvalOpts::with_reporters`, errors and panics disable the reporter without
+/// affecting the result. The legacy `EvalOpts::with_reporter` API behaves as follows.
+///
 /// The first returned error disables this reporter for the rest of the run.
 /// Computation and recording continue; the completion reports a `Reporting`
 /// failure with the computed summary in `EvalRunError::partial`. Reporter panics
@@ -40,6 +43,11 @@ pub enum ReportStage {
 ///
 /// `E` is the expected value's type, which defaults to the output type.
 pub trait EvalReporter<I, O, E = O>: Send {
+    /// Name used in diagnostics for reporters registered with `with_reporters`.
+    fn name(&self) -> &str {
+        std::any::type_name::<Self>()
+    }
+
     fn started(&mut self, _name: &str) -> Result<(), ReportError> {
         Ok(())
     }
@@ -204,5 +212,54 @@ impl<'a, I, O, E> ReporterSession<'a, I, O, E> {
             self.observe(outcome, ReportStage::Finished, None);
         }
         self.failure.take()
+    }
+}
+
+/// Ordered observers with their own failure policy. The executor owns this
+/// list and calls it serially, even when cases complete concurrently.
+pub(crate) struct IsolatedReporters<I, O, E> {
+    reporters: Vec<Box<dyn EvalReporter<I, O, E>>>,
+}
+
+impl<I, O, E> IsolatedReporters<I, O, E> {
+    pub fn new(reporters: Vec<Box<dyn EvalReporter<I, O, E>>>) -> Self {
+        Self { reporters }
+    }
+
+    fn dispatch(
+        &mut self,
+        stage: ReportStage,
+        call: impl Fn(&mut dyn EvalReporter<I, O, E>) -> Result<(), ReportError>,
+    ) {
+        self.reporters.retain_mut(|reporter| {
+            let mut name = "unnamed reporter".to_owned();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                name = reporter.name().to_owned();
+                call(reporter.as_mut())
+            }))
+            .unwrap_or_else(|panic| Err(super::blocking::panicked(panic).into()));
+
+            match outcome {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(reporter = %name, ?stage, %error, "eval reporter disabled");
+                    false
+                }
+            }
+        });
+    }
+
+    pub fn started(&mut self, name: &str) {
+        self.dispatch(ReportStage::Started, |reporter| reporter.started(name));
+    }
+
+    pub fn case_finished(&mut self, index: usize, result: &EvalResult<I, O, E>) {
+        self.dispatch(ReportStage::CaseFinished, |reporter| {
+            reporter.case_finished(index, result)
+        });
+    }
+
+    pub fn finished(&mut self, summary: &EvalSummary<I, O, E>) {
+        self.dispatch(ReportStage::Finished, |reporter| reporter.finished(summary));
     }
 }

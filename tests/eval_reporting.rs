@@ -129,6 +129,83 @@ fn reporting_errors_disable_output_without_stopping_cases_or_losing_results() {
     }
 }
 #[test]
+fn reporter_list_keeps_registration_order_and_isolates_failures() {
+    struct Observer {
+        name: &'static str,
+        events: Arc<Mutex<Vec<(&'static str, ReportStage)>>>,
+    }
+
+    impl EvalReporter<usize, usize> for Observer {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn started(&mut self, _: &str) -> Result<(), ReportError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.name, ReportStage::Started));
+            Ok(())
+        }
+
+        fn case_finished(
+            &mut self,
+            _: usize,
+            _: &EvalResult<usize, usize>,
+        ) -> Result<(), ReportError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.name, ReportStage::CaseFinished));
+            if self.name == "first" {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed output").into());
+            }
+            Ok(())
+        }
+
+        fn finished(&mut self, _: &EvalSummary<usize, usize>) -> Result<(), ReportError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.name, ReportStage::Finished));
+            Ok(())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reporters: Vec<Box<dyn EvalReporter<usize, usize>>> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            Box::new(Observer {
+                name,
+                events: events.clone(),
+            }) as _
+        })
+        .collect();
+    let summary =
+        futures::executor::block_on(run(options(calls.clone()).with_reporters(reporters)))
+            .expect("reporter failure should not fail the eval");
+
+    assert_eq!(summary.successful_cases(), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    use ReportStage::{CaseFinished, Finished, Started};
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            ("first", Started),
+            ("second", Started),
+            ("first", CaseFinished),
+            ("second", CaseFinished),
+            ("second", CaseFinished),
+            ("second", CaseFinished),
+            ("second", CaseFinished),
+            ("second", Finished),
+        ],
+    );
+}
+
+#[test]
 fn custom_local_reporter_needs_no_serialization_clone_debug_or_sync() {
     support::use_dedicated_runtime();
     struct Input(usize);

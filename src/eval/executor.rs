@@ -9,7 +9,10 @@ use super::{
     case_runner::CaseRunner, Case, EvalDefinition, EvalOpts, EvalResult, EvalRunError,
     EvalRunFailure, EvalSummary,
 };
-use super::{reporter::ReporterSession, EvalReporter};
+use super::{
+    reporter::{IsolatedReporters, ReporterSession},
+    EvalReporter,
+};
 use crate::{BraintrustError, Result, SpanHandle};
 
 /// An invocation owns its source and options; only the definition is shared.
@@ -19,6 +22,7 @@ pub(crate) struct EvalPlan<I, O, E> {
     definition: EvalDefinition<I, O, E>,
     /// No limit when unset: every case starts as soon as the source yields it.
     concurrency: Option<usize>,
+    reporters: IsolatedReporters<I, O, E>,
 }
 impl<I, O, E> EvalPlan<I, O, E> {
     pub fn new(opts: EvalOpts<I, O, E>) -> std::result::Result<Self, super::EvalConfigError> {
@@ -28,6 +32,7 @@ impl<I, O, E> EvalPlan<I, O, E> {
             source: opts.source,
             definition: opts.definition,
             concurrency: opts.max_concurrency,
+            reporters: IsolatedReporters::new(opts.reporters.unwrap_or_default()),
         })
     }
 }
@@ -90,7 +95,7 @@ struct CaseOutcome<I, O, E> {
 pub(crate) struct EvalExecutor;
 impl EvalExecutor {
     pub async fn run<I, O, E>(
-        plan: EvalPlan<I, O, E>,
+        mut plan: EvalPlan<I, O, E>,
         mut recorder: Option<&mut dyn EvalRecorder<I, O, E>>,
         reporter: &mut dyn EvalReporter<I, O, E>,
     ) -> std::result::Result<EvalSummary<I, O, E>, EvalRunError<I, O, E>>
@@ -101,6 +106,7 @@ impl EvalExecutor {
     {
         let mut reporter = ReporterSession::new(reporter);
         reporter.started(&plan.name);
+        plan.reporters.started(&plan.name);
 
         let mut results = Vec::new();
         let mut failures = Vec::new();
@@ -148,6 +154,7 @@ impl EvalExecutor {
                                 &mut results,
                                 &mut failures,
                                 &mut reporter,
+                                &mut plan.reporters,
                             );
                             if !failures.is_empty() {
                                 break Ok(None);
@@ -182,7 +189,14 @@ impl EvalExecutor {
             });
             if plan.concurrency.is_some_and(|limit| pending.len() >= limit) {
                 if let Some((index, outcome)) = pending.next().await {
-                    Self::collect(index, outcome, &mut results, &mut failures, &mut reporter);
+                    Self::collect(
+                        index,
+                        outcome,
+                        &mut results,
+                        &mut failures,
+                        &mut reporter,
+                        &mut plan.reporters,
+                    );
                 }
                 if !failures.is_empty() {
                     break;
@@ -191,7 +205,14 @@ impl EvalExecutor {
         }
         // Stop reading after failure, but finish all cases already accepted.
         while let Some((index, outcome)) = pending.next().await {
-            Self::collect(index, outcome, &mut results, &mut failures, &mut reporter);
+            Self::collect(
+                index,
+                outcome,
+                &mut results,
+                &mut failures,
+                &mut reporter,
+                &mut plan.reporters,
+            );
         }
         if let Some(recorder) = recorder {
             failures.extend(recorder.finish().await.into_iter().map(|source| {
@@ -221,6 +242,7 @@ impl EvalExecutor {
         if let Some(failure) = reporter.finished(&summary) {
             failures.push(failure);
         }
+        plan.reporters.finished(&summary);
         if failures.is_empty() {
             Ok(summary)
         } else {
@@ -267,6 +289,7 @@ impl EvalExecutor {
         results: &mut Vec<(usize, EvalResult<I, O, E>)>,
         failures: &mut Vec<EvalRunFailure>,
         reporter: &mut ReporterSession<'_, I, O, E>,
+        reporters: &mut IsolatedReporters<I, O, E>,
     ) {
         failures.extend(
             outcome
@@ -278,6 +301,7 @@ impl EvalExecutor {
                 }),
         );
         reporter.case_finished(index, &outcome.result);
+        reporters.case_finished(index, &outcome.result);
         results.push((index, outcome.result));
     }
 }
