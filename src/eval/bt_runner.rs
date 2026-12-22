@@ -367,6 +367,9 @@ impl BtEvalRunner {
     /// results, and queued/later evaluations are skipped. Otherwise failures mark
     /// `all_passed()` false and the session continues, as with the CLI protocol.
     /// Admission/configuration errors are still reported synchronously on the token.
+    ///
+    /// SSE and JSONL modes use the runner's output reporter in place of any
+    /// configured reporters, leaving stdout available for the runner's protocol.
     pub fn eval<I, O, E>(
         &mut self,
         project: &str,
@@ -396,6 +399,9 @@ impl BtEvalRunner {
         // Set once the start event is queued, so a run that never publishes
         // still closes its SSE entry.
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if self.sse.is_some() || self.config.jsonl {
+            opts.reporters = None;
+        }
         let reporter: RunReporter<I, O, E> = if let Some(sse) = &self.sse {
             Box::new(SseReporter {
                 sse: sse.clone(),
