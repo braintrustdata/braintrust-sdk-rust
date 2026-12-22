@@ -114,8 +114,18 @@ async fn sse_protocol_is_the_only_reporter_and_case_failures_update_cli_status()
     let sse = SseWriter::new(Box::new(output.clone())).unwrap();
     let mut runner = local_reported_runner(local_config(false), sse);
     assert!(runner.client.is_none());
-    runner.eval("project", local_options(false)).await.unwrap();
+    struct Observed(Arc<std::sync::atomic::AtomicBool>);
+    impl EvalReporter<usize, usize> for Observed {
+        fn started(&mut self, _: &str) -> Result<(), ReportError> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opts = local_options(false).with_reporters(vec![Box::new(Observed(called.clone()))]);
+    runner.eval("project", opts).await.unwrap();
     runner.eval("project", local_options(true)).await.unwrap();
+    assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
     assert!(!runner.all_passed());
     assert!(!runner.finish().await.unwrap());
     let bytes = output.0.lock().unwrap();

@@ -129,6 +129,149 @@ fn reporting_errors_disable_output_without_stopping_cases_or_losing_results() {
     }
 }
 #[test]
+fn reporter_list_keeps_registration_order_and_isolates_failures() {
+    struct Observer {
+        name: &'static str,
+        events: Arc<Mutex<Vec<(&'static str, ReportStage)>>>,
+    }
+
+    impl EvalReporter<usize, usize> for Observer {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn started(&mut self, _: &str) -> Result<(), ReportError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.name, ReportStage::Started));
+            Ok(())
+        }
+
+        fn case_finished(
+            &mut self,
+            _: usize,
+            _: &EvalResult<usize, usize>,
+        ) -> Result<(), ReportError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.name, ReportStage::CaseFinished));
+            if self.name == "first" {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed output").into());
+            }
+            Ok(())
+        }
+
+        fn finished(&mut self, _: &EvalSummary<usize, usize>) -> Result<(), ReportError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((self.name, ReportStage::Finished));
+            Ok(())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reporters: Vec<Box<dyn EvalReporter<usize, usize>>> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            Box::new(Observer {
+                name,
+                events: events.clone(),
+            }) as _
+        })
+        .collect();
+    let summary =
+        futures::executor::block_on(run(options(calls.clone()).with_reporters(reporters)))
+            .expect("reporter failure should not fail the eval");
+
+    assert_eq!(summary.successful_cases(), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    use ReportStage::{CaseFinished, Finished, Started};
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            ("first", Started),
+            ("second", Started),
+            ("first", CaseFinished),
+            ("second", CaseFinished),
+            ("second", CaseFinished),
+            ("second", CaseFinished),
+            ("second", CaseFinished),
+            ("second", Finished),
+        ],
+    );
+}
+
+#[test]
+fn reporter_panics_leave_other_reporters_and_results_available() {
+    struct PanickingReporter {
+        when: Option<ReportStage>,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl PanickingReporter {
+        fn observe(&self, stage: Option<ReportStage>) {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(self.when, stage, "reporter panic");
+        }
+    }
+
+    impl EvalReporter<usize, usize> for PanickingReporter {
+        fn name(&self) -> &str {
+            self.observe(None);
+            "panicking reporter"
+        }
+
+        fn started(&mut self, _: &str) -> Result<(), ReportError> {
+            self.observe(Some(ReportStage::Started));
+            Ok(())
+        }
+
+        fn case_finished(
+            &mut self,
+            _: usize,
+            _: &EvalResult<usize, usize>,
+        ) -> Result<(), ReportError> {
+            self.observe(Some(ReportStage::CaseFinished));
+            Ok(())
+        }
+
+        fn finished(&mut self, _: &EvalSummary<usize, usize>) -> Result<(), ReportError> {
+            self.observe(Some(ReportStage::Finished));
+            Ok(())
+        }
+    }
+
+    for (when, expected_attempts) in [
+        (None, 1),
+        (Some(ReportStage::Started), 2),
+        (Some(ReportStage::CaseFinished), 4),
+        (Some(ReportStage::Finished), 12),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let output = Buffer::default();
+        let options = options(Arc::new(AtomicUsize::new(0))).with_reporters(vec![
+            Box::new(PanickingReporter {
+                when,
+                attempts: attempts.clone(),
+            }),
+            Box::new(JsonlReporter::new(output.clone())),
+        ]);
+
+        let summary = futures::executor::block_on(run(options))
+            .expect("reporter panic should not fail the eval");
+        assert_eq!(summary.successful_cases(), 4);
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        let reported: serde_json::Value =
+            serde_json::from_slice(&output.0.lock().unwrap()).expect("later reporter's summary");
+        assert_eq!(reported["successful_cases"], 4);
+    }
+}
+
+#[test]
 fn custom_local_reporter_needs_no_serialization_clone_debug_or_sync() {
     support::use_dedicated_runtime();
     struct Input(usize);
@@ -378,7 +521,8 @@ fn cli_output_child() {
                 )
                 .name(name.into())
                 .quiet(false)
-                .build();
+                .build()
+                .with_reporters(vec![Box::new(TerminalReporter::default())]);
             runner.eval("project", opts).await.unwrap();
         }
         assert!(runner.finish().await.unwrap());

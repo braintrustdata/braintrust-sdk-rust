@@ -71,7 +71,7 @@ where
         .map_err(panicked)?
 }
 
-fn panicked(payload: Box<dyn std::any::Any + Send>) -> anyhow::Error {
+pub(crate) fn panicked(payload: Box<dyn std::any::Any + Send>) -> anyhow::Error {
     let message = payload
         .downcast_ref::<&str>()
         .copied()
