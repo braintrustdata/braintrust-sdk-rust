@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use super::{source::CaseSource, EvalConfigError, EvalDefinition};
+use super::{source::CaseSource, submission::RunReporter, EvalConfigError, EvalDefinition};
 
 /// Options for running an evaluation
 #[derive(bon::Builder)]
@@ -35,7 +35,7 @@ pub struct EvalOpts<I, O, E = O> {
     /// Explicit reporter; overrides the default terminal output.
     pub(crate) reporter: Option<Box<dyn super::EvalReporter<I, O, E>>>,
     /// Ordered reporters that replace the default terminal reporter.
-    pub(crate) reporters: Option<Vec<Box<dyn super::EvalReporter<I, O, E>>>>,
+    pub(crate) reporters: Option<Vec<RunReporter<I, O, E>>>,
 }
 
 impl<I, O, E> EvalOpts<I, O, E> {

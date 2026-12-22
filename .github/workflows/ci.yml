@@ -44,6 +44,12 @@ jobs:
       - name: Resolve dependencies for the declared minimum Rust version
         run: cargo generate-lockfile
 
+      # Tokio 1.55's optional parking_lot dependency requires Rust 1.95.
+      # Actix enables it in the workspace tests.
+      - name: Resolve Tokio for the minimum-version tests
+        if: matrix.toolchain == '1.88.0'
+        run: cargo update -p tokio --precise 1.54.2
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
