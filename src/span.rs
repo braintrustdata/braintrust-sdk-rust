@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::ids::{RowId, SpanId, TraceId};
 use crate::internal::write_outcome::WriteOutcome;
 use crate::log_queue::Credential;
-use crate::span_components::SpanComponents;
+use crate::span_components::{project_logs_identifier, SpanComponents};
 use crate::types::{
     accepts_custom_span_attribute, ParentSpanInfo, ParentSpanRepr, SpanAttributes, SpanEventData,
     SpanObjectType, SpanPayload, SpanPosition, SpanType,
@@ -911,6 +911,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
     /// value that a later `log` sets wins over the feedback's, even if the
     /// feedback is still waiting. Feedback that fails leaves the span
     /// unchanged. Use [`flush`](Self::flush) to wait for delivery.
+    ///
+    /// Ingest keys do not support feedback: the SDK warns once and drops it,
+    /// leaving the span unchanged.
     pub fn log_feedback(
         &self,
         feedback: crate::Feedback,
@@ -918,6 +921,9 @@ impl<S: SpanSubmitter> SpanHandle<S> {
     where
         S: 'static,
     {
+        if self.credential.ingest_key().is_some() {
+            return crate::feedback::drop_unsupported();
+        }
         if let Err(error) = feedback.validate() {
             if let crate::BraintrustError::InvalidScore(invalid) = &error {
                 self.submitter
@@ -1077,6 +1083,10 @@ impl<S: SpanSubmitter> SpanHandle<S> {
     /// propagated_event data that should flow to child spans. Its
     /// [`to_str`](SpanComponents::to_str) form is readable by the other
     /// Braintrust SDKs.
+    ///
+    /// The export of a span logged with an ingest key has a null project, because
+    /// only the key determines it. Its children continue the trace in the project
+    /// of whoever logs them.
     pub fn export(&self) -> Result<SpanComponents> {
         let inner = self
             .inner
@@ -1084,9 +1094,11 @@ impl<S: SpanSubmitter> SpanHandle<S> {
             .expect("span mutex should not be poisoned");
 
         // Determine object_type and object_id from parent_info if available,
-        // otherwise default to ProjectLogs
+        // otherwise default to ProjectLogs. An ingest key overrides them all.
+        let uses_ingest_key = self.credential.ingest_key().is_some();
+        let parent = self.parent_info.as_ref().filter(|_| !uses_ingest_key);
         let (object_type, object_id, inherited_compute_object_metadata_args) =
-            match self.parent_info.as_ref().map(ParentSpanInfo::repr) {
+            match parent.map(ParentSpanInfo::repr) {
                 Some(ParentSpanRepr::Experiment { object_id }) => {
                     (SpanObjectType::Experiment, Some(object_id.clone()), None)
                 }
@@ -1112,17 +1124,31 @@ impl<S: SpanSubmitter> SpanHandle<S> {
                 _ => (SpanObjectType::ProjectLogs, None, None),
             };
 
-        let compute_object_metadata_args = if object_id.is_none() {
-            inherited_compute_object_metadata_args.or_else(|| {
-                inner.project_name.as_ref().map(|project_name| {
-                    let mut args = Map::new();
-                    args.insert(
-                        "project_name".to_string(),
-                        Value::String(project_name.clone()),
-                    );
-                    args
+        let compute_object_metadata_args = if uses_ingest_key {
+            // The other SDKs reject an export with neither an object ID nor these
+            // arguments, so name the project as null instead of leaving it out.
+            Some(Map::from_iter([
+                ("project_name".to_string(), Value::Null),
+                ("project_id".to_string(), Value::Null),
+            ]))
+        } else if object_id.is_none() {
+            // A parent logged with an ingest key names no project, so this span is
+            // in its own.
+            inherited_compute_object_metadata_args
+                .filter(|args| {
+                    object_type != SpanObjectType::ProjectLogs
+                        || project_logs_identifier(None, Some(args)).is_some()
                 })
-            })
+                .or_else(|| {
+                    inner.project_name.as_ref().map(|project_name| {
+                        let mut args = Map::new();
+                        args.insert(
+                            "project_name".to_string(),
+                            Value::String(project_name.clone()),
+                        );
+                        args
+                    })
+                })
         } else {
             inherited_compute_object_metadata_args
         };

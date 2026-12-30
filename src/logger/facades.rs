@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 impl BraintrustClient {
     /// Select a project without creating a worker, HTTP pool, or network request.
+    ///
+    /// Logs written with an ingest key ignore the name and go to the key's project.
     pub fn project(&self, name: impl Into<String>) -> crate::Project {
         let name = name.into();
         let client = self.derive_scope(
@@ -26,9 +28,7 @@ impl BraintrustClient {
         let name = name.into();
         crate::operation::submit(async move {
             let state = client.wait_for_login().await?;
-            let state_key = state
-                .api_key()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
+            let (state_key, ..) = state.organization()?;
             let login_state = LoginState::new();
             let mut client = client.derive_scope(
                 client.inner.queue.rebind(login_state.clone()),
@@ -51,15 +51,11 @@ impl BraintrustClient {
         let client = self.clone();
         crate::operation::submit(async move {
             let state = client.wait_for_login().await?;
-            let (Some(api_key), Some(org_id)) = (state.api_key(), state.org_id()) else {
-                return Err(BraintrustError::InvalidConfig("Not logged in".into()));
-            };
+            let (api_key, org_id, org_name) = state.organization()?;
             // The credentials builder already applies this facade's default project.
-            let mut builder = client.experiment_builder_with_credentials(api_key, org_id);
-            if let Some(name) = state.org_name() {
-                builder = builder.org_name(name);
-            }
-            Ok(builder)
+            Ok(client
+                .experiment_builder_with_credentials(api_key, org_id)
+                .org_name(org_name))
         })
     }
 }

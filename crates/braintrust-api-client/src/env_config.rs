@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::{fmt, fs, io};
 
 pub const API_KEY: &str = "BRAINTRUST_API_KEY";
+/// Read from the process environment only, never from `.env.braintrust`.
+pub const INGEST_KEY: &str = "BRAINTRUST_INGEST_KEY";
 pub const API_URL: &str = "BRAINTRUST_API_URL";
 pub const APP_URL: &str = "BRAINTRUST_APP_URL";
 pub const ORG_NAME: &str = "BRAINTRUST_ORG_NAME";

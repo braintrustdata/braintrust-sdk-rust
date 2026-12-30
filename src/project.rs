@@ -98,6 +98,8 @@ impl Project {
     /// or nothing to record is rejected when this is called, and nothing from
     /// it is queued. Otherwise the completion resolves once all of its rows
     /// are admitted together.
+    ///
+    /// Ingest keys do not support feedback: the client warns once and drops it.
     pub fn log_feedback(
         &self,
         id: &crate::RowId,

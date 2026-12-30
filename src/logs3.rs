@@ -1,7 +1,9 @@
 use crate::error::{BraintrustError, Result};
 use crate::http::{api_client, build_http_client, CaBundleConfig};
 use crate::internal::ingest::{EncodedBatch, EncodedRow};
+use crate::internal::ingest_key;
 use crate::internal::upload::{UploadCoordinator, UploadPolicy};
+use crate::log_queue::Credential;
 use reqwest::Url;
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -24,6 +26,7 @@ pub struct Logs3BatchUploader {
     org_name: Option<String>,
     org_id: Option<String>,
     max_request_size_override: Option<usize>,
+    credential: Credential,
 }
 
 impl std::fmt::Debug for Logs3BatchUploader {
@@ -37,6 +40,9 @@ impl std::fmt::Debug for Logs3BatchUploader {
 }
 
 impl Logs3BatchUploader {
+    /// Create an uploader. If `api_key` is an ingest key, rows go to its URL and
+    /// project, and `api_url` and `org_name` are ignored; see
+    /// [`BraintrustClientBuilder::ingest_key`](crate::BraintrustClientBuilder::ingest_key).
     pub fn new(
         api_url: impl AsRef<str>,
         api_key: impl Into<String>,
@@ -74,17 +80,29 @@ impl Logs3BatchUploader {
         ca_bundle: Option<CaBundleConfig>,
     ) -> Result<Self> {
         let runtime = crate::runtime::handle()?;
-        let api_url = Url::parse(api_url.as_ref())
-            .map_err(|e| BraintrustError::InvalidConfig(format!("invalid api_url: {e}")))?;
+        let api_key = api_key.into();
+        let credential = Credential::token_value(api_key.clone());
+        let api_url = match &credential {
+            Credential::Ingest(key) => key.endpoint().clone(),
+            Credential::Invalid(error) => {
+                return Err(BraintrustError::InvalidConfig(error.to_string()))
+            }
+            _ => Url::parse(api_url.as_ref())
+                .map_err(|e| BraintrustError::InvalidConfig(format!("invalid api_url: {e}")))?,
+        };
         let http = build_http_client(Duration::from_secs(30), ca_bundle.as_ref(), None)?;
         let uploader = Self {
             http,
             api_url,
-            api_key: api_key.into(),
+            api_key,
             org_name,
             org_id: None,
             max_request_size_override: None,
+            credential,
         };
+        if uploader.credential.ingest_key().is_some() {
+            return Ok(uploader);
+        }
         // Report invalid credentials or URLs here rather than at upload time.
         let _entered = runtime.enter();
         uploader.coordinator()?;
@@ -119,6 +137,9 @@ impl Logs3BatchUploader {
 
     /// Upload rows in batches, stopping at the first failure. Earlier batches
     /// may have been delivered.
+    ///
+    /// With an ingest key, rows over its request limit are omitted, so
+    /// `rows_uploaded` can be less than the number of rows.
     #[must_use = "await or call blocking_wait to check whether the upload succeeded"]
     pub fn upload_rows(
         &self,
@@ -141,6 +162,10 @@ impl Logs3BatchUploader {
         crate::operation::submit(crate::scheduler::SCOPE.scope(scope, async move {
             if rows.is_empty() {
                 return Ok(Logs3UploadResult::default());
+            }
+
+            if let Credential::Ingest(key) = &uploader.credential {
+                return uploader.ingest(key, rows, batch_max_num_items).await;
             }
 
             let coordinator = uploader.coordinator()?;
@@ -174,6 +199,48 @@ impl Logs3BatchUploader {
             }
             Ok(result)
         }))
+    }
+
+    /// Upload with an ingest key, omitting rows too large to send.
+    async fn ingest(
+        &self,
+        key: &crate::api::ingest_key::IngestKey,
+        rows: Vec<Map<String, Value>>,
+        batch_max_num_items: usize,
+    ) -> Result<Logs3UploadResult> {
+        let max_bytes = self
+            .max_request_size_override
+            .unwrap_or(ingest_key::MAX_BATCH_BYTES)
+            .min(ingest_key::MAX_BATCH_BYTES);
+        let rows = rows
+            .into_iter()
+            .map(|mut row| {
+                ingest_key::sanitize_row(&mut row);
+                EncodedRow::from_map(&row)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| {
+                BraintrustError::InvalidConfig(format!("failed to serialize logs3 row: {error}"))
+            })?;
+        let mut result = Logs3UploadResult::default();
+        let max_items = batch_max_num_items.min(ingest_key::MAX_BATCH_ITEMS);
+        for batch in EncodedBatch::partition(rows, max_items, max_bytes) {
+            if batch.data.len() > max_bytes {
+                tracing::warn!(max_bytes, "dropping row over the ingest key request limit");
+                continue;
+            }
+            ingest_key::send(
+                &self.http.ingest_client(),
+                key,
+                &batch,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await?;
+            result.rows_uploaded += batch.len();
+            result.bytes_processed += batch.data.len();
+            result.requests_sent += 1;
+        }
+        Ok(result)
     }
 }
 

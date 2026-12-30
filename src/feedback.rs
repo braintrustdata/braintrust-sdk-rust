@@ -157,6 +157,15 @@ impl Feedback {
     }
 }
 
+/// Drop feedback logged with an ingest key, which may not write audit fields.
+pub(crate) fn drop_unsupported() -> crate::Completion<(), BraintrustError> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!("ingest keys do not support feedback; dropping it");
+    });
+    crate::Completion::finished(Ok(()))
+}
+
 /// Admit every row of one feedback call together, so it is queued whole or
 /// not at all. `rows` runs once capacity is held.
 pub(crate) fn publish<S: SpanSubmitter>(

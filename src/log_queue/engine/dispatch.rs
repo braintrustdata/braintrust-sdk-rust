@@ -1,11 +1,13 @@
 //! Preserve submission ownership through preparation, merging, batching, and split uploads.
 use super::job::Job;
+use crate::internal::ingest_key;
 use crate::internal::request::{RequestGuard, REQUEST_GUARD};
 use crate::log_queue::batching::build_overflow_row_from_logs3row;
-use crate::log_queue::http::send_batch_counting;
+use crate::log_queue::credential::Credential;
+use crate::log_queue::http::{send_batch_counting, send_ingest_batch};
 use crate::log_queue::merge::merge_row_into;
 use crate::log_queue::observation::DeliveryError;
-use crate::log_queue::report::Loss;
+use crate::log_queue::report::{Loss, Upload};
 use crate::log_queue::row_key::RowKey;
 use crate::log_queue::submission::QueuedItem;
 use crate::{
@@ -17,7 +19,7 @@ use crate::{
 };
 use futures::{stream, FutureExt, StreamExt};
 use indexmap::IndexMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use url::Url;
 
@@ -48,11 +50,11 @@ impl Job {
         let token = loop {
             match (credential.token().await, delays.next()) {
                 (Ok(token), _) => break token,
-                (Err(error), Some(delay)) => {
+                (Err(error), Some(delay)) if !matches!(credential, Credential::Invalid(_)) => {
                     tracing::warn!(%error, ?delay, "failed to get upload token, retrying");
                     tokio::time::sleep(delay).await;
                 }
-                (Err(error), None) => {
+                (Err(error), _) => {
                     tracing::warn!(%error, "failed to get upload token, dropping rows");
                     let error = DeliveryError::new(error);
                     for i in 0..count {
@@ -83,7 +85,13 @@ impl Job {
                     parent_info,
                 } => {
                     let result = settings
-                        .prepare_span(&token, payload.clone(), parent_info.clone(), &project)
+                        .prepare_span(
+                            &credential,
+                            &token,
+                            payload.clone(),
+                            parent_info.clone(),
+                            &project,
+                        )
                         .await;
                     match result {
                         Ok(row) => {
@@ -123,43 +131,77 @@ impl Job {
         if spans.is_empty() && raw.is_empty() {
             return;
         }
-        let client = crate::http::api_client(
-            &settings.client.client(),
-            &endpoint,
-            settings.app_url.as_str(),
-            &token,
-            org_name.as_deref(),
-        );
+        let ingest = credential.ingest_key();
+        let mut max_items = settings.config.batch_max_items();
+        let mut max_bytes = settings.config.batch_max_bytes();
+        let capabilities = if ingest.is_some() {
+            max_items = max_items.min(ingest_key::MAX_BATCH_ITEMS);
+            max_bytes = max_bytes.min(ingest_key::MAX_BATCH_BYTES);
+            Capabilities {
+                max_request_size: max_bytes,
+                overflow: false,
+            }
+        } else {
+            let client = crate::http::api_client(
+                &settings.client.client(),
+                &endpoint,
+                settings.app_url.as_str(),
+                &token,
+                org_name.as_deref(),
+            );
+            let capabilities = Capabilities::resolve(
+                client,
+                crate::log_queue::config::DEFAULT_BATCH_MAX_BYTES * 2,
+                None,
+            )
+            .await;
+            max_bytes = max_bytes.min(capabilities.max_request_size / 2);
+            capabilities
+        };
         let Capabilities {
             max_request_size,
             overflow,
-        } = Capabilities::resolve(
-            client,
-            crate::log_queue::config::DEFAULT_BATCH_MAX_BYTES * 2,
-            None,
-        )
-        .await;
-        let max_bytes = settings.config.batch_max_bytes().min(max_request_size / 2);
-        let max_items = settings.config.batch_max_items();
+        } = capabilities;
+        let filter_rows = ingest.is_some();
         let encoded = tokio::task::spawn_blocking(move || {
             let mut encoded = Vec::new();
             let mut failures = Vec::new();
             for (row, submissions) in spans.into_values() {
-                match EncodedRow::encode(&row, build_overflow_row_from_logs3row(&row)) {
+                let encoded_row = if filter_rows {
+                    encode_ingest_span(&row)
+                } else {
+                    EncodedRow::encode(&row, build_overflow_row_from_logs3row(&row))
+                };
+                match encoded_row {
                     Ok(row) => encoded.push(row.with_submissions(submissions)),
                     Err(error) => failures.push((submissions, anyhow::Error::from(error))),
                 }
             }
-            for (index, row) in raw {
+            for (index, mut row) in raw {
+                if filter_rows {
+                    ingest_key::sanitize_row(&mut row);
+                }
                 match EncodedRow::from_map(&row) {
                     Ok(row) => encoded.push(row.with_submissions(vec![index])),
                     Err(error) => failures.push((vec![index], anyhow::Error::from(error))),
                 }
             }
-            (
-                EncodedBatch::partition_by_destination(encoded, max_items, max_bytes),
-                failures,
-            )
+            let mut batches = EncodedBatch::partition_by_destination(encoded, max_items, max_bytes);
+            if filter_rows {
+                // Only a row that exceeds the limit on its own makes such a batch.
+                batches.retain_mut(|batch| {
+                    let fits = batch.data.len() <= max_bytes;
+                    if !fits {
+                        let error = anyhow::anyhow!(
+                            "row exceeds the {max_bytes} byte limit of an ingest key request"
+                        );
+                        tracing::warn!(%error, "dropping row");
+                        failures.push((batch.take_submissions().concat(), error));
+                    }
+                    fits
+                });
+            }
+            (batches, failures)
         })
         .await;
         let (batches, failures) = match encoded {
@@ -189,6 +231,7 @@ impl Job {
             .enumerate()
             .map(|(position, mut batch)| {
                 let delivered = Arc::new(AtomicUsize::new(0));
+                let sent = Arc::new(AtomicBool::new(false));
                 let submissions: Arc<[_]> = batch.take_submissions().into();
                 let mut earlier = std::collections::BTreeSet::new();
                 for id in submissions
@@ -207,9 +250,11 @@ impl Job {
                 let (done, signal) = futures::channel::oneshot::channel::<bool>();
                 finished.push(signal.shared());
                 let earlier: Vec<_> = earlier.into_iter().map(|i| finished[i].clone()).collect();
-                self.report
-                    .uploads
-                    .push((submissions.clone(), delivered.clone()));
+                self.report.uploads.push(Upload {
+                    submissions: submissions.clone(),
+                    delivered: delivered.clone(),
+                    sent: sent.clone(),
+                });
                 let sequences: Vec<_> = submissions
                     .iter()
                     .flatten()
@@ -220,62 +265,71 @@ impl Job {
                     let intake = engine.intake.lock().unwrap();
                     sequences.iter().any(|id| !intake.records.contains_key(id))
                 }));
-                (batch, submissions, delivered, guard, earlier, done)
+                (batch, submissions, delivered, sent, guard, earlier, done)
             })
             .collect();
-        let sends =
-            batches
-                .into_iter()
-                .map(|(batch, submissions, delivered, guard, earlier, done)| {
-                    let api_url = &api_url;
-                    let token = token.as_ref();
-                    let settings = &settings;
-                    let org_name = org_name.as_deref();
-                    async move {
-                        // Earlier requests always start first, so waiting here
-                        // cannot hold up the requests it waits for.
-                        let earlier_finished = futures::future::join_all(earlier)
-                            .await
-                            .into_iter()
-                            .all(|finished| finished.unwrap_or(false));
-                        if !earlier_finished {
-                            // An earlier write of these rows will be retried,
-                            // so retry this request after it rather than
-                            // sending ahead of it.
-                            let _ = done.send(false);
-                            return (submissions, 0, Ok(()), true);
-                        }
-                        let scope = crate::scheduler::SCOPE
-                            .with(|scope| scope.for_destination(batch.destination()));
-                        let client = settings.client.client();
-                        let result = REQUEST_GUARD
-                            .scope(
-                                guard.clone(),
-                                crate::scheduler::SCOPE.scope(
-                                    scope,
-                                    send_batch_counting(
-                                        &client,
-                                        api_url,
-                                        token,
-                                        org_name,
-                                        batch,
-                                        &settings.config,
-                                        max_request_size,
-                                        overflow,
-                                        &delivered,
-                                    ),
-                                ),
+        let sends = batches.into_iter().map(
+            |(batch, submissions, delivered, sent, guard, earlier, done)| {
+                let api_url = &api_url;
+                let token = token.as_ref();
+                let settings = &settings;
+                let org_name = org_name.as_deref();
+                async move {
+                    // Earlier requests always start first, so waiting here
+                    // cannot hold up the requests it waits for.
+                    let earlier_finished = futures::future::join_all(earlier)
+                        .await
+                        .into_iter()
+                        .all(|finished| finished.unwrap_or(false));
+                    if !earlier_finished {
+                        // An earlier write of these rows will be retried,
+                        // so retry this request after it rather than
+                        // sending ahead of it.
+                        let _ = done.send(false);
+                        return (submissions, 0, Ok(()), true);
+                    }
+                    let scope = crate::scheduler::SCOPE
+                        .with(|scope| scope.for_destination(batch.destination()));
+                    let send = async {
+                        if let Some(key) = ingest {
+                            let client = settings.client.ingest_client();
+                            return send_ingest_batch(
+                                &client,
+                                key,
+                                batch,
+                                &settings.config,
+                                &delivered,
+                                &sent,
                             )
                             .await;
-                        let _ = done.send(!guard.stopped());
-                        (
-                            submissions,
-                            delivered.load(Ordering::Acquire),
-                            result,
-                            guard.stopped(),
+                        }
+                        let client = settings.client.client();
+                        send_batch_counting(
+                            &client,
+                            api_url,
+                            token,
+                            org_name,
+                            batch,
+                            &settings.config,
+                            max_request_size,
+                            overflow,
+                            &delivered,
                         )
-                    }
-                });
+                        .await
+                    };
+                    let result = REQUEST_GUARD
+                        .scope(guard.clone(), crate::scheduler::SCOPE.scope(scope, send))
+                        .await;
+                    let _ = done.send(!guard.stopped());
+                    (
+                        submissions,
+                        delivered.load(Ordering::Acquire),
+                        result,
+                        guard.stopped(),
+                    )
+                }
+            },
+        );
         // Keep only a bounded number of requests from this partition waiting
         // for permits, even when its backlog splits into many batches.
         let concurrency = crate::service::config().max_concurrent_requests;
@@ -286,7 +340,12 @@ impl Job {
                 self.report
                     .settle(rows.iter().take(delivered).flatten().copied());
             } else if let Err(error) = result {
-                tracing::warn!(%error,"destination upload failed");
+                if ingest.is_some_and(|key| ingest_key::is_paused(key)) {
+                    // The pause was logged when it started.
+                    tracing::debug!(%error, "dropped rows of a paused ingest key");
+                } else {
+                    tracing::warn!(%error,"destination upload failed");
+                }
                 let failure = DeliveryError::new(error);
                 // A split may have delivered a prefix. The whole logical batch fails
                 // its checked observers, but only undelivered rows count as lost.
@@ -305,4 +364,16 @@ impl Job {
             self.retire_ready();
         }
     }
+}
+
+/// Encode a span's row for an ingest key, which determines its organization.
+fn encode_ingest_span(row: &Logs3Row) -> Result<EncodedRow, serde_json::Error> {
+    let mut row = match serde_json::to_value(row)? {
+        serde_json::Value::Object(row) => row,
+        _ => unreachable!("rows serialize to objects"),
+    };
+    row.remove("org_id");
+    row.remove("org_name");
+    ingest_key::sanitize_row(&mut row);
+    EncodedRow::from_map(&row)
 }

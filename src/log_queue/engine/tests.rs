@@ -581,10 +581,11 @@ fn a_dropped_job_requeues_unsettled_rows_ahead_of_later_ones() {
     let mut job = Job::new(engine.clone(), key, entries, None);
     // Rows 0 and 1 went in one upload; the request holding row 0 succeeded
     // before the job was dropped, while row 1's was still in flight.
-    job.report.uploads.push((
-        vec![vec![0], vec![1]].into(),
-        Arc::new(std::sync::atomic::AtomicUsize::new(1)),
-    ));
+    job.report.uploads.push(crate::log_queue::report::Upload {
+        submissions: vec![vec![0], vec![1]].into(),
+        delivered: Arc::new(1.into()),
+        sent: Arc::default(),
+    });
     // As when the job's runtime shuts down mid-upload.
     drop(job);
     assert_eq!(a.core.observation.len(), 3, "only the settled row retired");
@@ -592,6 +593,33 @@ fn a_dropped_job_requeues_unsettled_rows_ahead_of_later_ones() {
     assert_eq!(jobs.len(), 1, "the partition is free again");
     let sequences: Vec<_> = jobs[0].1.iter().map(|entry| entry.sequence).collect();
     assert_eq!(sequences, [2, 3, 4]);
+}
+
+#[test]
+fn a_dropped_job_never_resends_an_ingest_key_batch() {
+    let engine = Engine::manual(ServiceConfig::default());
+    let queue = queue();
+    engine.submit_many(
+        queue.core.clone(),
+        vec![
+            SubmitCommand::test_row("in-flight"),
+            SubmitCommand::test_row("unsent"),
+        ],
+    );
+    let (key, entries) = engine.take_jobs().pop().unwrap();
+    let mut job = Job::new(engine.clone(), key, entries, None);
+    for (index, sent) in [(0, true), (1, false)] {
+        job.report.uploads.push(crate::log_queue::report::Upload {
+            submissions: vec![vec![index]].into(),
+            delivered: Arc::default(),
+            sent: Arc::new(sent.into()),
+        });
+    }
+    drop(job);
+    assert_eq!(queue.dropped_rows().upload_failed, 1);
+    let jobs = engine.take_jobs();
+    let sequences: Vec<_> = jobs[0].1.iter().map(|entry| entry.sequence).collect();
+    assert_eq!(sequences, [2]);
 }
 
 #[tokio::test]

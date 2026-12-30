@@ -495,10 +495,10 @@ impl SpanComponents {
                 Some(ProjectLogsIdentifier::ProjectName(project_name)) => {
                     Ok(ParentSpanInfo::project_logs_by_name(project_name))
                 }
-                None => Err(BraintrustError::InvalidConfig(
-                    "project-log parent requires object_id, project_id, or project_name"
-                        .to_string(),
-                )),
+                // New spans go to their own project.
+                None => Ok(ParentSpanInfo(ParentSpanRepr::ProjectName {
+                    project_name: None,
+                })),
             },
             SpanObjectType::PlaygroundLogs => components
                 .object_id
@@ -521,14 +521,9 @@ impl SpanComponents {
         })?;
 
         match self.object_type {
-            SpanObjectType::ProjectLogs => {
-                if self.project_logs_identifier().is_none() {
-                    return Err(BraintrustError::InvalidConfig(
-                        "project-log parent span requires object_id, project_id, or project_name"
-                            .to_string(),
-                    ));
-                }
-            }
+            // Spans logged with an ingest key name no project. Their children
+            // continue the trace in their own project.
+            SpanObjectType::ProjectLogs => {}
             SpanObjectType::Experiment | SpanObjectType::PlaygroundLogs => {
                 if self.object_id.is_none() {
                     return Err(BraintrustError::InvalidConfig(

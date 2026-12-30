@@ -141,10 +141,7 @@ impl LogQueueCore {
         }
         let service = crate::service::global().expect("initialized service");
         service.spawn_operation(async move {
-            let SubmitCommand {
-                credential: _,
-                item,
-            } = cmd;
+            let SubmitCommand { credential, item } = cmd;
             let (payload, parent_info) = match item {
                 QueuedItem::Span {
                     payload,
@@ -156,7 +153,7 @@ impl LogQueueCore {
                 }
             };
 
-            let Ok(route) = SpanRoute::new(&payload, parent_info.as_ref()) else {
+            let Ok(route) = SpanRoute::new(&credential, &payload, parent_info.as_ref()) else {
                 return;
             };
             let Some(row) = route.into_known_row(payload) else {

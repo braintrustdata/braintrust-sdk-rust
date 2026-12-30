@@ -451,9 +451,20 @@ pub(crate) enum LogDestination {
         prompt_session_id: String,
         log_id: String,
     },
+    /// Log to the project of the ingest key that uploads the row. Rows cannot
+    /// name it, because the SDK does not know it.
+    #[serde(skip_deserializing)]
+    IngestKey { log_id: String },
 }
 
 impl LogDestination {
+    /// Create the destination of rows uploaded with an ingest key.
+    pub fn ingest_key() -> Self {
+        Self::IngestKey {
+            log_id: GLOBAL_LOG_ID.to_string(),
+        }
+    }
+
     /// Create a new experiment destination.
     pub fn experiment(experiment_id: impl Into<String>) -> Self {
         Self::Experiment {
@@ -510,12 +521,13 @@ impl LogDestination {
         }
     }
 
-    /// Get the log_id if present (Dataset, ProjectLogs, or PlaygroundLogs).
+    /// Get the log_id if present, which it is for all but experiments.
     pub fn log_id(&self) -> Option<&str> {
         match self {
             Self::Dataset { log_id, .. } => Some(log_id),
             Self::ProjectLogs { log_id, .. } => Some(log_id),
             Self::PlaygroundLogs { log_id, .. } => Some(log_id),
+            Self::IngestKey { log_id } => Some(log_id),
             Self::Experiment { .. } => None,
         }
     }
@@ -693,8 +705,9 @@ pub(crate) enum ParentSpanRepr {
     ProjectLogs {
         object_id: String,
     },
+    /// `None` is the project of whoever logs the new spans.
     ProjectName {
-        project_name: String,
+        project_name: Option<String>,
     },
     PlaygroundLogs {
         object_id: String,
@@ -754,7 +767,7 @@ impl ParentSpanInfo {
     /// if needed, when the first row is sent.
     pub fn project_logs_by_name(project_name: impl Into<String>) -> Self {
         Self(ParentSpanRepr::ProjectName {
-            project_name: project_name.into(),
+            project_name: Some(project_name.into()),
         })
     }
 
@@ -835,10 +848,11 @@ impl ParentSpanInfo {
         }
     }
 
-    /// The project name of a [`ParentSpanKind::ProjectName`] parent.
+    /// The project name of a [`ParentSpanKind::ProjectName`] parent. `None` if
+    /// it was exported without a project, so new spans go to their own.
     pub fn project_name(&self) -> Option<&str> {
         match &self.0 {
-            ParentSpanRepr::ProjectName { project_name } => Some(project_name),
+            ParentSpanRepr::ProjectName { project_name } => project_name.as_deref(),
             _ => None,
         }
     }

@@ -246,21 +246,14 @@ impl BraintrustClient {
     ) -> crate::Completion<crate::span::SpanBuilder<Self>, BraintrustError> {
         let client = self.clone();
         crate::operation::submit(async move {
-            if client.inner.settings.login_skipped {
-                return Err(BraintrustError::InvalidConfig(
-                "span_builder() requires login; use span_builder_with_credentials() when skip_login is enabled".into(),
-            ));
-            }
-            let state = client.wait_for_login_state().await?;
-            let api_key = state
-                .api_key()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-            let org_id = state
-                .org_id()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
+            let (api_key, org_id, org_name) = client
+                .login_credentials(
+                    "span_builder() requires login; use span_builder_with_credentials() when skip_login is enabled",
+                )
+                .await?;
             let mut builder =
                 crate::span::SpanBuilder::new(Arc::new(client.clone()), &api_key, &org_id);
-            if let Some(name) = state.org_name() {
+            if let Some(name) = org_name {
                 builder = builder.org_name(name);
             }
             if let Some(ref project) = client.inner.default_project {
@@ -278,14 +271,9 @@ impl BraintrustClient {
         let client = self.clone();
         crate::operation::submit(async move {
             let state = client.wait_for_login_state().await?;
-            let api_key = state
-                .api_key()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-            let org_name = state
-                .org_name()
-                .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
-            let mut builder = DatasetBuilder::new(Arc::new(client.clone()), api_key, org_name)
-                .org_id(state.org_id().unwrap_or_default());
+            let (api_key, org_id, org_name) = state.organization()?;
+            let mut builder =
+                DatasetBuilder::new(Arc::new(client.clone()), api_key, org_name).org_id(org_id);
             if let Some(project) = &client.inner.default_project {
                 builder = builder.project_name(project);
             }
@@ -335,6 +323,9 @@ impl BraintrustClient {
 
     /// Update an existing span using the output of `SpanHandle::export()`.
     ///
+    /// If the export names no project, as with an ingest key, the update goes to
+    /// this client's default project.
+    ///
     /// Validation happens before queuing. The actual upload remains asynchronous.
     /// An update with an invalid score is rejected when this is called with
     /// [`BraintrustError::InvalidScore`], and nothing from it is queued.
@@ -370,8 +361,9 @@ impl BraintrustClient {
                 .await?;
             reservation.wait_turn().await?;
             reservation.publish(|capacity| {
-                let payload = client.span_update_payload(org_id, org_name, &exported, event)?;
                 let credential = Credential::token_value(api_key);
+                let payload =
+                    client.span_update_payload(&credential, org_id, org_name, &exported, event)?;
                 let queue = &client.inner.queue;
                 let write = match capacity {
                     Some(capacity) => {
@@ -385,6 +377,9 @@ impl BraintrustClient {
     }
 
     /// Update an existing span using explicit credentials instead of shared login state.
+    ///
+    /// If the export names no project, as with an ingest key, the update goes to
+    /// this client's default project.
     ///
     /// The supplied credentials travel with the row. Validation and admission happen
     /// before this method returns. Check the completion's submission result for
@@ -400,8 +395,9 @@ impl BraintrustClient {
         if let Err(invalid) = check_update_scores(exported, &event) {
             return Err(self.reject_invalid_score(invalid).into());
         }
-        let payload = self.span_update_payload(org_id.into(), None, exported, event)?;
         let credential = Credential::token_value(token.into());
+        let payload =
+            self.span_update_payload(&credential, org_id.into(), None, exported, event)?;
         let queue = &self.inner.queue;
         Ok(self
             .inner
@@ -424,12 +420,13 @@ impl BraintrustClient {
 
     fn span_update_payload(
         &self,
+        credential: &Credential,
         org_id: String,
         org_name: Option<String>,
         exported: &str,
         event: crate::span::SpanLog,
     ) -> Result<SpanPayload> {
-        let (components, row_id) = exported_row(exported)?;
+        let (components, row_id) = exported_row(exported, credential.ingest_key().is_none())?;
 
         // Without exported span ids the update leaves the row's trace identity alone.
         let position = exported_position(&components);
@@ -483,7 +480,7 @@ impl BraintrustClient {
             span_components: Some(components),
             org_id,
             org_name,
-            project_name: None,
+            project_name: self.inner.default_project.clone(),
             input: event_data.input,
             output: event_data.output,
             expected: event_data.expected,
@@ -732,7 +729,8 @@ impl BraintrustClient {
         }
     }
 
-    /// The logged-in API key, org ID and org name, once login finishes.
+    /// The logged-in API key, org ID and org name, once login finishes. An
+    /// ingest key has no organization, so its org ID is empty.
     /// `skipped` explains the failure when this client skipped login.
     async fn login_credentials(
         &self,
@@ -742,10 +740,14 @@ impl BraintrustClient {
             return Err(BraintrustError::InvalidConfig(skipped.into()));
         }
         let state = self.wait_for_login_state().await?;
-        let (Some(api_key), Some(org_id)) = (state.api_key(), state.org_id()) else {
-            return Err(BraintrustError::InvalidConfig("Not logged in".into()));
-        };
-        Ok((api_key, org_id, state.org_name()))
+        let api_key = state
+            .api_key()
+            .ok_or_else(|| BraintrustError::InvalidConfig("Not logged in".into()))?;
+        Ok((
+            api_key,
+            state.org_id().unwrap_or_default(),
+            state.org_name(),
+        ))
     }
 
     /// Wait for the shared login outcome.
@@ -1454,9 +1456,9 @@ fn parse_string_array(value: Value) -> Option<Vec<String>> {
     }
 }
 
-/// Parse an exported span and check that it names a row and a destination,
-/// before anything is queued against it.
-fn exported_row(exported: &str) -> Result<(SpanComponents, crate::RowId)> {
+/// Parse an exported span and check that it names a row and, if
+/// `needs_destination`, a destination, before anything is queued against it.
+fn exported_row(exported: &str, needs_destination: bool) -> Result<(SpanComponents, crate::RowId)> {
     let components = SpanComponents::parse(exported)?;
     let row_id = components
         .row_id
@@ -1469,15 +1471,10 @@ fn exported_row(exported: &str) -> Result<(SpanComponents, crate::RowId)> {
         ));
     }
 
-    if components.object_id.is_none() {
+    if needs_destination && components.object_id.is_none() {
         match components.object_type {
-            SpanObjectType::ProjectLogs => {
-                if components.project_logs_identifier().is_none() {
-                    return Err(BraintrustError::InvalidConfig(
-                            "project-log compute_object_metadata_args must include project_id or project_name".into(),
-                        ));
-                }
-            }
+            // An export that names no project goes to the client's own.
+            SpanObjectType::ProjectLogs => {}
             SpanObjectType::Experiment => {
                 return Err(BraintrustError::InvalidConfig(
                     "Exported experiment span must include object_id".into(),

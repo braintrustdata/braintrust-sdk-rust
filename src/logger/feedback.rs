@@ -11,7 +11,8 @@ use crate::types::ParentSpanInfo;
 impl BraintrustClient {
     /// Log feedback on the row of an exported span, from `SpanHandle::export()`,
     /// using the logged-in credentials. The row may belong to an experiment or
-    /// project logs.
+    /// project logs. If the export names no project, as with an ingest key, the
+    /// feedback goes to this client's default project.
     ///
     /// Scores, expected and tags are merged into the row without changing its
     /// span, root span or parents, and a comment is recorded as a comment on
@@ -19,12 +20,17 @@ impl BraintrustClient {
     /// feedback with nothing to record is rejected when this is called, and
     /// nothing from it is queued. Otherwise the completion resolves once all
     /// of the feedback's rows are admitted together.
+    ///
+    /// Ingest keys do not support feedback: the client warns once and drops it.
     pub fn log_span_feedback(
         &self,
         exported: &str,
         feedback: Feedback,
     ) -> crate::Completion<(), BraintrustError> {
-        let (components, row_id) = match super::exported_row(exported) {
+        if self.inner.login_state.uses_ingest_key() {
+            return crate::feedback::drop_unsupported();
+        }
+        let (components, row_id) = match super::exported_row(exported, true) {
             Ok(exported) => exported,
             Err(error) => return crate::Completion::rejected(error),
         };
@@ -38,6 +44,9 @@ impl BraintrustClient {
         id: &crate::RowId,
         feedback: Feedback,
     ) -> crate::Completion<(), BraintrustError> {
+        if self.inner.login_state.uses_ingest_key() {
+            return crate::feedback::drop_unsupported();
+        }
         let parent = ParentSpanInfo::project_logs_by_name(project_name);
         self.submit_feedback(feedback, id.clone(), None, Some(parent))
     }
@@ -74,7 +83,7 @@ impl BraintrustClient {
                     row_id,
                     org_id,
                     org_name,
-                    project_name: None,
+                    project_name: client.inner.default_project.clone(),
                     span_components,
                 };
                 Ok((

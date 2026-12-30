@@ -65,7 +65,7 @@ impl Job {
             outcome = work => outcome.is_err(),
         };
         if panicked {
-            self.report.settle_delivered();
+            self.report.settle_sent();
             let error = crate::log_queue::observation::DeliveryError::new(anyhow::anyhow!(
                 "delivery partition panicked"
             ));
@@ -132,9 +132,10 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.report.settle_delivered();
+        let interrupted = !self.finished && self.entries.iter().any(Option::is_some);
+        self.report.settle_sent();
         self.retire_ready();
-        if !self.finished && self.entries.iter().any(Option::is_some) {
+        if interrupted {
             if let Some(runtime) = self.runtime {
                 crate::runtime::mark_stopped(runtime);
             }

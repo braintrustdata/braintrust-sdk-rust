@@ -89,7 +89,7 @@ impl RequestGuard {
         self.stopped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn check(&self) -> bool {
+    pub(crate) fn check(&self) -> bool {
         if (self.cancelled)() {
             self.stopped
                 .store(true, std::sync::atomic::Ordering::Relaxed);
