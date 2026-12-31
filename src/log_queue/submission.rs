@@ -117,10 +117,13 @@ impl SubmitCommand {
             QueuedItem::Span {
                 payload,
                 parent_info,
-            } => SpanRoute::new(payload, parent_info.as_ref())
+            } => SpanRoute::new(&self.credential, payload, parent_info.as_ref())
                 .map_or(PartitionDestination::InvalidSpan, |route| {
                     PartitionDestination::Span(route.destination)
                 }),
+            QueuedItem::Row { .. } if self.credential.ingest_key().is_some() => {
+                PartitionDestination::Raw("ingest key".into())
+            }
             QueuedItem::Row { row, .. } => {
                 PartitionDestination::Raw(crate::internal::ingest::raw_destination_key(row))
             }

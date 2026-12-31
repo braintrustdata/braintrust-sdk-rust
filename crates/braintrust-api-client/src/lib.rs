@@ -7,6 +7,8 @@ pub mod env_config;
 #[allow(dead_code, clippy::all, rustdoc::bare_urls)]
 #[rustfmt::skip]
 mod generated;
+#[doc(hidden)]
+pub mod ingest_key;
 mod request;
 mod response;
 mod sdk_types;

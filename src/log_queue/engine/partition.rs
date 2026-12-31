@@ -49,9 +49,13 @@ impl Key {
     }
 
     pub(super) fn new(core: &LogQueueCore, command: &SubmitCommand) -> Self {
-        let (org_id, org_name) = command.organization();
-        let (endpoint, org_name) = core.route(org_id, org_name);
         let credential = command.credential.clone();
+        let (org_id, org_name) = command.organization();
+        let (org_id, (endpoint, org_name)) = match credential.ingest_key() {
+            // The key alone selects the endpoint and organization.
+            Some(key) => ("", (key.endpoint().to_string(), None)),
+            None => (org_id, core.route(org_id, org_name)),
+        };
         let org = crate::resolution::OrgIdentity::new(
             org_id,
             org_name.as_deref(),

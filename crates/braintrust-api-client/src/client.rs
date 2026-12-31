@@ -1,6 +1,7 @@
 use std::env;
 
 use crate::env_config::{self, Ambient};
+use crate::ingest_key::IngestKey;
 use crate::transport::LoginOrganization;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 
@@ -98,6 +99,9 @@ pub enum ClientInitError {
     MissingApiKey,
     #[error("API key must be non-empty and valid in an HTTP authorization header")]
     InvalidApiKey,
+    /// The key is an ingest key, which cannot call the API.
+    #[error("{}", crate::ingest_key::LOGGING_ONLY)]
+    IngestKey,
     #[error("organization name must be valid in an HTTP header")]
     InvalidOrgName,
     #[error("{0} must contain valid UTF-8")]
@@ -232,6 +236,9 @@ impl ClientBuilder {
         };
         if api_key.trim().is_empty() {
             return Err(ClientInitError::InvalidApiKey);
+        }
+        if !matches!(IngestKey::parse(&api_key), Ok(None)) {
+            return Err(ClientInitError::IngestKey);
         }
         let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
             .map_err(|_| ClientInitError::InvalidApiKey)?;

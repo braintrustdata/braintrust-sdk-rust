@@ -22,6 +22,21 @@ struct Settings {
 }
 impl Settings {
     fn build(&self) -> Result<Client> {
+        Self::finish(self.builder())
+    }
+
+    /// A client that sends each request at most once.
+    fn build_send_once(&self) -> Result<Client> {
+        Self::finish(self.builder().retry(reqwest::retry::never()))
+    }
+
+    fn finish(builder: reqwest::ClientBuilder) -> Result<Client> {
+        builder
+            .build()
+            .map_err(|err| BraintrustError::InvalidConfig(err.to_string()))
+    }
+
+    fn builder(&self) -> reqwest::ClientBuilder {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.timeout)
@@ -30,34 +45,58 @@ impl Settings {
             builder = builder.add_root_certificate(certificate.clone());
         }
         builder
-            .build()
-            .map_err(|err| BraintrustError::InvalidConfig(err.to_string()))
     }
 }
 /// The profile owns its pool, including its lifetime after cache eviction.
 #[derive(Debug)]
 struct ProfilePool {
     settings: Settings,
-    client: Mutex<(Option<RuntimeId>, Client)>,
+    clients: Mutex<Clients>,
+}
+
+#[derive(Debug)]
+struct Clients {
+    runtime: Option<RuntimeId>,
+    api: Client,
+    /// Built when an ingest key is first used.
+    ingest: Option<Client>,
 }
 
 impl SharedHttp {
     pub fn client(&self) -> Client {
+        self.clients().api.clone()
+    }
+
+    /// The client for ingest key requests, which are never sent again.
+    pub fn ingest_client(&self) -> Client {
+        self.clients()
+            .ingest
+            .get_or_insert_with(|| {
+                self.pool
+                    .settings
+                    .build_send_once()
+                    .expect("validated HTTP client settings")
+            })
+            .clone()
+    }
+
+    fn clients(&self) -> std::sync::MutexGuard<'_, Clients> {
         let runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-        let mut pool = self.pool.client.lock().unwrap();
+        let mut clients = self.pool.clients.lock().unwrap();
         if let Some(runtime) = runtime {
             // The first runtime adopts the validated client. After a runtime
             // shuts down, use a fresh pool so old connections cannot stall it.
-            if pool.0.is_some_and(|previous| previous != runtime) {
-                pool.1 = self
+            if clients.runtime.is_some_and(|previous| previous != runtime) {
+                clients.ingest = None;
+                clients.api = self
                     .pool
                     .settings
                     .build()
                     .expect("validated HTTP client settings");
             }
-            pool.0 = Some(runtime);
+            clients.runtime = Some(runtime);
         }
-        pool.1.clone()
+        clients
     }
 }
 
@@ -177,7 +216,11 @@ pub(crate) fn build_http_client(
     let client = SharedHttp {
         pool: Arc::new(ProfilePool {
             settings,
-            client: Mutex::new((None, http)),
+            clients: Mutex::new(Clients {
+                runtime: None,
+                api: http,
+                ingest: None,
+            }),
         }),
         identity: NEXT_PROFILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     };

@@ -728,6 +728,129 @@ pub async fn put_signed_url_with_headers(
     Ok(())
 }
 
+/// Shared connections for clients scoped to different credentials.
+#[derive(Clone)]
+pub struct BackendConnection {
+    client: reqwest::Client,
+}
+impl BackendConnection {
+    pub fn new(timeout: Duration, user_agent: &str) -> Result<Self> {
+        Ok(Self {
+            client: configured_http_builder(reqwest::Client::builder().timeout(timeout))?
+                .user_agent(user_agent)
+                .build()?,
+        })
+    }
+    pub fn client(&self, api_url: &str, app_url: &str, key: &str) -> Result<Client> {
+        Ok(Client::builder()
+            .api_key(key)
+            .api_url(api_url)
+            .app_url(app_url)
+            .http_client(self.client.clone())
+            .build()?)
+    }
+}
+
+/// Semantic failure categories for callers choosing an action or exit status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FailureKind {
+    Authentication,
+    InvalidInput,
+    Unavailable,
+}
+impl FailureKind {
+    pub fn from_status(status: u16) -> Option<Self> {
+        match status {
+            401 | 403 => Some(Self::Authentication),
+            400..=499 => Some(Self::InvalidInput),
+            500..=599 => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+fn response_failure(error: &anyhow::Error) -> Option<&HttpError> {
+    error
+        .chain()
+        .find_map(|source| source.downcast_ref::<HttpError>())
+}
+pub fn failure_kind(error: &anyhow::Error) -> Option<FailureKind> {
+    if let Some(error) = response_failure(error) {
+        return FailureKind::from_status(error.status.as_u16());
+    }
+    if error
+        .chain()
+        .any(|source| source.is::<reqwest::Error>() || source.is::<OperationTimeout>())
+    {
+        return Some(FailureKind::Unavailable);
+    }
+    None
+}
+/// Whether the backend rejected the request with a non-success response.
+pub fn is_response_rejection(error: &anyhow::Error) -> bool {
+    response_failure(error).is_some()
+}
+
+pub fn is_conflict(error: &anyhow::Error) -> bool {
+    response_failure(error).is_some_and(|error| error.status.as_u16() == 409)
+}
+pub fn error_details(error: &anyhow::Error) -> Option<serde_json::Value> {
+    serde_json::from_str(&response_failure(error)?.body).ok()
+}
+pub fn query_lint_message(error: &anyhow::Error) -> Option<String> {
+    error_details(error)?
+        .get("Message")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+pub fn is_provider_authentication_failure(error: &anyhow::Error) -> bool {
+    response_failure(error).is_some_and(extensions::is_provider_auth_response)
+}
+
+/// Parse a resource definition without silently discarding unrepresented fields.
+pub fn resource_definition<T: Serialize, R: DeserializeOwned + Serialize>(value: T) -> Result<R> {
+    fn missing_field(
+        input: &serde_json::Value,
+        encoded: &serde_json::Value,
+        path: &str,
+    ) -> Option<String> {
+        match (input, encoded) {
+            (serde_json::Value::Object(input), serde_json::Value::Object(encoded)) => {
+                for (key, value) in input {
+                    let path = format!("{path}/{key}");
+                    if let Some(encoded) = encoded.get(key) {
+                        if let Some(path) = missing_field(value, encoded, &path) {
+                            return Some(path);
+                        }
+                    } else {
+                        return Some(path);
+                    }
+                }
+            }
+            (serde_json::Value::Array(input), serde_json::Value::Array(encoded)) => {
+                for (index, value) in input.iter().enumerate() {
+                    let path = format!("{path}/{index}");
+                    let Some(encoded) = encoded.get(index) else {
+                        return Some(path);
+                    };
+                    if let Some(path) = missing_field(value, encoded, &path) {
+                        return Some(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    let input = serde_json::to_value(value)?;
+    let definition: R = serde_json::from_value(input.clone())
+        .map_err(|error| anyhow::anyhow!("invalid resource definition: {error}"))?;
+    if let Some(path) = missing_field(&input, &serde_json::to_value(&definition)?, "") {
+        anyhow::bail!("resource definition field '{path}' is not represented by the API model");
+    }
+    Ok(definition)
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -886,127 +1009,4 @@ mod tests {
         assert!(message.contains("JSON path: <root>"));
         assert!(message.contains("trailing characters"));
     }
-}
-
-/// Shared connections for clients scoped to different credentials.
-#[derive(Clone)]
-pub struct BackendConnection {
-    client: reqwest::Client,
-}
-impl BackendConnection {
-    pub fn new(timeout: Duration, user_agent: &str) -> Result<Self> {
-        Ok(Self {
-            client: configured_http_builder(reqwest::Client::builder().timeout(timeout))?
-                .user_agent(user_agent)
-                .build()?,
-        })
-    }
-    pub fn client(&self, api_url: &str, app_url: &str, key: &str) -> Result<Client> {
-        Ok(Client::builder()
-            .api_key(key)
-            .api_url(api_url)
-            .app_url(app_url)
-            .http_client(self.client.clone())
-            .build()?)
-    }
-}
-
-/// Semantic failure categories for callers choosing an action or exit status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FailureKind {
-    Authentication,
-    InvalidInput,
-    Unavailable,
-}
-impl FailureKind {
-    pub fn from_status(status: u16) -> Option<Self> {
-        match status {
-            401 | 403 => Some(Self::Authentication),
-            400..=499 => Some(Self::InvalidInput),
-            500..=599 => Some(Self::Unavailable),
-            _ => None,
-        }
-    }
-}
-fn response_failure(error: &anyhow::Error) -> Option<&HttpError> {
-    error
-        .chain()
-        .find_map(|source| source.downcast_ref::<HttpError>())
-}
-pub fn failure_kind(error: &anyhow::Error) -> Option<FailureKind> {
-    if let Some(error) = response_failure(error) {
-        return FailureKind::from_status(error.status.as_u16());
-    }
-    if error
-        .chain()
-        .any(|source| source.is::<reqwest::Error>() || source.is::<OperationTimeout>())
-    {
-        return Some(FailureKind::Unavailable);
-    }
-    None
-}
-/// Whether the backend rejected the request with a non-success response.
-pub fn is_response_rejection(error: &anyhow::Error) -> bool {
-    response_failure(error).is_some()
-}
-
-pub fn is_conflict(error: &anyhow::Error) -> bool {
-    response_failure(error).is_some_and(|error| error.status.as_u16() == 409)
-}
-pub fn error_details(error: &anyhow::Error) -> Option<serde_json::Value> {
-    serde_json::from_str(&response_failure(error)?.body).ok()
-}
-pub fn query_lint_message(error: &anyhow::Error) -> Option<String> {
-    error_details(error)?
-        .get("Message")?
-        .as_str()
-        .map(ToOwned::to_owned)
-}
-pub fn is_provider_authentication_failure(error: &anyhow::Error) -> bool {
-    response_failure(error).is_some_and(extensions::is_provider_auth_response)
-}
-
-/// Parse a resource definition without silently discarding unrepresented fields.
-pub fn resource_definition<T: Serialize, R: DeserializeOwned + Serialize>(value: T) -> Result<R> {
-    fn missing_field(
-        input: &serde_json::Value,
-        encoded: &serde_json::Value,
-        path: &str,
-    ) -> Option<String> {
-        match (input, encoded) {
-            (serde_json::Value::Object(input), serde_json::Value::Object(encoded)) => {
-                for (key, value) in input {
-                    let path = format!("{path}/{key}");
-                    if let Some(encoded) = encoded.get(key) {
-                        if let Some(path) = missing_field(value, encoded, &path) {
-                            return Some(path);
-                        }
-                    } else {
-                        return Some(path);
-                    }
-                }
-            }
-            (serde_json::Value::Array(input), serde_json::Value::Array(encoded)) => {
-                for (index, value) in input.iter().enumerate() {
-                    let path = format!("{path}/{index}");
-                    let Some(encoded) = encoded.get(index) else {
-                        return Some(path);
-                    };
-                    if let Some(path) = missing_field(value, encoded, &path) {
-                        return Some(path);
-                    }
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-    let input = serde_json::to_value(value)?;
-    let definition: R = serde_json::from_value(input.clone())
-        .map_err(|error| anyhow::anyhow!("invalid resource definition: {error}"))?;
-    if let Some(path) = missing_field(&input, &serde_json::to_value(&definition)?, "") {
-        anyhow::bail!("resource definition field '{path}' is not represented by the API model");
-    }
-    Ok(definition)
 }

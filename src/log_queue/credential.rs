@@ -1,3 +1,4 @@
+use crate::api::ingest_key::{IngestKey, InvalidIngestKey};
 use std::borrow::Cow;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -11,6 +12,10 @@ pub type TokenError = Box<dyn std::error::Error + Send + Sync>;
 pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + 'a>>;
 
 /// Supplies the bearer token for queued uploads when they are sent.
+///
+/// Tokens must be API keys. Ingest keys are rejected, because spans need to know
+/// when they are created that they use one; pass them to
+/// [`BraintrustClientBuilder::ingest_key`](crate::BraintrustClientBuilder::ingest_key).
 ///
 /// The queue calls [`TokenProvider::token`] on the SDK service's runtime. Cache
 /// tokens that are expensive to mint. Set the timeout with
@@ -53,6 +58,10 @@ pub(crate) enum Credential {
     /// Fetched when the item is sent. Items share a credential only if they share
     /// the provider `Arc`.
     Provider(Arc<dyn TokenProvider>),
+    /// Selects the endpoint and project too, and can only write logs.
+    Ingest(Arc<IngestKey>),
+    /// An unusable ingest key. It is never sent; writes fail with the reason.
+    Invalid(InvalidIngestKey),
 }
 
 impl std::fmt::Debug for Credential {
@@ -60,13 +69,27 @@ impl std::fmt::Debug for Credential {
         f.write_str(match self {
             Self::Token(_) => "Token([redacted])",
             Self::Provider(_) => "TokenProvider",
+            Self::Ingest(_) => "IngestKey([redacted])",
+            Self::Invalid(_) => "Invalid([redacted])",
         })
     }
 }
 
 impl Credential {
+    /// The credential for an API key or ingest key.
     pub(crate) fn token_value(token: String) -> Self {
-        Self::Token(Arc::from(token))
+        match IngestKey::parse(&token) {
+            Ok(None) => Self::Token(Arc::from(token)),
+            Ok(Some(key)) => Self::Ingest(Arc::new(key)),
+            Err(error) => Self::Invalid(error),
+        }
+    }
+
+    pub(crate) fn ingest_key(&self) -> Option<&Arc<IngestKey>> {
+        match self {
+            Self::Ingest(key) => Some(key),
+            _ => None,
+        }
     }
 
     /// Identifies the credential when no organization is known. Providers are
@@ -75,6 +98,8 @@ impl Credential {
         match self {
             Self::Token(token) => token.to_string(),
             Self::Provider(provider) => format!("provider:{:p}", Arc::as_ptr(provider)),
+            Self::Ingest(key) => key.token().to_owned(),
+            Self::Invalid(error) => error.to_string(),
         }
     }
 
@@ -87,8 +112,13 @@ impl Credential {
             )
             .await
             .map_err(|_| anyhow::anyhow!("token provider timed out"))?
-            .map(Cow::Owned)
-            .map_err(|error| anyhow::anyhow!("token provider failed: {error}")),
+            .map_err(|error| anyhow::anyhow!("token provider failed: {error}"))
+            .and_then(|token| match IngestKey::parse(&token) {
+                Ok(None) => Ok(Cow::Owned(token)),
+                _ => anyhow::bail!("token providers must return API keys, not ingest keys"),
+            }),
+            Self::Ingest(key) => Ok(Cow::Borrowed(key.token())),
+            Self::Invalid(error) => Err((*error).into()),
         }
     }
 }
@@ -100,6 +130,8 @@ impl PartialEq for Credential {
             (Self::Provider(a), Self::Provider(b)) => {
                 std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
             }
+            (Self::Ingest(a), Self::Ingest(b)) => a == b,
+            (Self::Invalid(a), Self::Invalid(b)) => a == b,
             _ => false,
         }
     }
@@ -112,6 +144,8 @@ impl Hash for Credential {
         match self {
             Self::Token(token) => token.hash(state),
             Self::Provider(provider) => Arc::as_ptr(provider).cast::<()>().hash(state),
+            Self::Ingest(key) => key.hash(state),
+            Self::Invalid(error) => error.hash(state),
         }
     }
 }

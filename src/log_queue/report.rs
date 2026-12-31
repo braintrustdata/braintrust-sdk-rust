@@ -1,5 +1,5 @@
 use super::observation::DeliveryError;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub(super) struct Loss {
@@ -7,6 +7,16 @@ pub(super) struct Loss {
     pub preparation: bool,
 }
 type BatchSubmissions = Arc<[Vec<usize>]>;
+
+/// A batch being uploaded.
+pub(super) struct Upload {
+    /// Each row's submissions, in batch order.
+    pub submissions: BatchSubmissions,
+    /// How many leading rows have been delivered so far.
+    pub delivered: Arc<AtomicUsize>,
+    /// Set once the batch must not be sent again, whether or not it was delivered.
+    pub sent: Arc<AtomicBool>,
+}
 
 #[derive(Clone)]
 pub(super) enum Outcome {
@@ -21,9 +31,7 @@ pub(super) struct Report {
     pub outcomes: Vec<Outcome>,
     pub losses: Vec<Loss>,
     pub ready: Vec<usize>,
-    /// Batches being uploaded: each row's submissions in batch order, and how
-    /// many leading rows have been delivered so far.
-    pub uploads: Vec<(BatchSubmissions, Arc<AtomicUsize>)>,
+    pub uploads: Vec<Upload>,
 }
 impl Report {
     pub fn new(count: usize) -> Self {
@@ -34,13 +42,21 @@ impl Report {
             uploads: Vec::new(),
         }
     }
-    /// Settle rows whose request already succeeded, so a job dropped mid-upload
-    /// does not send them again.
-    pub fn settle_delivered(&mut self) {
-        for (rows, delivered) in std::mem::take(&mut self.uploads) {
-            let delivered = delivered.load(Ordering::Acquire);
-            for submissions in rows.iter().take(delivered) {
+    /// Settle rows whose request already succeeded or may not be repeated, so a
+    /// job dropped mid-upload does not send them again.
+    pub fn settle_sent(&mut self) {
+        for upload in std::mem::take(&mut self.uploads) {
+            let delivered = upload.delivered.load(Ordering::Acquire);
+            for submissions in upload.submissions.iter().take(delivered) {
                 self.settle(submissions.iter().copied());
+            }
+            if upload.sent.load(Ordering::Acquire) {
+                let error = DeliveryError::new(anyhow::anyhow!(
+                    "the upload was interrupted and may not be sent again"
+                ));
+                for submissions in upload.submissions.iter().skip(delivered) {
+                    self.failed(submissions.clone(), &error, false);
+                }
             }
         }
     }

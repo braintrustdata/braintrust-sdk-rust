@@ -1,5 +1,5 @@
 //! Span routing and construction of logs3 rows.
-use super::{core::QueueSettings, observation::DeliveryError};
+use super::{core::QueueSettings, credential::Credential, observation::DeliveryError};
 use crate::span_components::{project_logs_identifier, ProjectLogsIdentifier};
 use crate::types::{
     LogDestination, Logs3Row, ParentSpanInfo, ParentSpanRepr, SpanObjectType, SpanPayload,
@@ -14,10 +14,13 @@ pub(super) enum Destination {
 }
 
 impl Destination {
+    /// The destination a span names. Project logs exported with an ingest key
+    /// name no project, so they go to `own_project`.
     fn from_span(
         kind: SpanObjectType,
         id: Option<&str>,
         metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+        own_project: impl FnOnce() -> Result<Self>,
     ) -> Result<Self> {
         let known = match kind {
             SpanObjectType::Experiment => LogDestination::experiment(
@@ -31,9 +34,7 @@ impl Destination {
                 Some(ProjectLogsIdentifier::ProjectName(name)) => {
                     return Ok(Self::ProjectName(name))
                 }
-                None => anyhow::bail!(
-                    "project-log span is missing object_id, project_id, or project_name"
-                ),
+                None => return own_project(),
             },
         };
         Ok(Self::Known(known))
@@ -45,13 +46,33 @@ pub(super) struct SpanRoute {
 }
 
 impl SpanRoute {
-    pub fn new(payload: &SpanPayload, parent: Option<&ParentSpanInfo>) -> Result<Self> {
+    pub fn new(
+        credential: &Credential,
+        payload: &SpanPayload,
+        parent: Option<&ParentSpanInfo>,
+    ) -> Result<Self> {
+        if credential.ingest_key().is_some() {
+            // The key selects the project. Parents only place the span in a trace.
+            return Ok(Self {
+                destination: Destination::Known(LogDestination::ingest_key()),
+            });
+        }
+        let own_project = || {
+            payload
+                .project_name
+                .clone()
+                .map(Destination::ProjectName)
+                .ok_or_else(|| {
+                    anyhow!("no destination: either parent_info or project_name required")
+                })
+        };
         if let Some(span) = &payload.span_components {
             return Ok(Self {
                 destination: Destination::from_span(
                     span.object_type,
                     span.object_id.as_deref(),
                     span.compute_object_metadata_args.as_ref(),
+                    own_project,
                 )?,
             });
         }
@@ -65,6 +86,7 @@ impl SpanRoute {
                 *object_type,
                 object_id.as_deref(),
                 compute_object_metadata_args.as_ref(),
+                own_project,
             )?,
             Some(ParentSpanRepr::Experiment { object_id }) => {
                 Destination::Known(LogDestination::experiment(object_id))
@@ -78,12 +100,10 @@ impl SpanRoute {
             Some(ParentSpanRepr::PlaygroundLogs { object_id }) => {
                 Destination::Known(LogDestination::playground_logs(object_id))
             }
-            Some(ParentSpanRepr::ProjectName { project_name }) => {
-                Destination::ProjectName(project_name.clone())
-            }
-            None => Destination::ProjectName(payload.project_name.clone().ok_or_else(|| {
-                anyhow!("no destination: either parent_info or project_name required")
-            })?),
+            Some(ParentSpanRepr::ProjectName {
+                project_name: Some(project_name),
+            }) => Destination::ProjectName(project_name.clone()),
+            Some(ParentSpanRepr::ProjectName { project_name: None }) | None => own_project()?,
         };
         Ok(Self { destination })
     }
@@ -163,12 +183,13 @@ pub(super) type ProjectResolution = OnceCell<Result<String, DeliveryError>>;
 impl QueueSettings {
     pub(super) async fn prepare_span(
         &self,
+        credential: &Credential,
         token: &str,
         payload: SpanPayload,
         parent_info: Option<ParentSpanInfo>,
         project: &ProjectResolution,
     ) -> Result<Logs3Row, DeliveryError> {
-        SpanRoute::new(&payload, parent_info.as_ref())
+        SpanRoute::new(credential, &payload, parent_info.as_ref())
             .map_err(DeliveryError::new)?
             .into_row(payload, async |org_id, org_name, name| {
                 // A job has at most one unresolved project name. Reuse its
@@ -233,6 +254,10 @@ impl QueueSettings {
 mod tests {
     use super::*;
 
+    fn credential() -> Credential {
+        Credential::token_value("token".into())
+    }
+
     fn payload() -> SpanPayload {
         SpanPayload {
             row_id: "row".into(),
@@ -276,7 +301,7 @@ mod tests {
     fn rejected_span_uses_metadata_project_id_and_preserves_its_ancestry() {
         let payload = payload();
         let parent = parent(serde_json::json!({"project_id": "project", "project_name": "name"}));
-        let row = SpanRoute::new(&payload, Some(&parent))
+        let row = SpanRoute::new(&credential(), &payload, Some(&parent))
             .unwrap()
             .into_known_row(payload)
             .expect("metadata supplies a usable project ID");
@@ -290,7 +315,7 @@ mod tests {
     fn rejected_span_with_only_a_project_name_has_no_debug_row() {
         let payload = payload();
         let parent = parent(serde_json::json!({"project_name": "name"}));
-        assert!(SpanRoute::new(&payload, Some(&parent))
+        assert!(SpanRoute::new(&credential(), &payload, Some(&parent))
             .unwrap()
             .into_known_row(payload)
             .is_none());

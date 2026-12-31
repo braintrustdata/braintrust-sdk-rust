@@ -39,6 +39,8 @@ impl PartitionDestination {
                 LogDestination::PlaygroundLogs {
                     prompt_session_id, ..
                 } => (Kind::Playground, prompt_session_id),
+                // Every row of an ingest key goes to the same object.
+                LogDestination::IngestKey { .. } => return Target::Unknown,
             },
             Self::Span(Destination::ProjectName(name)) => return Target::ProjectName(name),
             Self::InvalidSpan => return Target::Unknown,

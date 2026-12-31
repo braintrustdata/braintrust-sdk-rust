@@ -74,7 +74,8 @@ Each client setting comes from the first of these that provides a value:
 
 | Setting | Builder method | Variable | Default |
 | --- | --- | --- | --- |
-| API key | `api_key` | `BRAINTRUST_API_KEY` | required unless login is skipped |
+| API key | `api_key` | `BRAINTRUST_API_KEY` | required unless login is skipped or an ingest key is set |
+| [Ingest key](#ingest-keys) | `ingest_key` | `BRAINTRUST_INGEST_KEY` (environment only) | none |
 | App URL | `app_url` | `BRAINTRUST_APP_URL` | `https://www.braintrust.dev` |
 | API URL | `api_url` | `BRAINTRUST_API_URL` | `https://api.braintrust.dev`, or the organization's |
 | Organization | `org_name` | `BRAINTRUST_ORG_NAME` | first organization returned by login |
@@ -96,6 +97,40 @@ setting the client needs has no builder or environment value. Later changes to
 the environment, the working directory or the file do not affect an existing
 client. `CI` counts as a CI signal only when it is set to a value other than
 `false`, `0`, `no` or `off`.
+
+## Ingest keys
+
+An ingest key is a public credential that can only write logs to one project, so
+you can ship it in applications that must not contain an API key. Pass the full
+URL to `ingest_key`, or set `BRAINTRUST_INGEST_KEY`:
+
+```rust,no_run
+use braintrust_sdk_rust::BraintrustClient;
+
+# async fn example() -> anyhow::Result<()> {
+let client = BraintrustClient::builder()
+    .ingest_key("https://bt-ik-<token>@<host>/ingest")
+    .build()
+    .await?;
+# Ok(())
+# }
+```
+
+`api_key` and `BRAINTRUST_API_KEY` accept ingest keys too. The first configured
+credential is used: `api_key`, `ingest_key`, `BRAINTRUST_API_KEY` (including
+`.env.braintrust`), then `BRAINTRUST_INGEST_KEY`.
+
+The key selects the endpoint and project, so configured URLs, organizations and
+projects are ignored. With an ingest key:
+
+- experiments, datasets and other operations besides logging return an error, and
+  feedback is dropped with a warning;
+- each request holds at most 1,000 rows and 5 MiB, and larger rows are dropped.
+  If your key has lower limits, match them with `with_batch_max_items` and
+  `with_batch_max_bytes`;
+- a failed request is not retried, so its rows are lost. If the server rejects
+  the key or sends `Retry-After`, the SDK drops the key's logs until the pause
+  ends.
 
 ## Synchronous applications
 

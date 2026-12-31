@@ -101,6 +101,25 @@ pub(crate) async fn send_batch_counting(
     result.map_err(Into::into)
 }
 
+/// Send a batch with an ingest key. See [`crate::internal::ingest_key::send`].
+pub(crate) async fn send_ingest_batch(
+    client: &reqwest::Client,
+    key: &crate::api::ingest_key::IngestKey,
+    batch: SerializedBatch,
+    config: &LogQueueConfig,
+    delivered: &std::sync::atomic::AtomicUsize,
+    sent: &std::sync::atomic::AtomicBool,
+) -> Result<(), anyhow::Error> {
+    save_payload_debug(&batch.data, config.all_publish_payloads_dir(), "all").ok();
+    let result = crate::internal::ingest_key::send(client, key, &batch, sent).await;
+    if result.is_ok() {
+        delivered.store(batch.len(), std::sync::atomic::Ordering::Release);
+    } else {
+        save_payload_debug(&batch.data, config.failed_publish_payloads_dir(), "failed").ok();
+    }
+    result.map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
