@@ -41,5 +41,6 @@ tempfile = "3"
 tokio-rustls = "0.26"
 actix-web = "4"
 actix-rt = { version = "2", features = ["net", "signal"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+# Actix enables Tokio's parking_lot feature. Tokio 1.55 pulls in parking_lot 0.13, which requires Rust 1.95.
+tokio = { version = ">=1, <1.55", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 wiremock = "0.6"

@@ -91,7 +91,8 @@ mod tests {
 
     #[test]
     fn publication_wakes_observers_outside_the_outcome_lock() {
-        use std::future::{Future, IntoFuture};
+        use std::future::Future;
+        use std::pin::pin;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Context;
 
@@ -102,7 +103,7 @@ mod tests {
         impl futures::task::ArcWake for Reenter {
             fn wake_by_ref(this: &Arc<Self>) {
                 assert!(this.outcome.0.try_lock().is_ok());
-                let mut completion = Box::pin(this.outcome.observe());
+                let mut completion = pin!(this.outcome.observe());
                 let mut context = Context::from_waker(futures::task::noop_waker_ref());
                 assert!(matches!(
                     completion.as_mut().poll(&mut context),
@@ -118,7 +119,7 @@ mod tests {
         });
         let waker = futures::task::waker(observer.clone());
         let mut context = Context::from_waker(&waker);
-        let mut completion = Box::pin(outcome.observe().into_future());
+        let mut completion = pin!(outcome.observe());
         assert!(completion.as_mut().poll(&mut context).is_pending());
         outcome.finish(Ok(DeliveryReceipt::new()));
         assert_eq!(observer.wakes.load(Ordering::SeqCst), 1);

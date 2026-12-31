@@ -52,6 +52,7 @@ async fn ok_server() -> MockServer {
 }
 
 fn builder() -> BraintrustClientBuilder {
+    support::use_dedicated_runtime();
     BraintrustClient::builder().with_batch_linger(Duration::ZERO)
 }
 
